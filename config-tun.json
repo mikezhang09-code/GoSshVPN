@@ -1,0 +1,12 @@
+{
+    "profile": "seoul-tun",
+    "ssh": {"host": "158.247.219.151", "port": 22, "user": "root", "key_file": "/root/.ssh/id_ed25519", "pool_size": 2, "server_alive_interval": 15, "server_alive_count_max": 3},
+    "socks5": {"listen": "127.0.0.1:1080"},
+    "http": {"listen": "127.0.0.1:8080"},
+    "dns": {"listen": "127.0.0.1:53", "upstreams": ["1.1.1.1:53", "8.8.8.8:53"], "cache_size": 1024},
+    "tun": {"enabled": true, "interface": "tun0", "address": "10.8.0.1/24", "mtu": 1500, "kill_switch": true},
+    "split": {"direct": [], "direct_file": ""},
+    "udp": {"relay": true, "udpgw_addr": "127.0.0.1:7300"},
+    "log_level": "info",
+    "pid_file": "/root/sshvpn/sshvpn-tun.pid"
+}

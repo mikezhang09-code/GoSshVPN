@@ -14,6 +14,9 @@ type Config struct {
 	SOCKS5   ListenConfig `json:"socks5"`
 	HTTP     ListenConfig `json:"http"`
 	DNS      DNSConfig    `json:"dns"`
+	Tun      TunConfig    `json:"tun"`
+	Split    SplitConfig  `json:"split"`
+	UDP      UDPConfig    `json:"udp"`
 	LogLevel string       `json:"log_level"`
 	PIDFile  string       `json:"pid_file"`
 }
@@ -39,6 +42,48 @@ type DNSConfig struct {
 	Listen    string   `json:"listen"`
 	Upstreams []string `json:"upstreams"`
 	CacheSize int      `json:"cache_size"`
+}
+
+// TunConfig describes TUN full-VPN mode. It accepts either a JSON boolean
+// ("tun": true enables it with defaults) or an object with details.
+// Routing uses the main table (default via the TUN device, with explicit
+// exception routes via the normal gateway); there is no fwmark/table
+// policy routing.
+type TunConfig struct {
+	Enabled    bool   `json:"enabled"`
+	Interface  string `json:"interface"`
+	Address    string `json:"address"`
+	MTU        int    `json:"mtu"`
+	KillSwitch bool   `json:"kill_switch"`
+}
+
+// UnmarshalJSON accepts a bare boolean or a full object.
+func (t *TunConfig) UnmarshalJSON(data []byte) error {
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		t.Enabled = b
+		return nil
+	}
+	type plain TunConfig
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*t = TunConfig(p)
+	return nil
+}
+
+// SplitConfig describes split tunneling: destinations in Direct (inline
+// CIDRs) or DirectFile (one CIDR per line) bypass the tunnel.
+type SplitConfig struct {
+	Direct     []string `json:"direct"`
+	DirectFile string   `json:"direct_file"`
+}
+
+// UDPConfig describes the optional full-UDP relay via badvpn-udpgw.
+type UDPConfig struct {
+	Relay     bool   `json:"relay"`
+	UdpgwAddr string `json:"udpgw_addr"`
 }
 
 // Load reads and validates a JSON config file, applying defaults.
@@ -83,6 +128,18 @@ func Load(path string) (*Config, error) {
 	}
 	if c.DNS.CacheSize <= 0 {
 		c.DNS.CacheSize = 1024
+	}
+	if c.Tun.Interface == "" {
+		c.Tun.Interface = "tun0"
+	}
+	if c.Tun.Address == "" {
+		c.Tun.Address = "10.8.0.1/24"
+	}
+	if c.Tun.MTU <= 0 {
+		c.Tun.MTU = 1500
+	}
+	if c.UDP.UdpgwAddr == "" {
+		c.UDP.UdpgwAddr = "127.0.0.1:7300"
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"

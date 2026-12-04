@@ -1,13 +1,18 @@
 // Command sshvpn is a Linux SSH VPN client: it keeps a pool of OpenSSH
 // -D tunnels to a remote host and serves a local SOCKS5 proxy, an HTTP
-// proxy and a DNS-over-TCP service on top of them.
+// proxy and a DNS-over-TCP service on top of them. With "tun" enabled in
+// the config it also runs TUN full-VPN mode: a TUN interface becomes the
+// default route (policy routing + nft mark), split-tunnel direct CIDRs
+// bypass the tunnel, and an nft kill switch drops anything that would
+// otherwise leak out the normal interface.
 //
 // Usage:
 //
-//	sshvpn up [-c config.json]      start all services (foreground)
-//	sshvpn down [-c config.json]    stop a running instance
-//	sshvpn status [-c config.json]  show whether an instance is running
-//	sshvpn version                  print the version
+//	sshvpn up [-c config.json]       start all services (foreground)
+//	sshvpn down [-c config.json]     stop a running instance
+//	sshvpn status [-c config.json]   show whether an instance is running
+//	sshvpn cleanup [-c config.json]  remove stale TUN/nft artefacts
+//	sshvpn version                   print the version
 package main
 
 import (
@@ -26,12 +31,16 @@ import (
 	"sshvpn/internal/config"
 	"sshvpn/internal/dns"
 	"sshvpn/internal/httpproxy"
+	"sshvpn/internal/killswitch"
 	"sshvpn/internal/log"
 	"sshvpn/internal/pool"
 	"sshvpn/internal/socks5"
+	"sshvpn/internal/split"
+	"sshvpn/internal/tun"
+	"sshvpn/internal/tunmode"
 )
 
-const version = "0.1.0-phase1"
+const version = "0.2.0-phase2"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -45,6 +54,8 @@ func main() {
 		cmdDown(os.Args[2:])
 	case "status":
 		cmdStatus(os.Args[2:])
+	case "cleanup":
+		cmdCleanup(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Println("sshvpn", version)
 	default:
@@ -55,7 +66,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: sshvpn <up|down|status|version> [-c config.json]")
+	fmt.Fprintln(os.Stderr, "Usage: sshvpn <up|down|status|cleanup|version> [-c config.json]")
 }
 
 func configFlag(args []string) (string, error) {
@@ -82,7 +93,7 @@ func cmdUp(args []string) {
 		os.Exit(1)
 	}
 	logger := log.New(log.ParseLevel(cfg.LogLevel))
-	logger.Info("sshvpn starting", "version", version, "profile", cfg.Profile, "ssh_host", cfg.SSH.Host)
+	logger.Info("sshvpn starting", "version", version, "profile", cfg.Profile, "ssh_host", cfg.SSH.Host, "tun", cfg.Tun.Enabled)
 
 	p := pool.New(cfg.SSH, logger)
 	if err := p.Start(); err != nil {
@@ -96,48 +107,97 @@ func cmdUp(args []string) {
 	}
 	logger.Info("tunnel pool healthy", "healthy", p.HealthyCount(), "total", cfg.SSH.PoolSize)
 
-	dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
-		return p.DialContext(ctx, network, address)
-	}
-
-	s5 := &socks5.Server{Addr: cfg.SOCKS5.Listen, Dial: dialFn, Log: logger}
-	if err := s5.Start(); err != nil {
-		logger.Error("SOCKS5 start failed", "err", err)
+	// Split-tunnel direct list (shared by the dial path and TUN mode).
+	router := split.New(logger)
+	if _, err := router.Load(cfg.Split.Direct, cfg.Split.DirectFile); err != nil {
+		logger.Error("split list load failed", "err", err)
 		p.Stop()
 		os.Exit(1)
 	}
-	hp := &httpproxy.Server{Addr: cfg.HTTP.Listen, Dial: dialFn, Log: logger}
+	poolDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		return p.DialContext(ctx, network, address)
+	}
+	// Proxy dial path: direct for listed destinations, pool otherwise.
+	// DNS always goes through the pool (no leak).
+	routeDial := &split.Dialer{Pool: poolDial, Router: router, DNSAddr: cfg.DNS.Listen, Log: logger}
+	routeDialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
+		return routeDial.Dial(ctx, network, address)
+	}
+
+	ds := &dns.Server{Addr: cfg.DNS.Listen, Upstreams: cfg.DNS.Upstreams, Dial: poolDial, CacheSize: cfg.DNS.CacheSize, Log: logger}
+	if err := ds.Start(); err != nil {
+		logger.Error("DNS start failed", "err", err)
+		p.Stop()
+		os.Exit(1)
+	}
+	s5 := &socks5.Server{Addr: cfg.SOCKS5.Listen, Dial: routeDialFn, Log: logger}
+	if err := s5.Start(); err != nil {
+		logger.Error("SOCKS5 start failed", "err", err)
+		ds.Stop()
+		p.Stop()
+		os.Exit(1)
+	}
+	hp := &httpproxy.Server{Addr: cfg.HTTP.Listen, Dial: routeDialFn, Log: logger}
 	if err := hp.Start(); err != nil {
 		logger.Error("HTTP proxy start failed", "err", err)
 		s5.Stop()
+		ds.Stop()
 		p.Stop()
 		os.Exit(1)
 	}
-	ds := &dns.Server{Addr: cfg.DNS.Listen, Upstreams: cfg.DNS.Upstreams, Dial: dialFn, CacheSize: cfg.DNS.CacheSize, Log: logger}
-	if err := ds.Start(); err != nil {
-		logger.Error("DNS start failed", "err", err)
-		hp.Stop()
-		s5.Stop()
-		p.Stop()
-		os.Exit(1)
+
+	var tm *tunmode.Mode
+	if cfg.Tun.Enabled {
+		tm, err = tunmode.Start(cfg, p, ds, router, logger)
+		if err != nil {
+			logger.Error("TUN mode start failed", "err", err)
+			hp.Stop()
+			s5.Stop()
+			ds.Stop()
+			p.Stop()
+			os.Exit(1)
+		}
 	}
 	if err := writePID(cfg.PIDFile, os.Getpid()); err != nil {
 		logger.Error("write pidfile failed", "err", err)
-		ds.Stop()
+		if tm != nil {
+			tm.Stop()
+		}
 		hp.Stop()
 		s5.Stop()
+		ds.Stop()
 		p.Stop()
 		os.Exit(1)
 	}
-	logger.Info("sshvpn up", "socks5", cfg.SOCKS5.Listen, "http", cfg.HTTP.Listen, "dns", cfg.DNS.Listen)
+	logger.Info("sshvpn up", "socks5", cfg.SOCKS5.Listen, "http", cfg.HTTP.Listen, "dns", cfg.DNS.Listen, "tun", cfg.Tun.Enabled)
+
+	// SIGHUP reloads the split-tunnel direct list (TUN mode only). Any
+	// other config change needs a restart.
+	if tm != nil {
+		go func() {
+			hupCh := make(chan os.Signal, 2)
+			signal.Notify(hupCh, syscall.SIGHUP)
+			for range hupCh {
+				logger.Info("SIGHUP received, reloading split list")
+				if err := tm.ReloadSplit(); err != nil {
+					logger.Error("split reload failed", "err", err)
+				}
+			}
+		}()
+	} else {
+		signal.Ignore(syscall.SIGHUP)
+	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-sigCh
 	logger.Info("shutdown signal received", "signal", sig)
-	ds.Stop()
+	if tm != nil {
+		tm.Stop()
+	}
 	hp.Stop()
 	s5.Stop()
+	ds.Stop()
 	p.Stop()
 	_ = os.Remove(cfg.PIDFile)
 	logger.Info("sshvpn stopped")
@@ -165,7 +225,7 @@ func cmdDown(args []string) {
 	}
 	fmt.Printf("stopping sshvpn (pid %d)...\n", pid)
 	_ = syscall.Kill(pid, syscall.SIGTERM)
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, alive := readPID(cfg.PIDFile); !alive {
 			fmt.Println("sshvpn stopped")
@@ -193,9 +253,30 @@ func cmdStatus(args []string) {
 		return
 	}
 	fmt.Printf("sshvpn is running (pid %d)\n", pid)
-	fmt.Printf("  profile: %s\n  ssh: %s@%s:%d (pool %d)\n  socks5: %s\n  http: %s\n  dns: %s\n",
+	fmt.Printf("  profile: %s\n  ssh: %s@%s:%d (pool %d)\n  socks5: %s\n  http: %s\n  dns: %s\n  tun: %v (iface %s, kill_switch %v)\n",
 		cfg.Profile, cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.PoolSize,
-		cfg.SOCKS5.Listen, cfg.HTTP.Listen, cfg.DNS.Listen)
+		cfg.SOCKS5.Listen, cfg.HTTP.Listen, cfg.DNS.Listen,
+		cfg.Tun.Enabled, cfg.Tun.Interface, cfg.Tun.KillSwitch)
+}
+
+func cmdCleanup(args []string) {
+	cfgPath, err := configFlag(args)
+	if err != nil {
+		os.Exit(2)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		os.Exit(1)
+	}
+	if pid, alive := readPID(cfg.PIDFile); alive {
+		fmt.Fprintf(os.Stderr, "sshvpn is running (pid %d); stop it first\n", pid)
+		os.Exit(1)
+	}
+	tun.CleanupAll(cfg.Tun.Interface)
+	killswitch.Disarm()
+	_ = os.Remove(cfg.PIDFile)
+	fmt.Println("stale TUN/nft artefacts removed")
 }
 
 // readPID returns the pid from a pidfile and whether that process is alive.

@@ -60,6 +60,15 @@ func (s *Server) Start() error {
 	return nil
 }
 
+// ResolvePacket resolves a raw DNS query packet through the tunnel
+// (cache + upstream over TCP) and returns the raw response packet, or nil.
+// It is used by TUN mode for UDP/53 packets arriving on the TUN device.
+func (s *Server) ResolvePacket(pkt []byte) []byte {
+	s.wg.Add(1)
+	defer s.wg.Done()
+	return s.handle(pkt)
+}
+
 // Stop closes the listener and waits for in-flight queries to finish.
 func (s *Server) Stop() {
 	close(s.done)

@@ -16,6 +16,10 @@
     "socks5": {
         "listen": "127.0.0.1:1080"
     },
+    "split": {
+        "direct": [],
+        "direct_file": ""
+    },
     "ssh": {
         "host": "203.0.113.10",
         "key_file": "/root/.ssh/id_ed25519",
@@ -24,5 +28,16 @@
         "server_alive_count_max": 3,
         "server_alive_interval": 15,
         "user": "root"
+    },
+    "tun": {
+        "address": "10.8.0.1/24",
+        "enabled": false,
+        "interface": "tun0",
+        "kill_switch": true,
+        "mtu": 1500
+    },
+    "udp": {
+        "relay": true,
+        "udpgw_addr": "127.0.0.1:7300"
     }
 }

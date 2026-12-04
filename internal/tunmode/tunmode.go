@@ -1,0 +1,270 @@
+// Package tunmode runs TUN full-VPN mode: it reads IP packets from the TUN
+// device and dispatches them — TCP to the userspace TCP stack (relayed
+// through the SSH tunnel pool), UDP/53 to the DNS-over-TCP service, other
+// UDP to the badvpn-udpgw relay when one was detected, everything else
+// dropped. Responses are written back to the TUN device.
+package tunmode
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"sync"
+	"time"
+
+	"sshvpn/internal/config"
+	"sshvpn/internal/dns"
+	"sshvpn/internal/killswitch"
+	"sshvpn/internal/log"
+	"sshvpn/internal/pool"
+	"sshvpn/internal/split"
+	"sshvpn/internal/tcpip"
+	"sshvpn/internal/tun"
+	"sshvpn/internal/udpgw"
+)
+
+// Mode is a running TUN mode instance.
+type Mode struct {
+	cfg     *config.Config
+	pool    *pool.Pool
+	dns     *dns.Server
+	router  *split.Router
+	log     *log.Logger
+	dev     *tun.Device
+	stack   *tcpip.Stack
+	relay   *udpgw.Client
+	writeMu sync.Mutex
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
+	stopped bool
+}
+
+// Start brings up TUN mode: device, routing, nft rules, packet loop.
+// The pool must already be started and healthy, and the DNS server must
+// already be running (its ResolvePacket is used for TUN DNS queries).
+func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Router, logger *log.Logger) (*Mode, error) {
+	// Clean up stale artefacts from a crashed run first.
+	tun.CleanupAll(cfg.Tun.Interface)
+	killswitch.Disarm()
+
+	dev, err := tun.Open(cfg.Tun.Interface, logger)
+	if err != nil {
+		return nil, err
+	}
+	m := &Mode{cfg: cfg, pool: p, dns: ds, router: router, log: logger, dev: dev, stopCh: make(chan struct{})}
+	// The management peers are detected live so the SSH session back to
+	// this machine is never cut off; they get exception routes via the
+	// normal gateway, as do the SSH endpoint and split direct CIDRs.
+	mgmt := killswitch.ManagementPeers()
+	logger.Info("management peers detected", "peers", ips(mgmt))
+	if err := dev.Setup(cfg.Tun.Address, cfg.Tun.MTU, cfg.SSH.Host, router.CIDRs(), mgmt); err != nil {
+		dev.Close()
+		return nil, err
+	}
+	// nft filter rules (kill switch backstop).
+	if err := killswitch.Arm(killswitch.Params{
+		Interface: dev.Name,
+		SSHHost:   cfg.SSH.Host,
+		Direct:    router.CIDRs(),
+		Kill:      cfg.Tun.KillSwitch,
+	}, logger); err != nil {
+		dev.Teardown()
+		dev.Close()
+		return nil, fmt.Errorf("killswitch arm: %w", err)
+	}
+	// udpgw auto-detection (only when relay is enabled in config).
+	if cfg.UDP.Relay {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		present := udpgw.Probe(ctx, p.DialContext, cfg.UDP.UdpgwAddr)
+		cancel()
+		if present {
+			logger.Info("udpgw detected, full-UDP relay enabled", "addr", cfg.UDP.UdpgwAddr)
+			m.relay = udpgw.New(p.DialContext, cfg.UDP.UdpgwAddr, m.onUDPResponse, logger)
+		} else {
+			logger.Info("udpgw not detected, non-DNS UDP will be dropped (TCP fallback)", "addr", cfg.UDP.UdpgwAddr)
+		}
+	}
+	m.stack = tcpip.NewStack(p.DialContext, logger)
+	m.wg.Add(1)
+	go m.readLoop()
+	m.wg.Add(1)
+	go m.drainLoop()
+	m.wg.Add(1)
+	go m.tickLoop()
+	logger.Info("TUN mode up", "dev", dev.Name, "addr", cfg.Tun.Address, "kill_switch", cfg.Tun.KillSwitch, "udp_relay", m.relay != nil)
+	return m, nil
+}
+
+// Stop tears everything down in reverse order: packet loop, stack, relay,
+// nft rules, routing, device. The device is closed before waiting for the
+// goroutines so the readLoop's blocked Read returns promptly (Close
+// interrupts it via the device done channel); Teardown then restores the
+// default route and removes the exception routes.
+func (m *Mode) Stop() {
+	if m.stopped {
+		return
+	}
+	m.stopped = true
+	close(m.stopCh)
+	if m.stack != nil {
+		m.stack.Close()
+	}
+	if m.relay != nil {
+		m.relay.Stop()
+	}
+	if m.dev != nil {
+		m.dev.Close()
+	}
+	m.wg.Wait()
+	killswitch.Disarm()
+	if m.dev != nil {
+		m.dev.Teardown()
+	}
+	m.log.Info("TUN mode stopped")
+}
+
+// ReloadSplit re-reads the split-tunnel direct list from the config and
+// re-arms the nft rules with the new list. Used for SIGHUP reload.
+func (m *Mode) ReloadSplit() error {
+	n, err := m.router.Load(m.cfg.Split.Direct, m.cfg.Split.DirectFile)
+	if err != nil {
+		return err
+	}
+	if err := killswitch.Rearm(killswitch.Params{
+		Interface: m.dev.Name,
+		SSHHost:   m.cfg.SSH.Host,
+		Direct:    m.router.CIDRs(),
+		Kill:      m.cfg.Tun.KillSwitch,
+	}, m.log); err != nil {
+		return fmt.Errorf("re-arm killswitch: %w", err)
+	}
+	m.log.Info("split list reloaded", "cidrs", n)
+	return nil
+}
+
+func ips(list []net.IP) []string {
+	out := make([]string, 0, len(list))
+	for _, ip := range list {
+		out = append(out, ip.String())
+	}
+	return out
+}
+
+// writeTun writes one IPv4 packet to the TUN device (serialised).
+func (m *Mode) writeTun(pkt []byte) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	_, _ = m.dev.Write(pkt)
+}
+
+// readLoop reads packets from the TUN device and dispatches them.
+func (m *Mode) readLoop() {
+	defer m.wg.Done()
+	buf := make([]byte, 65535)
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
+		n, err := m.dev.Read(buf)
+		if err != nil {
+			select {
+			case <-m.stopCh:
+				return
+			default:
+				m.log.Debug("TUN read error", "err", err)
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+		}
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+		m.handle(pkt)
+	}
+}
+
+// drainLoop writes stack outbound packets to the TUN device.
+func (m *Mode) drainLoop() {
+	defer m.wg.Done()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case pkt, ok := <-m.stack.Outbound():
+			if !ok {
+				return
+			}
+			m.writeTun(pkt)
+		}
+	}
+}
+
+// tickLoop drives the TCP stack retransmission timers.
+func (m *Mode) tickLoop() {
+	defer m.wg.Done()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			m.stack.Tick()
+		}
+	}
+}
+
+// handle dispatches one IPv4 packet from the TUN device.
+func (m *Mode) handle(pkt []byte) {
+	ip, payload, err := tcpip.ParseIPv4(pkt)
+	if err != nil {
+		return
+	}
+	switch ip.Protocol {
+	case 6: // TCP
+		m.stack.HandlePacket(pkt)
+	case 17: // UDP
+		m.handleUDP(ip, payload)
+	default:
+		m.log.Debug("TUN dropping non-TCP/UDP packet", "proto", ip.Protocol, "dst", ip.Dst)
+	}
+}
+
+// handleUDP dispatches a UDP datagram: port 53 goes to the DNS-over-TCP
+// service, everything else goes to the udpgw relay when available.
+func (m *Mode) handleUDP(ip *tcpip.IPv4Header, dgram []byte) {
+	uh, payload, err := tcpip.ParseUDP(dgram)
+	if err != nil {
+		return
+	}
+	if uh.DstPort == 53 {
+		resp := m.dns.ResolvePacket(payload)
+		if resp == nil {
+			return
+		}
+		reply := tcpip.BuildUDP(ip.Dst, ip.Src, 53, uh.SrcPort, resp)
+		m.writeTun(tcpip.BuildIPv4(ip.Dst, ip.Src, 17, 0, reply))
+		return
+	}
+	if m.relay == nil {
+		m.log.Debug("TUN dropping non-DNS UDP (no udpgw)", "dst", ip.Dst, "port", uh.DstPort)
+		return
+	}
+	var key udpgw.FlowKey
+	copy(key.SrcIP[:], ip.Src.To4())
+	key.SrcPort = uh.SrcPort
+	copy(key.DstIP[:], ip.Dst.To4())
+	key.DstPort = uh.DstPort
+	if err := m.relay.Send(key, payload); err != nil {
+		m.log.Debug("udpgw send failed", "err", err)
+	}
+}
+
+// onUDPResponse writes a relayed UDP response back to the TUN device.
+func (m *Mode) onUDPResponse(key udpgw.FlowKey, payload []byte) {
+	src := net.IP(key.DstIP[:])
+	dst := net.IP(key.SrcIP[:])
+	dgram := tcpip.BuildUDP(src, dst, key.DstPort, key.SrcPort, payload)
+	m.writeTun(tcpip.BuildIPv4(src, dst, 17, 0, dgram))
+}

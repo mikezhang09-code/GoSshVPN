@@ -1,0 +1,16 @@
+[Unit]
+Description=sshvpn - Linux SSH VPN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/sshvpn
+ExecStart=/root/sshvpn/sshvpn up -c /root/sshvpn/config.json
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=25
+
+[Install]
+WantedBy=multi-user.target

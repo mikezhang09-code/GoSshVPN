@@ -1,0 +1,16 @@
+# Example split-tunnel direct list (China IPv4 ranges, SAMPLE ONLY).
+# This is a small illustrative subset, not a complete list. For a full
+# list, generate one from APNIC delegated data, e.g.:
+#   curl -s https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest \
+#     | awk -F"|" '$2=="CN" && $3=="ipv4" {print $4"/"32-log($5)/log(2)}'
+# and put the resulting CIDRs in this file (one per line).
+1.0.1.0/24
+1.0.2.0/23
+1.0.8.0/21
+1.0.32.0/19
+1.1.0.0/24
+1.1.2.0/23
+1.1.4.0/22
+1.1.8.0/21
+1.2.0.0/23
+1.2.4.0/22
