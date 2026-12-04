@@ -1,0 +1,28 @@
+{
+    "dns": {
+        "cache_size": 1024,
+        "listen": "127.0.0.1:53",
+        "upstreams": [
+            "1.1.1.1:53",
+            "8.8.8.8:53"
+        ]
+    },
+    "http": {
+        "listen": "127.0.0.1:8080"
+    },
+    "log_level": "info",
+    "pid_file": "/root/sshvpn/sshvpn.pid",
+    "profile": "seoul",
+    "socks5": {
+        "listen": "127.0.0.1:1080"
+    },
+    "ssh": {
+        "host": "158.247.219.151",
+        "key_file": "/root/.ssh/id_ed25519",
+        "pool_size": 2,
+        "port": 22,
+        "server_alive_count_max": 3,
+        "server_alive_interval": 15,
+        "user": "root"
+    }
+}
