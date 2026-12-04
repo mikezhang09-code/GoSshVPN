@@ -220,10 +220,18 @@ Operational notes:
   after a crash (`pgrep -f 'ssh -N -D 127.0.0.1:'`, checking the
   PPID is 1 first).
 - **GitHub can be unreachable from mainland China.** A `git clone`
-  of this repo from a China VPS can time out (300 s, no route).
-  In that case transfer the source as a tarball over `scp` instead
-  of cloning. (`scp` is the reliable file transfer here; `rsync`
-  over SSH and `git clone` over SSH can fail in restricted
+  of this repo from a China VPS can time out (300 s, no route) even
+  though a small `ls-remote` may succeed — the connection is flaky,
+  not fully down. If sshvpn is already running on that machine,
+  route git through it (egress is the tunnel endpoint, e.g. Seoul):
+  `git -c http.proxy=http://127.0.0.1:8080 clone https://…`
+  (or `socks5://127.0.0.1:1080`). A Tailscale exit node works the
+  same way (route the machine's traffic out through a non-China
+  node) — note a machine cannot advertise an exit node and use one
+  at the same time, so turn advertising off first if it is on. If
+  neither is available, transfer the source as a tarball over `scp`
+  instead of cloning. (`scp` is the reliable file transfer here;
+  `rsync` over SSH and `git clone` over SSH can fail in restricted
   environments — plain `ssh` shell commands and `scp` work.)
 - **SSH host key verification.** If a fresh `ssh`/`scp` to a known
   host fails with "Host key verification failed" (missing
