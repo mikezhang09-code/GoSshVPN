@@ -72,8 +72,10 @@ Phase 2 adds:
   `# kill_switch=`, `# started=`) so `sshvpn cleanup` can refuse to
   tear down a live run's table; `RebuildExceptions` re-installs the
   exception routes via a new gateway after a network change, and
-  `WatchNetworkChanges` polls the default route + interface address
-  every 2s (Phase 3, Swift N4).
+  `WatchNetworkChanges` polls the physical network fingerprint every
+  2s — the route to the SSH endpoint, the raw default-route table and
+  the physical interface address (the main default route alone cannot
+  see a change while it points at tun0) — (Phase 3, Swift N4).
 - `internal/tunmode` — packet loop: TCP to the userspace stack, UDP/53
   to the DNS-over-TCP service, other UDP to the badvpn-udpgw relay when
   detected, everything else dropped.

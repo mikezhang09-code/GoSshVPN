@@ -492,21 +492,88 @@ func (d *Device) RebuildExceptions(gw net.IP, sshHost string, direct []string, m
 	return nil
 }
 
-// WatchNetworkChanges polls the default route and the physical
-// interface address every interval and calls onChange when either
-// changes. It stops when ctx is done. The initial route is captured at
-// start, so a change that happened before the watcher started is not
-// reported. Intended for the network-switch recovery path: the caller
-// rebuilds exception routes and nudges the pool to retry.
-func WatchNetworkChanges(ctx context.Context, interval time.Duration, onChange func(gw net.IP, dev string)) {
-	gw, dev, err := DefaultRoute()
+// RouteTo returns the gateway and device the kernel would use to
+// reach host, parsed from `ip route get <host>`. In TUN mode the main
+// default route points at tun0, so the default route cannot tell us
+// the physical gateway — the route to the SSH endpoint can. gw is nil
+// when the host is directly connected (no gateway).
+func RouteTo(host string) (net.IP, string, error) {
+	out, err := exec.Command("ip", "route", "get", host).Output()
 	if err != nil {
-		gw, dev = nil, ""
+		return nil, "", fmt.Errorf("ip route get %s: %w", host, err)
 	}
-	var addr net.IP
-	if dev != "" {
-		addr, _ = InterfaceAddr(dev)
+	return parseRouteGet(string(out))
+}
+
+// parseRouteGet extracts gateway + device from `ip route get` output.
+// Split out for unit testing.
+func parseRouteGet(out string) (net.IP, string, error) {
+	lines := strings.Split(out, "\n")
+	if len(lines) == 0 {
+		return nil, "", fmt.Errorf("empty route output")
 	}
+	f := strings.Fields(lines[0])
+	var gw net.IP
+	dev := ""
+	for i, tok := range f {
+		if tok == "via" && i+1 < len(f) {
+			gw = net.ParseIP(f[i+1])
+		}
+		if tok == "dev" && i+1 < len(f) {
+			dev = f[i+1]
+		}
+	}
+	if dev == "" {
+		return nil, "", fmt.Errorf("no device in route output: %q", strings.TrimSpace(lines[0]))
+	}
+	return gw, dev, nil
+}
+
+// networkFingerprint captures the signals that say the physical
+// network changed: the gateway/device the SSH endpoint is reached via,
+// the raw default-route table (a DHCP client adds a second default
+// when it hands out a new gateway while TUN is up), and the physical
+// interface address. The main default route alone is not enough: in
+// TUN mode it points at tun0 and never changes.
+type networkFingerprint struct {
+	sshGW     string
+	sshDev    string
+	defRoutes string
+	addr      string
+}
+
+func currentFingerprint(sshHost string) networkFingerprint {
+	var fp networkFingerprint
+	gw, dev, err := RouteTo(sshHost)
+	if err != nil {
+		// No route to the SSH host (yet): fall back to the default
+		// route so a later recovery is still a visible change.
+		gw, dev, err = DefaultRoute()
+	}
+	if err == nil {
+		if gw != nil {
+			fp.sshGW = gw.String()
+		}
+		fp.sshDev = dev
+		if addr, err := InterfaceAddr(dev); err == nil {
+			fp.addr = addr.String()
+		}
+	}
+	if out, err := exec.Command("ip", "route", "show", "default").Output(); err == nil {
+		fp.defRoutes = strings.TrimSpace(string(out))
+	}
+	return fp
+}
+
+// WatchNetworkChanges polls the physical network fingerprint every
+// interval and calls onChange (with the physical gateway + device)
+// when any part of it changes. It stops when ctx is done. The initial
+// fingerprint is captured at start, so a change that happened before
+// the watcher started is not reported. Intended for the
+// network-switch recovery path: the caller rebuilds exception routes
+// and nudges the pool to retry.
+func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost string, onChange func(gw net.IP, dev string)) {
+	prev := currentFingerprint(sshHost)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -515,20 +582,12 @@ func WatchNetworkChanges(ctx context.Context, interval time.Duration, onChange f
 			return
 		case <-ticker.C:
 		}
-		ngw, ndev, err := DefaultRoute()
-		if err != nil {
+		next := currentFingerprint(sshHost)
+		if next == prev {
 			continue
 		}
-		var naddr net.IP
-		if ndev != "" {
-			naddr, _ = InterfaceAddr(ndev)
-		}
-		changed := !gatewayEqual(gw, ngw) || dev != ndev || !addr.Equal(naddr)
-		if !changed {
-			continue
-		}
-		gw, dev, addr = ngw, ndev, naddr
-		onChange(ngw, ndev)
+		prev = next
+		onChange(net.ParseIP(next.sshGW), next.sshDev)
 	}
 }
 

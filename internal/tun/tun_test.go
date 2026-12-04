@@ -5,6 +5,53 @@ import (
 	"testing"
 )
 
+func TestParseRouteGet(t *testing.T) {
+	cases := []struct {
+		name    string
+		out     string
+		wantGW  string
+		wantDev string
+		wantErr bool
+	}{
+		{
+			"via gateway",
+			"158.247.219.151 via 10.200.0.1 dev veth-test src 10.200.0.2 uid 0\n    cache\n",
+			"10.200.0.1", "veth-test", false,
+		},
+		{
+			"directly connected",
+			"10.0.0.5 dev eth0 src 10.0.0.5 uid 0\n    cache\n",
+			"", "eth0", false,
+		},
+		{"unreachable", "RTNETLINK answers: Network is unreachable\n", "", "", true},
+		{"empty", "", "", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw, dev, err := parseRouteGet(tc.out)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got gw=%v dev=%q", gw, dev)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var wantGW net.IP
+			if tc.wantGW != "" {
+				wantGW = net.ParseIP(tc.wantGW)
+			}
+			if (gw == nil) != (wantGW == nil) || (gw != nil && !gw.Equal(wantGW)) {
+				t.Fatalf("gateway = %v, want %v", gw, wantGW)
+			}
+			if dev != tc.wantDev {
+				t.Fatalf("device = %q, want %q", dev, tc.wantDev)
+			}
+		})
+	}
+}
+
 func TestParseDefaultRoute(t *testing.T) {
 	cases := []struct {
 		name    string
