@@ -99,6 +99,54 @@ The `tun` object takes `interface` (default `tun0`), `address`
 `udp.relay` enables the badvpn-udpgw relay (default udpgw address
 `127.0.0.1:7300` on the remote host).
 
+## Deploy to a new machine
+
+Prerequisites: a Linux x86_64 host, `sudo`/root access, and SSH
+access to the remote (tunnel) host. Go 1.22+ is needed only to build
+from source — the binary is static (`CGO_ENABLED=0`), so a copied
+binary runs anywhere with no runtime dependencies.
+
+```bash
+# 1. Get the code. Build from source:
+git clone https://github.com/mikezhang09-code/GoSshVPN.git sshvpn-src
+cd sshvpn-src
+CGO_ENABLED=0 go build -o sshvpn .
+# ... or copy an already-built static binary instead of building.
+
+# 2. Install (root layout; this is the layout the reference
+#    installs use — tokyo-dev and tencent-china both use it)
+sudo mkdir -p /root/sshvpn
+sudo cp sshvpn /root/sshvpn/sshvpn
+sudo cp config.example.json /root/sshvpn/config.json
+# edit /root/sshvpn/config.json: ssh.host, ssh.user, ssh.key_file,
+# pid_file. The other defaults (pool 2, :1080/:8080/:53) are fine.
+
+# 3. SSH key — one dedicated keypair per machine. Never copy a
+#    private key between machines. Generate on the new machine:
+sudo ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N "" -C "<machine>-sshvpn"
+#    Append the public key to the remote host's authorized_keys:
+sudo cat /root/.ssh/id_ed25519.pub
+#    (add that line to <user>@<remote>:~/.ssh/authorized_keys)
+#    Test it before starting sshvpn:
+sudo ssh -i /root/.ssh/id_ed25519 <user>@<remote> 'echo OK'
+
+# 4. systemd (proxy-only; it runs the proxy config, so it makes
+#    no routing changes)
+sudo cp systemd/sshvpn.service /etc/systemd/system/sshvpn.service
+sudo systemctl daemon-reload
+sudo systemctl start sshvpn
+sudo systemctl is-active sshvpn
+```
+
+DNS listens on `127.0.0.1:53` (a privileged port) and TUN mode
+needs `CAP_NET_ADMIN`, so the service runs as root — the unit
+already does that. The unit is installed **disabled**; run
+`sudo systemctl enable sshvpn` only if it should start on boot.
+
+Current deployments (2026-12-04): `tokyo-dev` (149.28.28.12) and
+`tencent-china` / `VM-0-15-ubuntu` (Tailscale 100.108.39.71), both
+tunneling to Seoul (158.247.219.151), each with its own keypair.
+
 ## Run
 
 ```bash
@@ -130,6 +178,63 @@ systemctl is-active sshvpn
 The unit runs the proxy-only `config.json` (`tun` unset), so it makes
 no routing changes. It is installed disabled; enable it only if the
 service should start on boot.
+
+## Operate
+
+Day-to-day commands (all as root / via `sudo`):
+
+```bash
+# service lifecycle
+sudo systemctl status sshvpn
+sudo systemctl start sshvpn
+sudo systemctl stop sshvpn
+sudo systemctl restart sshvpn
+sudo systemctl enable sshvpn    # start on boot (off by default)
+
+# the CLI against the same config
+sudo /root/sshvpn/sshvpn status -c /root/sshvpn/config.json
+sudo /root/sshvpn/sshvpn down -c /root/sshvpn/config.json
+# up in the foreground (blocks); prefer the systemd service instead:
+sudo /root/sshvpn/sshvpn up -c /root/sshvpn/config.json
+
+# logs (sshvpn logs to stdout, captured by the journal)
+sudo journalctl -u sshvpn --no-pager -n 50
+sudo journalctl -u sshvpn -f
+
+# verify the egress is the tunnel endpoint — it must NOT be the
+# machine's own public IP
+curl -s --socks5 127.0.0.1:1080 https://ifconfig.me
+curl -s --proxy http://127.0.0.1:8080 https://ifconfig.me
+dig +short @127.0.0.1 example.com
+
+# after a crash: remove stale TUN/nft artefacts (restores the
+# default route from /run/sshvpn-tun-gateway)
+sudo /root/sshvpn/sshvpn cleanup -c /root/sshvpn/config.json
+```
+
+Operational notes:
+
+- **A crash orphans the `ssh -D` tunnels.** A clean shutdown
+  (`down` / `systemctl stop`) kills them, but `kill -9` leaves the
+  ssh children running (reparented to PID 1). Kill them by hand
+  after a crash (`pgrep -f 'ssh -N -D 127.0.0.1:'`, checking the
+  PPID is 1 first).
+- **GitHub can be unreachable from mainland China.** A `git clone`
+  of this repo from a China VPS can time out (300 s, no route).
+  In that case transfer the source as a tarball over `scp` instead
+  of cloning. (`scp` is the reliable file transfer here; `rsync`
+  over SSH and `git clone` over SSH can fail in restricted
+  environments — plain `ssh` shell commands and `scp` work.)
+- **SSH host key verification.** If a fresh `ssh`/`scp` to a known
+  host fails with "Host key verification failed" (missing
+  `known_hosts` entry), add the key with
+  `ssh-keyscan -t ed25519 <host> >> ~/.ssh/known_hosts` after
+  confirming the fingerprint is the host you expect.
+- **The service is proxy-only by default.** TUN full-VPN mode is
+  off unless the config sets `"tun": {"enabled": true, ...}`.
+  Enabling it changes the machine's default route — test it in a
+  network namespace first (see the verification section below),
+  never on the management session's own namespace.
 
 ## Smoke test (against a working tunnel)
 
