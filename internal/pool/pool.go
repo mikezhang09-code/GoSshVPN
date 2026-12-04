@@ -30,6 +30,7 @@ type Pool struct {
 	log     *log.Logger
 	tunnels []*tunnel
 	stopCh  chan struct{}
+	nudgeCh chan struct{} // wakes supervisors / health loop for an immediate retry (network change)
 	wg      sync.WaitGroup
 	stopped int32
 }
@@ -42,6 +43,7 @@ type tunnel struct {
 	stderr    lockedBuffer
 	healthy   int32 // 1 = healthy, 0 = not
 	inflight  int32
+	gen       uint64 // worker generation, incremented on each launch
 }
 
 // lockedBuffer is a bytes.Buffer safe for concurrent use.
@@ -74,7 +76,16 @@ func (w *lockedBuffer) Reset() {
 
 // New returns a Pool that is not yet started.
 func New(cfg config.SSHConfig, logger *log.Logger) *Pool {
-	return &Pool{cfg: cfg, log: logger, stopCh: make(chan struct{})}
+	return &Pool{cfg: cfg, log: logger, stopCh: make(chan struct{}), nudgeCh: make(chan struct{}, 1)}
+}
+
+// Nudge wakes the supervisors and the health loop for an immediate
+// retry/check, e.g. after the network changed. It never blocks.
+func (p *Pool) Nudge() {
+	select {
+	case p.nudgeCh <- struct{}{}:
+	default:
+	}
 }
 
 // Start allocates a local SOCKS port per tunnel and starts supervision.
@@ -137,41 +148,89 @@ func (p *Pool) Stop() {
 	}
 }
 
-// supervise runs one tunnel, restarting it with backoff until the pool stops.
+// supervise runs one tunnel, restarting it until the pool stops.
+// Retry policy (Swift Sprint 6, N4): a local failure — the network
+// just changed, the address is gone — retries on a flat 2s cadence
+// for 20s, because the route rebuild that fixes it lands ~1s after
+// the change settles; a remote failure uses exponential backoff
+// (1s doubling to 30s). A successful launch resets the backoff, so a
+// tunnel that ran fine and then died retries fast instead of
+// inheriting a 30s sleep from an old failure.
 func (p *Pool) supervise(t *tunnel) {
 	defer p.wg.Done()
 	backoff := time.Second
+	var localUntil time.Time
 	for !p.isStopped() {
 		waitCh, err := p.launch(t)
+		var delay time.Duration
 		if err != nil {
-			p.log.Error("tunnel launch failed", "tunnel", t.id, "err", err)
+			class := ClassifyDialError(err, t.stderr.String())
+			p.log.Error("tunnel launch failed", "tunnel", t.id, "class", string(class), "err", err)
+			delay = p.retryDelay(class, &backoff, &localUntil)
 		} else {
 			p.log.Info("tunnel up", "tunnel", t.id, "socks", t.socksAddr)
+			backoff = time.Second
+			localUntil = time.Time{}
 			err := <-waitCh
 			atomic.StoreInt32(&t.healthy, 0)
 			if p.isStopped() {
 				return
 			}
-			p.log.Warn("tunnel exited", "tunnel", t.id, "err", err, "stderr", t.stderr.String())
+			class := ClassifyDialError(err, t.stderr.String())
+			p.log.Warn("tunnel exited", "tunnel", t.id, "class", string(class), "err", err, "stderr", t.stderr.String())
+			delay = p.retryDelay(class, &backoff, &localUntil)
 		}
 		select {
 		case <-p.stopCh:
 			return
-		case <-time.After(backoff):
-		}
-		if backoff < 30*time.Second {
-			backoff *= 2
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
+		case <-p.nudgeCh:
+			// Network change (or a manual nudge): retry now.
+		case <-time.After(delay):
 		}
 	}
+}
+
+// retryDelay picks the sleep before the next launch attempt for a
+// failure of the given class, advancing the backoff state. Local
+// failures get a flat 2s retry while inside the 20s local window;
+// everything else gets the exponential backoff.
+func (p *Pool) retryDelay(class FailClass, backoff *time.Duration, localUntil *time.Time) time.Duration {
+	now := time.Now()
+	if class == FailLocal {
+		if localUntil.IsZero() {
+			*localUntil = now.Add(20 * time.Second)
+		}
+		if now.Before(*localUntil) {
+			return 2 * time.Second
+		}
+		// Local window expired: fall through to backoff, and stop
+		// treating further failures as part of this episode.
+		*localUntil = time.Time{}
+	} else {
+		*localUntil = time.Time{}
+	}
+	d := *backoff
+	if *backoff < 30*time.Second {
+		*backoff *= 2
+		if *backoff > 30*time.Second {
+			*backoff = 30 * time.Second
+		}
+	}
+	return d
 }
 
 // launch starts one ssh process and waits until its SOCKS listener accepts
 // connections (or the process exits early). It returns a channel that
 // delivers the process exit error.
+//
+// Each launch bumps the tunnel's generation and resets its in-flight
+// count: results (probes, dials) captured against an older generation
+// must not be applied to the new worker (Swift Sprint 2, B1/B3 — a
+// slow probe landing on a relaunched worker that reused the port used
+// to mark it dead).
 func (p *Pool) launch(t *tunnel) (chan error, error) {
+	atomic.AddUint64(&t.gen, 1)
+	atomic.StoreInt32(&t.inflight, 0)
 	args := []string{
 		"-N",
 		"-D", t.socksAddr,
@@ -227,6 +286,8 @@ func (p *Pool) healthLoop() {
 		select {
 		case <-p.stopCh:
 			return
+		case <-p.nudgeCh:
+			p.checkAll()
 		case <-ticker.C:
 			p.checkAll()
 		}
@@ -235,7 +296,20 @@ func (p *Pool) healthLoop() {
 
 func (p *Pool) checkAll() {
 	for _, t := range p.tunnels {
-		healthy := p.probe(t)
+		gen := atomic.LoadUint64(&t.gen)
+		healthy, class := p.probe(t)
+		// A probe that outlived a relaunch belongs to the old worker:
+		// ignore it instead of letting it mark the new worker.
+		if atomic.LoadUint64(&t.gen) != gen {
+			p.log.Debug("stale probe result ignored", "tunnel", t.id)
+			continue
+		}
+		// A local-fault probe (network changing under us) says
+		// nothing about the tunnel: do not mark it unhealthy.
+		if !healthy && class == FailLocal {
+			p.log.Debug("probe failed with local fault, keeping health", "tunnel", t.id)
+			continue
+		}
 		was := atomic.LoadInt32(&t.healthy) == 1
 		if healthy != was {
 			if healthy {
@@ -243,22 +317,24 @@ func (p *Pool) checkAll() {
 				p.log.Info("tunnel healthy", "tunnel", t.id)
 			} else {
 				atomic.StoreInt32(&t.healthy, 0)
-				p.log.Warn("tunnel unhealthy", "tunnel", t.id)
+				p.log.Warn("tunnel unhealthy", "tunnel", t.id, "class", string(class))
 			}
 		}
 	}
 }
 
 // probe dials a well-known address through the tunnel's SOCKS listener.
-func (p *Pool) probe(t *tunnel) bool {
+// It returns the result plus the failure class (FailLocal when the
+// failure is on this machine, e.g. the SOCKS listener itself is gone).
+func (p *Pool) probe(t *tunnel) (bool, FailClass) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c, err := socks5Dial(ctx, t.socksAddr, "1.1.1.1:443")
 	if err != nil {
-		return false
+		return false, ClassifyDialError(err, "")
 	}
 	c.Close()
-	return true
+	return true, ""
 }
 
 // HealthyCount returns the number of tunnels currently marked healthy.
@@ -314,8 +390,14 @@ func (p *Pool) DialContext(ctx context.Context, network, address string) (net.Co
 			return c, nil
 		}
 		lastErr = err
-		atomic.StoreInt32(&t.healthy, 0)
-		p.log.Debug("dial via tunnel failed", "tunnel", t.id, "target", address, "err", err)
+		class := ClassifyDialError(err, "")
+		// A local failure (listener gone, no route) is not the
+		// tunnel's fault: keep its health marking and let the
+		// supervisor's local retry handle it.
+		if class != FailLocal {
+			atomic.StoreInt32(&t.healthy, 0)
+		}
+		p.log.Debug("dial via tunnel failed", "tunnel", t.id, "class", string(class), "target", address, "err", err)
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no SSH tunnels available")
@@ -324,23 +406,38 @@ func (p *Pool) DialContext(ctx context.Context, network, address string) (net.Co
 }
 
 func (p *Pool) dialVia(t *tunnel, ctx context.Context, address string) (net.Conn, error) {
+	gen := atomic.LoadUint64(&t.gen)
 	c, err := socks5Dial(ctx, t.socksAddr, address)
 	if err != nil {
 		return nil, err
 	}
+	// The worker relaunched mid-dial: this connection belongs to the
+	// old generation and must not count against the new one.
+	if atomic.LoadUint64(&t.gen) != gen {
+		c.Close()
+		return nil, fmt.Errorf("tunnel %d relaunched during dial", t.id)
+	}
 	atomic.AddInt32(&t.inflight, 1)
-	return &countedConn{Conn: c, t: t}, nil
+	return &countedConn{Conn: c, t: t, gen: gen}, nil
 }
 
-// countedConn decrements its tunnel's in-flight count on first Close.
+// countedConn decrements its tunnel's in-flight count on first Close,
+// but only if the tunnel is still the generation that opened it (a
+// relaunch resets the count, so a stale close must not drive it
+// negative).
 type countedConn struct {
 	net.Conn
 	t    *tunnel
+	gen  uint64
 	once sync.Once
 }
 
 func (c *countedConn) Close() error {
-	c.once.Do(func() { atomic.AddInt32(&c.t.inflight, -1) })
+	c.once.Do(func() {
+		if atomic.LoadUint64(&c.t.gen) == c.gen {
+			atomic.AddInt32(&c.t.inflight, -1)
+		}
+	})
 	return c.Conn.Close()
 }
 

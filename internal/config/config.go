@@ -109,7 +109,11 @@ func Load(path string) (*Config, error) {
 		c.SSH.PoolSize = 4
 	}
 	if c.SSH.ServerAliveInterval <= 0 {
-		c.SSH.ServerAliveInterval = 15
+		// Swift Sprint 0 found 5s x 2 too aggressive: keepalive
+		// replies queued behind bulk upload data killed workers
+		// after 10-15s, so the default became 10s x 3. We use the
+		// same default; override it in the config if needed.
+		c.SSH.ServerAliveInterval = 10
 	}
 	if c.SSH.ServerAliveCountMax <= 0 {
 		c.SSH.ServerAliveCountMax = 3

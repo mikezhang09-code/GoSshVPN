@@ -40,7 +40,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.2.0-phase2"
+const version = "0.3.0-phase3"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -157,6 +157,17 @@ func cmdUp(args []string) {
 			p.Stop()
 			os.Exit(1)
 		}
+	} else {
+		// Proxy-only mode still watches for network changes: the
+		// routes matter less here, but a gateway switch still
+		// breaks every ssh dial, so nudge the pool to retry at
+		// once (Phase 3, Item 3) instead of waiting out backoff.
+		watchCtx, watchCancel := context.WithCancel(context.Background())
+		defer watchCancel()
+		go tun.WatchNetworkChanges(watchCtx, 2*time.Second, func(gw net.IP, dev string) {
+			logger.Info("network change detected (proxy mode)", "gateway", gw.String(), "dev", dev)
+			p.Nudge()
+		})
 	}
 	if err := writePID(cfg.PIDFile, os.Getpid()); err != nil {
 		logger.Error("write pidfile failed", "err", err)

@@ -26,18 +26,20 @@ import (
 
 // Mode is a running TUN mode instance.
 type Mode struct {
-	cfg     *config.Config
-	pool    *pool.Pool
-	dns     *dns.Server
-	router  *split.Router
-	log     *log.Logger
-	dev     *tun.Device
-	stack   *tcpip.Stack
-	relay   *udpgw.Client
-	writeMu sync.Mutex
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	stopped bool
+	cfg         *config.Config
+	pool        *pool.Pool
+	dns         *dns.Server
+	router      *split.Router
+	log         *log.Logger
+	dev         *tun.Device
+	stack       *tcpip.Stack
+	relay       *udpgw.Client
+	writeMu     sync.Mutex
+	stopCh      chan struct{}
+	watchCtx    context.Context
+	watchCancel context.CancelFunc
+	wg          sync.WaitGroup
+	stopped     bool
 }
 
 // Start brings up TUN mode: device, routing, nft rules, packet loop.
@@ -114,6 +116,31 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 		}
 	}
 	m.stack = tcpip.NewStack(p.DialContext, logger)
+	// Network-switch watcher (Phase 3, Item 3 — Swift N4): poll the
+	// default route + physical interface address every 2s. On a
+	// change, rebuild the exception routes via the new gateway,
+	// re-arm the kill switch (management peers may have changed),
+	// and nudge the pool to retry immediately instead of waiting
+	// out its backoff.
+	m.watchCtx, m.watchCancel = context.WithCancel(context.Background())
+	go tun.WatchNetworkChanges(m.watchCtx, 2*time.Second, func(gw net.IP, dev string) {
+		logger.Info("network change detected", "gateway", gw.String(), "dev", dev)
+		mgmt := killswitch.ManagementPeers()
+		if err := m.dev.RebuildExceptions(gw, m.cfg.SSH.Host, m.router.CIDRs(), mgmt); err != nil {
+			logger.Warn("exception route rebuild failed", "err", err)
+		}
+		if err := killswitch.Rearm(killswitch.Params{
+			Interface: m.dev.Name,
+			SSHHost:   m.cfg.SSH.Host,
+			Direct:    m.router.CIDRs(),
+			Kill:      m.cfg.Tun.KillSwitch,
+		}, logger); err != nil {
+			// The old table stays in place (Rearm is atomic), so a
+			// failed re-arm leaves the previous protection up.
+			logger.Warn("killswitch re-arm after network change failed", "err", err)
+		}
+		p.Nudge()
+	})
 	m.wg.Add(1)
 	go m.readLoop()
 	m.wg.Add(1)
@@ -141,6 +168,9 @@ func (m *Mode) Stop() {
 	}
 	m.stopped = true
 	close(m.stopCh)
+	if m.watchCancel != nil {
+		m.watchCancel()
+	}
 	if m.stack != nil {
 		m.stack.Close()
 	}

@@ -1,4 +1,4 @@
-# sshvpn — Linux SSH VPN (Phase 2)
+# sshvpn — Linux SSH VPN (Phase 3)
 
 A Linux SSH VPN client in Go. It keeps a pool of OpenSSH `-D` (dynamic
 SOCKS5) tunnels to a remote host and serves three local services on top
@@ -40,10 +40,23 @@ full-UDP relay.
 - `internal/pool` — spawns and supervises `ssh -D` processes, health
   checks each tunnel (SOCKS5 CONNECT to 1.1.1.1:443), restarts with
   backoff, picks the least-loaded healthy tunnel per connection.
+  Phase 3 classifies failures as local / remote / unknown: local
+  faults retry on a flat 2s cadence for 20s and never mark a tunnel
+  unhealthy, remote faults use exponential backoff; each launch bumps
+  a per-tunnel generation so stale probe/dial results are ignored;
+  `Nudge()` wakes supervisors immediately after a network change.
+  Keepalive default is 10s x 3 (was 15s x 3).
 - `internal/socks5` — SOCKS5 server.
 - `internal/httpproxy` — HTTP CONNECT + absolute-URI proxy.
 - `internal/dns` — UDP/53 listener, DNS-over-TCP via the pool,
   TTL cache, EDNS size handling, SERVFAIL on upstream failure.
+  Phase 3 bounds it (Swift N2): 256 outstanding questions, 32
+  waiters per question (identical questions coalesce onto one
+  upstream query), 2 reused TCP connections per upstream / 6 total /
+  64 queries per connection, one 5s deadline per query covering
+  queueing + all upstream attempts; failures are classified and only
+  timeouts + failed connections count against an upstream's health
+  (3 in a row rests it 30s); counters via `Server.Stats()`.
 - `internal/config` — JSON config loading with defaults.
 - `internal/log` — leveled stdout logging.
 - `internal/relay` — bidirectional copy with half-close.
@@ -54,7 +67,13 @@ Phase 2 adds:
   default route via the TUN device + exception routes via the normal
   gateway for the SSH endpoint, the management SSH session and
   split-tunnel direct CIDRs), records the pre-TUN gateway in
-  `/run/sshvpn-tun-gateway` for crash recovery.
+  `/run/sshvpn-tun-gateway` for crash recovery. The state file also
+  records the run owner (`# owner_pid=`, `# profile=`,
+  `# kill_switch=`, `# started=`) so `sshvpn cleanup` can refuse to
+  tear down a live run's table; `RebuildExceptions` re-installs the
+  exception routes via a new gateway after a network change, and
+  `WatchNetworkChanges` polls the default route + interface address
+  every 2s (Phase 3, Swift N4).
 - `internal/tunmode` — packet loop: TCP to the userspace stack, UDP/53
   to the DNS-over-TCP service, other UDP to the badvpn-udpgw relay when
   detected, everything else dropped.
@@ -68,9 +87,29 @@ Phase 2 adds:
   loopback, the SSH endpoint, the management SSH session, the TUN
   interface and split direct destinations, drops everything else.
   The table survives a crash (fail-closed) and is removed by clean
-  shutdown or by `sshvpn cleanup`.
+  shutdown or by `sshvpn cleanup`. Phase 3: `Arm` is atomic
+  (delete+create in one `nft -f` transaction, never Disarm-then-Arm)
+  and verified after every apply (`nft list table` must show the
+  filtering chain), with 3x/2s retry; `tunmode.Start` arms the kill
+  switch *before* restoring the normal default route, and any error
+  after arming fails closed (no route restored, table stays armed —
+  run `sshvpn cleanup` to restore connectivity).
 - `internal/udpgw` — badvpn-udpgw probe + multiplexed relay client.
 - `systemd/sshvpn.service` — systemd unit (proxy-only `config.json`).
+
+Phase 3 (SwiftSshVPN Sprint 5 N2 + Sprint 6 N4 ports) adds:
+
+- **Fail-closed restart**: kill-switch arming moved before route
+  restoration, atomic + verified, owner recorded in the state file
+  (see `internal/killswitch` and `internal/tun` above).
+- **Bounded DNS forwarder**: limits, coalescing, reused connections,
+  single 5s deadline, resolver health (see `internal/dns` above).
+- **Network-switch recovery**: a watcher polls the default route
+  every 2s; on a change it rebuilds the exception routes, re-arms
+  the kill switch and nudges the pool, and local dial failures retry
+  every 2s for 20s instead of backing off to 30s (see
+  `internal/pool` above). In proxy-only mode the watcher only nudges
+  the pool.
 
 ## Build
 
