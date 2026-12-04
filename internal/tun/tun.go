@@ -531,15 +531,43 @@ func parseRouteGet(out string) (net.IP, string, error) {
 
 // networkFingerprint captures the signals that say the physical
 // network changed: the gateway/device the SSH endpoint is reached via,
-// the raw default-route table (a DHCP client adds a second default
-// when it hands out a new gateway while TUN is up), and the physical
-// interface address. The main default route alone is not enough: in
-// TUN mode it points at tun0 and never changes.
+// the gateway of any default route that has one (a DHCP client adds
+// a second default when it hands out a new gateway while TUN is up —
+// that gateway is the one exception routes must move to), the raw
+// default-route table, the physical interface address, and the
+// physical interface link state (a flap changes neither the address
+// nor the routes, but it kills the tunnels). The main default route
+// alone is not enough: in TUN mode it points at tun0 and never
+// changes.
 type networkFingerprint struct {
 	sshGW     string
 	sshDev    string
+	newGW     string
 	defRoutes string
 	addr      string
+	link      string
+}
+
+// parseLinkState extracts the operstate + flags from `ip link show`
+// output, e.g. "UP,LOWER_UP" or "DOWN". Split out for unit testing.
+func parseLinkState(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		state := ""
+		flags := ""
+		for i, tok := range f {
+			if tok == "state" && i+1 < len(f) {
+				state = f[i+1]
+			}
+			if strings.HasPrefix(tok, "<") && strings.HasSuffix(tok, ">") {
+				flags = strings.Trim(tok, "<>")
+			}
+		}
+		if state != "" || flags != "" {
+			return state + "," + flags
+		}
+	}
+	return ""
 }
 
 func currentFingerprint(sshHost string) networkFingerprint {
@@ -558,20 +586,41 @@ func currentFingerprint(sshHost string) networkFingerprint {
 		if addr, err := InterfaceAddr(dev); err == nil {
 			fp.addr = addr.String()
 		}
+		if out, err := exec.Command("ip", "link", "show", "dev", dev).Output(); err == nil {
+			fp.link = parseLinkState(string(out))
+		}
 	}
 	if out, err := exec.Command("ip", "route", "show", "default").Output(); err == nil {
 		fp.defRoutes = strings.TrimSpace(string(out))
+		// First default with a gateway wins: in TUN mode the
+		// tun0 default has none, so a DHCP-added default via
+		// the new gateway is the one that matters.
+		for _, line := range strings.Split(fp.defRoutes, "\n") {
+			f := strings.Fields(line)
+			for i, tok := range f {
+				if tok == "via" && i+1 < len(f) {
+					fp.newGW = f[i+1]
+					break
+				}
+			}
+			if fp.newGW != "" {
+				break
+			}
+		}
 	}
 	return fp
 }
 
 // WatchNetworkChanges polls the physical network fingerprint every
-// interval and calls onChange (with the physical gateway + device)
-// when any part of it changes. It stops when ctx is done. The initial
-// fingerprint is captured at start, so a change that happened before
-// the watcher started is not reported. Intended for the
-// network-switch recovery path: the caller rebuilds exception routes
-// and nudges the pool to retry.
+// interval and calls onChange (with the new physical gateway +
+// device) when any part of it changes. The gateway passed is the one
+// from a default route when there is one (e.g. a DHCP-added default
+// via the new gateway), falling back to the gateway the SSH endpoint
+// is reached via. It stops when ctx is done. The initial fingerprint
+// is captured at start, so a change that happened before the watcher
+// started is not reported. Intended for the network-switch recovery
+// path: the caller rebuilds exception routes and nudges the pool to
+// retry.
 func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost string, onChange func(gw net.IP, dev string)) {
 	prev := currentFingerprint(sshHost)
 	ticker := time.NewTicker(interval)
@@ -587,7 +636,11 @@ func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost st
 			continue
 		}
 		prev = next
-		onChange(net.ParseIP(next.sshGW), next.sshDev)
+		gw := next.newGW
+		if gw == "" {
+			gw = next.sshGW
+		}
+		onChange(net.ParseIP(gw), next.sshDev)
 	}
 }
 

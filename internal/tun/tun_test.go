@@ -5,6 +5,25 @@ import (
 	"testing"
 )
 
+func TestParseLinkState(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want string
+	}{
+		{"up", "4: veth-test@if5: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000\n", "UP,BROADCAST,MULTICAST,UP,LOWER_UP"},
+		{"down", "4: veth-test@if5: <BROADCAST,MULTICAST> mtu 1500 qdisc noqueue state DOWN group default qlen 1000\n", "DOWN,BROADCAST,MULTICAST"},
+		{"empty", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseLinkState(tc.out); got != tc.want {
+				t.Fatalf("parseLinkState = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseRouteGet(t *testing.T) {
 	cases := []struct {
 		name    string
