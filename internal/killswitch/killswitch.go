@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"sshvpn/internal/log"
 )
@@ -126,17 +127,40 @@ func splitAddr(s string) (net.IP, int, bool) {
 }
 
 // Arm installs the nft table with the filter chain when p.Kill is set.
-// It first removes any stale table of the same name.
+//
+// Arm is atomic: the old table (if any) is deleted and the new one
+// created in a single `nft -f` transaction, so there is never a window
+// with no rules. It never does Disarm-then-Arm: an earlier version did,
+// and every restart passed through a window with the direct route
+// restored and no filter table. After applying, Arm verifies the table
+// actually exists (and the filtering chain when Kill is set) instead of
+// trusting the nft exit code alone, retrying transient failures 3x with
+// 2s backoff while the old table/route state is untouched. Only call
+// Disarm on a clean shutdown; on a failed start the table stays armed
+// (fail-closed).
 func Arm(p Params, logger *log.Logger) error {
-	Disarm()
-	return applyRuleset(buildRuleset(p), logger, p)
+	// Only include the delete when a table actually exists: deleting a
+	// nonexistent table makes the whole `nft -f` transaction fail, which
+	// would break a first start (no stale table yet). When a table does
+	// exist, delete+create stay in one transaction (atomic replace).
+	rs := buildRuleset(p)
+	if TableExists() {
+		rs = "delete table inet " + tableName + "\n" + rs
+	}
+	if err := applyRulesetWithRetry(rs, logger, p); err != nil {
+		return err
+	}
+	return Verify(p)
 }
 
 // Rearm atomically replaces the table (delete + create in one nft
 // transaction) so a config reload never leaves a window with no rules.
+// It is the same atomic path Arm uses.
 func Rearm(p Params, logger *log.Logger) error {
-	rs := "delete table inet " + tableName + "\n" + buildRuleset(p)
-	return applyRuleset(rs, logger, p)
+	if err := Arm(p, logger); err != nil {
+		return err
+	}
+	return nil
 }
 
 func buildRuleset(p Params) string {
@@ -175,6 +199,46 @@ func applyRuleset(rs string, logger *log.Logger, p Params) error {
 		return fmt.Errorf("nft -f: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	logger.Info("killswitch armed", "kill", p.Kill, "direct", len(p.Direct))
+	return nil
+}
+
+// applyRulesetWithRetry applies a ruleset, retrying transient nft
+// failures 3x with 2s backoff. The old table/route state is untouched
+// while retrying, so a transient failure never leaves the machine
+// unprotected. Callers must not have restored the direct route (or
+// disarmed) before calling this.
+func applyRulesetWithRetry(rs string, logger *log.Logger, p Params) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(2 * time.Second)
+		}
+		err = applyRuleset(rs, logger, p)
+		if err == nil {
+			return nil
+		}
+		logger.Warn("killswitch apply failed, retrying", "attempt", attempt+1, "err", err)
+	}
+	return fmt.Errorf("killswitch apply failed after 3 attempts: %w", err)
+}
+
+// TableExists reports whether the nft table currently exists.
+func TableExists() bool {
+	return exec.Command("nft", "list", "table", "inet", tableName).Run() == nil
+}
+
+// Verify confirms the ruleset is actually loaded: the table must exist,
+// and when p.Kill is set the filtering chain must be present. This
+// catches cases where `nft -f` exited 0 but the rules did not take
+// effect (or were removed by another process in between).
+func Verify(p Params) error {
+	out, err := Ruleset()
+	if err != nil {
+		return fmt.Errorf("killswitch verify: table inet %s not listed: %w", tableName, err)
+	}
+	if p.Kill && !strings.Contains(out, "chain filtering") {
+		return fmt.Errorf("killswitch verify: table inet %s has no filtering chain", tableName)
+	}
 	return nil
 }
 

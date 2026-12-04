@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -42,35 +43,63 @@ type Mode struct {
 // Start brings up TUN mode: device, routing, nft rules, packet loop.
 // The pool must already be started and healthy, and the DNS server must
 // already be running (its ResolvePacket is used for TUN DNS queries).
+//
+// Startup ordering is fail-closed (Phase 3, Item 1 — the Swift round-6
+// lesson: a restart must never pass through a state with traffic
+// unblocked):
+//  1. Open the device and arm the kill switch FIRST, while the stale
+//     routes from a crashed run are still in place. The nft rules only
+//     need the SSH host / direct CIDRs / management peers, not the
+//     gateway, so they can be installed before any route is touched.
+//     Arm is atomic (delete+create in one transaction) and verified.
+//  2. Only then clean up stale artefacts (CleanupAll restores the
+//     normal default route) — the filter table is already up, so the
+//     restored route cannot leak.
+//  3. Setup installs exception routes and moves the default via tun0,
+//     then Rearm with the final parameters.
+//  4. On any error after arming, Start fails WITHOUT restoring the
+//     direct route: the device is closed (the kernel deletes tun0 and
+//     its default route with it) and the nft table stays armed, so the
+//     machine is offline, not leaking. Run `sshvpn cleanup` to restore
+//     connectivity. The error is logged loudly for exactly that reason.
 func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Router, logger *log.Logger) (*Mode, error) {
-	// Clean up stale artefacts from a crashed run first.
-	tun.CleanupAll(cfg.Tun.Interface)
-	killswitch.Disarm()
-
 	dev, err := tun.Open(cfg.Tun.Interface, logger)
 	if err != nil {
 		return nil, err
 	}
+	dev.SetOwner(os.Getpid(), cfg.Profile, cfg.Tun.KillSwitch)
 	m := &Mode{cfg: cfg, pool: p, dns: ds, router: router, log: logger, dev: dev, stopCh: make(chan struct{})}
-	// The management peers are detected live so the SSH session back to
-	// this machine is never cut off; they get exception routes via the
-	// normal gateway, as do the SSH endpoint and split direct CIDRs.
+
+	// 1. Arm the kill switch before touching any route.
 	mgmt := killswitch.ManagementPeers()
 	logger.Info("management peers detected", "peers", ips(mgmt))
-	if err := dev.Setup(cfg.Tun.Address, cfg.Tun.MTU, cfg.SSH.Host, router.CIDRs(), mgmt); err != nil {
-		dev.Close()
-		return nil, err
-	}
-	// nft filter rules (kill switch backstop).
-	if err := killswitch.Arm(killswitch.Params{
+	armParams := killswitch.Params{
 		Interface: dev.Name,
 		SSHHost:   cfg.SSH.Host,
 		Direct:    router.CIDRs(),
 		Kill:      cfg.Tun.KillSwitch,
-	}, logger); err != nil {
-		dev.Teardown()
+	}
+	if err := killswitch.Arm(armParams, logger); err != nil {
+		// Fail closed: do NOT clean up stale routes and do NOT restore
+		// the direct route. The old (possibly dead) tun0 default stays,
+		// so traffic is blocked, not leaked.
 		dev.Close()
-		return nil, fmt.Errorf("killswitch arm: %w", err)
+		return nil, fmt.Errorf("killswitch arm (fail-closed, routes untouched — run `sshvpn cleanup` to restore connectivity): %w", err)
+	}
+	// 2. Clean up stale artefacts from a crashed run. The filter table
+	// is already armed, so restoring the normal default route here
+	// cannot leak.
+	tun.CleanupAll(cfg.Tun.Interface)
+	// 3. Install routing, then re-arm with the final parameters.
+	if err := dev.Setup(cfg.Tun.Address, cfg.Tun.MTU, cfg.SSH.Host, router.CIDRs(), mgmt); err != nil {
+		// Fail closed: close the device (kernel deletes tun0 and its
+		// default route) and leave the nft table armed.
+		dev.Close()
+		return nil, fmt.Errorf("tun setup failed (fail-closed, kill switch still armed — run `sshvpn cleanup` to restore connectivity): %w", err)
+	}
+	if err := killswitch.Rearm(armParams, logger); err != nil {
+		dev.Close()
+		return nil, fmt.Errorf("killswitch re-arm (fail-closed, kill switch still armed — run `sshvpn cleanup` to restore connectivity): %w", err)
 	}
 	// udpgw auto-detection (only when relay is enabled in config).
 	if cfg.UDP.Relay {
@@ -100,6 +129,12 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 // goroutines so the readLoop's blocked Read returns promptly (Close
 // interrupts it via the device done channel); Teardown then restores the
 // default route and removes the exception routes.
+//
+// The Disarm-before-Teardown order here is safe, unlike the old Start
+// order: closing the device deletes tun0, and the kernel removes the
+// default-via-tun0 route with it, so between Disarm and Teardown there
+// is no default route at all — traffic is blocked by the lack of a
+// route, not by the (just removed) filter table.
 func (m *Mode) Stop() {
 	if m.stopped {
 		return

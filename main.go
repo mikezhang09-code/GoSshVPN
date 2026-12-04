@@ -273,6 +273,13 @@ func cmdCleanup(args []string) {
 		fmt.Fprintf(os.Stderr, "sshvpn is running (pid %d); stop it first\n", pid)
 		os.Exit(1)
 	}
+	// Never remove the nft table or restore routes under a live owner:
+	// the pidfile may be stale/missing while the process still runs.
+	// The state file records the owner pid for exactly this check.
+	if alive, ownerPID := tun.StateOwnerAlive(); alive {
+		fmt.Fprintf(os.Stderr, "refusing cleanup: TUN run owned by live pid %d; stop sshvpn first\n", ownerPID)
+		os.Exit(1)
+	}
 	tun.CleanupAll(cfg.Tun.Interface)
 	killswitch.Disarm()
 	_ = os.Remove(cfg.PIDFile)

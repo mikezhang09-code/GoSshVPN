@@ -22,11 +22,13 @@
 package tun
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -68,6 +70,111 @@ type Device struct {
 
 	gateway    net.IP   // normal default gateway, recorded at Setup
 	exceptions []string // CIDRs given an exception route via the gateway
+
+	// Owner of the current TUN run, recorded in the state file so a
+	// later instance can tell a live run's artefacts from a stale
+	// crashed run's. Set with SetOwner before Setup.
+	ownerPID     int
+	ownerProfile string
+	ownerKill    bool
+}
+
+// SetOwner records who owns this TUN run (process id, profile name, and
+// whether the kill switch is armed). It must be called before Setup;
+// the values are written to the gateway state file.
+func (d *Device) SetOwner(pid int, profile string, killSwitch bool) {
+	d.ownerPID = pid
+	d.ownerProfile = profile
+	d.ownerKill = killSwitch
+}
+
+// State describes a previous TUN run as recorded in the state file.
+type State struct {
+	Gateway    net.IP
+	Exceptions []string
+	OwnerPID   int
+	Profile    string
+	KillSwitch bool
+	Started    string
+}
+
+// ReadState parses the gateway state file. ok is false when the file
+// does not exist or is unreadable.
+func ReadState() (State, bool) {
+	var st State
+	data, err := os.ReadFile(gatewayStateFile)
+	if err != nil {
+		return st, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			kv := strings.TrimSpace(strings.TrimPrefix(line, "#"))
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			switch strings.TrimSpace(k) {
+			case "owner_pid":
+				st.OwnerPID, _ = strconv.Atoi(strings.TrimSpace(v))
+			case "profile":
+				st.Profile = strings.TrimSpace(v)
+			case "kill_switch":
+				st.KillSwitch = strings.TrimSpace(v) == "true"
+			case "started":
+				st.Started = strings.TrimSpace(v)
+			}
+			continue
+		}
+		if st.Gateway == nil {
+			st.Gateway = net.ParseIP(line)
+			continue
+		}
+		st.Exceptions = append(st.Exceptions, line)
+	}
+	if st.Gateway == nil {
+		return st, false
+	}
+	return st, true
+}
+
+// StateOwnerAlive reports whether the state file names an owner process
+// that is still running. A live owner means the nft table and routes
+// belong to a running instance and must not be removed by cleanup.
+func StateOwnerAlive() (bool, int) {
+	st, ok := ReadState()
+	if !ok || st.OwnerPID <= 0 {
+		return false, 0
+	}
+	if err := syscall.Kill(st.OwnerPID, 0); err != nil {
+		return false, st.OwnerPID
+	}
+	return true, st.OwnerPID
+}
+
+// writeState writes the gateway state file. Format: first line is the
+// gateway, then `# key=value` owner comment lines, then one exception
+// CIDR per line. Comment lines are skipped when the file is parsed, and
+// line 1 stays the gateway for backward compatibility with older
+// readers (and older state files without comments still parse).
+func (d *Device) writeState() {
+	var sb strings.Builder
+	sb.WriteString(d.gateway.String() + "\n")
+	if d.ownerPID > 0 {
+		fmt.Fprintf(&sb, "# owner_pid=%d\n", d.ownerPID)
+		fmt.Fprintf(&sb, "# profile=%s\n", d.ownerProfile)
+		fmt.Fprintf(&sb, "# kill_switch=%v\n", d.ownerKill)
+		fmt.Fprintf(&sb, "# started=%s\n", time.Now().UTC().Format(time.RFC3339))
+	}
+	for _, c := range d.exceptions {
+		sb.WriteString(c + "\n")
+	}
+	if err := os.WriteFile(gatewayStateFile, []byte(sb.String()), 0o644); err != nil {
+		d.log.Warn("write gateway state file failed", "err", err)
+	}
 }
 
 // Open creates a TUN device with the requested name (the kernel may assign
@@ -188,7 +295,7 @@ func toCIDR(s string) string {
 // exception routes for sshHost, mgmtPeers and direct CIDRs via the normal
 // gateway, and points the main default route at the TUN device.
 func (d *Device) Setup(address string, mtu int, sshHost string, direct []string, mgmtPeers []net.IP) error {
-	gw, err := DefaultGateway()
+	gw, _, err := DefaultRoute()
 	if err != nil {
 		return fmt.Errorf("find default gateway: %w", err)
 	}
@@ -218,16 +325,9 @@ func (d *Device) Setup(address string, mtu int, sshHost string, direct []string,
 		addException(c)
 	}
 
-	// Record the gateway and the exception routes for crash recovery, then
-	// move the default route. State file format: first line is the gateway,
-	// subsequent lines are the exception CIDRs (removed by CleanupAll).
-	state := gw.String() + "\n" + strings.Join(d.exceptions, "\n")
-	if len(d.exceptions) > 0 {
-		state += "\n"
-	}
-	if err := os.WriteFile(gatewayStateFile, []byte(state), 0o644); err != nil {
-		d.log.Warn("write gateway state file failed", "err", err)
-	}
+	// Record the gateway, owner and exception routes for crash
+	// recovery, then move the default route.
+	d.writeState()
 	if err := run("ip", "addr", "add", address, "dev", d.Name); err != nil {
 		return fmt.Errorf("ip addr add: %w", err)
 	}
@@ -268,14 +368,12 @@ func (d *Device) Teardown() {
 // route cannot be restored automatically; the caller should re-add it by
 // hand.
 func CleanupAll(iface string) {
+	st, ok := ReadState()
 	gw := ""
 	var exceptions []string
-	if data, err := os.ReadFile(gatewayStateFile); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-		if len(lines) > 0 && lines[0] != "" {
-			gw = lines[0]
-			exceptions = lines[1:]
-		}
+	if ok {
+		gw = st.Gateway.String()
+		exceptions = st.Exceptions
 	}
 	runOK("ip", "route", "del", "default", "dev", iface)
 	if gw != "" {
@@ -291,22 +389,152 @@ func CleanupAll(iface string) {
 	runOK("ip", "addr", "flush", "dev", iface)
 }
 
-// DefaultGateway returns the default gateway of the main routing table
-// (the normal, non-tunnel gateway).
-func DefaultGateway() (net.IP, error) {
+// DefaultRoute returns the default gateway and the device carrying the
+// default route, parsed from `ip route show default`. The device is
+// empty when no default route exists.
+func DefaultRoute() (net.IP, string, error) {
 	out, err := exec.Command("ip", "route", "show", "default").Output()
 	if err != nil {
-		return nil, fmt.Errorf("ip route show default: %w", err)
+		return nil, "", fmt.Errorf("ip route show default: %w", err)
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	return parseDefaultRoute(string(out))
+}
+
+// parseDefaultRoute extracts gateway + device from `ip route` output.
+// It is split out for unit testing.
+func parseDefaultRoute(out string) (net.IP, string, error) {
+	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
+		if len(f) == 0 || f[0] != "default" {
+			continue
+		}
+		var gw net.IP
+		dev := ""
 		for i, tok := range f {
 			if tok == "via" && i+1 < len(f) {
-				if ip := net.ParseIP(f[i+1]); ip != nil {
-					return ip, nil
-				}
+				gw = net.ParseIP(f[i+1])
+			}
+			if tok == "dev" && i+1 < len(f) {
+				dev = f[i+1]
+			}
+		}
+		if gw != nil {
+			return gw, dev, nil
+		}
+		// "default dev tun0" (no gateway): return the device with no gw.
+		if dev != "" {
+			return nil, dev, nil
+		}
+	}
+	return nil, "", fmt.Errorf("no default gateway found")
+}
+
+// InterfaceAddr returns the primary IPv4 address of an interface,
+// parsed from `ip -4 addr show dev <iface>`.
+func InterfaceAddr(iface string) (net.IP, error) {
+	out, err := exec.Command("ip", "-4", "addr", "show", "dev", iface).Output()
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) >= 2 && f[0] == "inet" {
+			if ip, _, err := net.ParseCIDR(f[1]); err == nil {
+				return ip, nil
 			}
 		}
 	}
-	return nil, fmt.Errorf("no default gateway found")
+	return nil, fmt.Errorf("no IPv4 address on %s", iface)
+}
+
+// RebuildExceptions re-installs the exception routes (SSH endpoint,
+// management peers, split direct CIDRs) via a new gateway after the
+// network changed (new default gateway or new interface address). The
+// old exception routes via the previous gateway are removed first, the
+// gateway and state file are updated, and the default route via the TUN
+// device is left untouched. It is a no-op returning nil when nothing
+// changed.
+func (d *Device) RebuildExceptions(gw net.IP, sshHost string, direct []string, mgmtPeers []net.IP) error {
+	if gw == nil {
+		return fmt.Errorf("no gateway for exception rebuild")
+	}
+	if d.gateway != nil && gw.Equal(d.gateway) {
+		return nil
+	}
+	old := d.gateway
+	for _, cidr := range d.exceptions {
+		runOK("ip", "route", "del", cidr, "via", old.String())
+	}
+	d.exceptions = nil
+	d.gateway = gw
+	add := func(dst string) {
+		cidr := toCIDR(dst)
+		runOK("ip", "route", "del", cidr, "via", gw.String())
+		if err := run("ip", "route", "add", cidr, "via", gw.String()); err != nil {
+			d.log.Warn("exception route rebuild failed", "dst", cidr, "err", err)
+			return
+		}
+		d.exceptions = append(d.exceptions, cidr)
+	}
+	if sshHost != "" {
+		add(sshHost)
+	}
+	for _, ip := range mgmtPeers {
+		if ip != nil {
+			add(ip.String())
+		}
+	}
+	for _, c := range direct {
+		add(c)
+	}
+	d.writeState()
+	d.log.Info("exception routes rebuilt", "gateway", gw.String(), "exceptions", len(d.exceptions))
+	return nil
+}
+
+// WatchNetworkChanges polls the default route and the physical
+// interface address every interval and calls onChange when either
+// changes. It stops when ctx is done. The initial route is captured at
+// start, so a change that happened before the watcher started is not
+// reported. Intended for the network-switch recovery path: the caller
+// rebuilds exception routes and nudges the pool to retry.
+func WatchNetworkChanges(ctx context.Context, interval time.Duration, onChange func(gw net.IP, dev string)) {
+	gw, dev, err := DefaultRoute()
+	if err != nil {
+		gw, dev = nil, ""
+	}
+	var addr net.IP
+	if dev != "" {
+		addr, _ = InterfaceAddr(dev)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		ngw, ndev, err := DefaultRoute()
+		if err != nil {
+			continue
+		}
+		var naddr net.IP
+		if ndev != "" {
+			naddr, _ = InterfaceAddr(ndev)
+		}
+		changed := !gatewayEqual(gw, ngw) || dev != ndev || !addr.Equal(naddr)
+		if !changed {
+			continue
+		}
+		gw, dev, addr = ngw, ndev, naddr
+		onChange(ngw, ndev)
+	}
+}
+
+func gatewayEqual(a, b net.IP) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Equal(b)
 }
