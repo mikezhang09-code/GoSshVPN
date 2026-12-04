@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,76 @@ import (
 
 // DialFunc dials an address through the tunnel pool.
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+// DNS limits (Swift Sprint 5, plan N2 — same numbers). They bound the
+// forwarder so a flood or a dead upstream cannot wedge it: without
+// bounds, silent drops make clients retry from new source ports, and
+// each retry is a new upstream session.
+const (
+	maxOutstanding      = 256             // outstanding distinct questions
+	maxWaiters          = 32              // waiters coalesced onto one question
+	maxConnsPerResolver = 2               // reused TCP connections per upstream
+	maxTotalConns       = 6               // reused TCP connections in total
+	maxQueriesPerConn   = 64              // queries per reused connection, then rotate
+	queryTimeout        = 5 * time.Second // ONE deadline per query, covering queueing + all upstream attempts
+	resolverFailStreak  = 3               // consecutive timeout/conn failures before an upstream is rested
+	resolverRestFor     = 30 * time.Second
+)
+
+// failClass classifies why a DNS query failed. Only timedOut and
+// failed connections (failUpstream with countAgainstHealth) count
+// against a resolver's health — a cancelled or overloaded query says
+// nothing about the upstream.
+type failClass string
+
+const (
+	failCancelled  failClass = "cancelled"
+	failOverloaded failClass = "overloaded"
+	failTimedOut   failClass = "timed_out"
+	failUpstream   failClass = "upstream_failed"
+	failNoWorker   failClass = "no_worker"
+)
+
+// Stats is a snapshot of forwarder counters.
+type Stats struct {
+	Queries          uint64
+	CacheHits        uint64
+	UpstreamFailures uint64
+	Overloads        uint64
+	Timeouts         uint64
+	ServFail         uint64
+	Cancelled        uint64
+	Outstanding      int
+	OldestPendingAge time.Duration
+}
+
+// pendingQuery is one in-flight upstream question. Duplicate queries
+// for the same question wait on done instead of opening another
+// upstream connection (coalescing).
+type pendingQuery struct {
+	done    chan struct{}
+	resp    []byte
+	err     error
+	class   failClass
+	waiters int
+	created time.Time
+}
+
+// pooledConn is one reused TCP connection to an upstream resolver.
+type pooledConn struct {
+	conn   net.Conn
+	used   int // queries served on this connection
+	inUse  bool
+	closed bool
+}
+
+// resolverState is the per-upstream connection pool + health.
+type resolverState struct {
+	mu             sync.Mutex
+	conns          []*pooledConn
+	consecFails    int
+	unhealthyUntil time.Time
+}
 
 // Server is a UDP DNS listener that forwards over TCP.
 type Server struct {
@@ -34,6 +105,43 @@ type Server struct {
 	conn  *net.UDPConn
 	done  chan struct{}
 	wg    sync.WaitGroup
+
+	pendingMu sync.Mutex
+	pending   map[string]*pendingQuery
+
+	resolversMu sync.Mutex
+	resolvers   map[string]*resolverState
+	totalConns  int
+
+	statsMu sync.Mutex
+	stats   Stats
+}
+
+// Stats returns a snapshot of the forwarder counters, including how
+// many questions are outstanding and how old the oldest one is.
+func (s *Server) Stats() Stats {
+	s.statsMu.Lock()
+	st := s.stats
+	s.statsMu.Unlock()
+	s.pendingMu.Lock()
+	st.Outstanding = len(s.pending)
+	oldest := time.Now()
+	for _, pq := range s.pending {
+		if pq.created.Before(oldest) {
+			oldest = pq.created
+		}
+	}
+	s.pendingMu.Unlock()
+	if st.Outstanding > 0 {
+		st.OldestPendingAge = time.Since(oldest)
+	}
+	return st
+}
+
+func (s *Server) count(f func(*Stats)) {
+	s.statsMu.Lock()
+	f(&s.stats)
+	s.statsMu.Unlock()
 }
 
 type entry struct {
@@ -53,6 +161,8 @@ func (s *Server) Start() error {
 	}
 	s.conn = c
 	s.cache = make(map[string]*entry)
+	s.pending = make(map[string]*pendingQuery)
+	s.resolvers = make(map[string]*resolverState)
 	s.done = make(chan struct{})
 	s.wg.Add(1)
 	go s.loop()
@@ -76,6 +186,10 @@ func (s *Server) Stop() {
 		s.conn.Close()
 	}
 	s.wg.Wait()
+	st := s.Stats()
+	s.Log.Info("DNS stopped", "queries", st.Queries, "cache_hits", st.CacheHits,
+		"upstream_failures", st.UpstreamFailures, "overloads", st.Overloads,
+		"timeouts", st.Timeouts, "servfail", st.ServFail, "cancelled", st.Cancelled)
 }
 
 func (s *Server) loop() {
@@ -117,6 +231,7 @@ func (s *Server) handle(pkt []byte) []byte {
 		return nil
 	}
 	if resp, ok := s.cacheGet(key); ok {
+		s.count(func(st *Stats) { st.CacheHits++ })
 		out := make([]byte, len(resp))
 		copy(out, resp)
 		out[0] = pkt[0]
@@ -124,9 +239,27 @@ func (s *Server) handle(pkt []byte) []byte {
 		s.Log.Debug("DNS cache hit", "q", questionSummary(pkt))
 		return truncate(out, ednsSize)
 	}
-	resp, err := s.queryUpstream(pkt)
+	s.count(func(st *Stats) { st.Queries++ })
+	// One deadline per query, covering queueing, coalescing and all
+	// upstream attempts — not one deadline per attempt (the old code
+	// gave two upstreams 5s each, so a query could take 10s+ while
+	// the client had long given up and retried).
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	resp, err, class := s.forward(ctx, pkt, key)
 	if err != nil {
-		s.Log.Warn("DNS upstream query failed", "err", err)
+		s.count(func(st *Stats) {
+			st.ServFail++
+			switch class {
+			case failOverloaded, failNoWorker:
+				st.Overloads++
+			case failTimedOut:
+				st.Timeouts++
+			case failCancelled:
+				st.Cancelled++
+			}
+		})
+		s.Log.Warn("DNS upstream query failed", "err", err, "class", string(class), "q", questionSummary(pkt))
 		return servFail(pkt)
 	}
 	if ttl := minTTL(resp); ttl > 0 {
@@ -135,49 +268,272 @@ func (s *Server) handle(pkt []byte) []byte {
 	return truncate(resp, ednsSize)
 }
 
-// queryUpstream tries each upstream in order over TCP through the pool.
-func (s *Server) queryUpstream(query []byte) ([]byte, error) {
-	var lastErr error
-	for _, up := range s.Upstreams {
-		resp, err := s.queryOne(up, query)
-		if err == nil {
-			return resp, nil
+// forward resolves a query with bounds and coalescing. Identical
+// questions in flight share one upstream query: the first caller is
+// the leader and the rest wait on its result (cap maxWaiters). Over
+// either cap the client gets SERVFAIL at once instead of queueing
+// behind a flood.
+func (s *Server) forward(ctx context.Context, pkt []byte, key string) ([]byte, error, failClass) {
+	s.pendingMu.Lock()
+	if pq, ok := s.pending[key]; ok {
+		if pq.waiters >= maxWaiters {
+			s.pendingMu.Unlock()
+			return nil, fmt.Errorf("too many waiters for question"), failOverloaded
 		}
-		lastErr = err
-		s.Log.Debug("DNS upstream failed", "upstream", up, "err", err)
+		pq.waiters++
+		s.pendingMu.Unlock()
+		select {
+		case <-pq.done:
+			return pq.resp, pq.err, pq.class
+		case <-ctx.Done():
+			return nil, ctx.Err(), failCancelled
+		}
 	}
-	return nil, lastErr
+	if len(s.pending) >= maxOutstanding {
+		s.pendingMu.Unlock()
+		return nil, fmt.Errorf("too many outstanding questions"), failOverloaded
+	}
+	pq := &pendingQuery{done: make(chan struct{}), created: time.Now()}
+	s.pending[key] = pq
+	s.pendingMu.Unlock()
+
+	resp, err, class := s.queryUpstream(ctx, pkt)
+	s.pendingMu.Lock()
+	pq.resp, pq.err, pq.class = resp, err, class
+	delete(s.pending, key)
+	s.pendingMu.Unlock()
+	close(pq.done)
+	return resp, err, class
 }
 
-func (s *Server) queryOne(upstream string, query []byte) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	c, err := s.Dial(ctx, "tcp", upstream)
-	if err != nil {
-		return nil, err
+// queryUpstream tries each upstream in order over reused TCP
+// connections through the pool. Upstreams resting after repeated
+// timeout/connection failures are skipped.
+func (s *Server) queryUpstream(ctx context.Context, query []byte) ([]byte, error, failClass) {
+	var lastErr error
+	lastClass := failUpstream
+	for _, up := range s.Upstreams {
+		if s.resolverResting(up) {
+			s.Log.Debug("DNS upstream resting after failures", "upstream", up)
+			continue
+		}
+		resp, err, class, health := s.queryOne(ctx, up, query)
+		if err == nil {
+			s.resolverOK(up)
+			return resp, nil, ""
+		}
+		lastErr, lastClass = err, class
+		if health {
+			s.count(func(st *Stats) { st.UpstreamFailures++ })
+			s.resolverFailed(up)
+		}
+		s.Log.Debug("DNS upstream failed", "upstream", up, "err", err, "class", string(class))
+		select {
+		case <-ctx.Done():
+			// The query's deadline fired. Report the attempt's
+			// own class (usually timed_out) rather than
+			// "cancelled": the timeout is the informative cause,
+			// and it is what counts against resolver health.
+			if lastClass == failTimedOut {
+				return nil, lastErr, lastClass
+			}
+			return nil, ctx.Err(), failCancelled
+		default:
+		}
 	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if lastErr == nil {
+		return nil, fmt.Errorf("no upstream available (all resting)"), failNoWorker
+	}
+	return nil, lastErr, lastClass
+}
+
+func (s *Server) resolverState(up string) *resolverState {
+	s.resolversMu.Lock()
+	defer s.resolversMu.Unlock()
+	rs, ok := s.resolvers[up]
+	if !ok {
+		rs = &resolverState{}
+		s.resolvers[up] = rs
+	}
+	return rs
+}
+
+func (s *Server) resolverResting(up string) bool {
+	rs := s.resolverState(up)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return time.Now().Before(rs.unhealthyUntil)
+}
+
+// resolverFailed records a timeout / failed connection against an
+// upstream's health. After resolverFailStreak in a row the upstream
+// rests for resolverRestFor. Other failure kinds (bad response, no
+// worker) do not count — they say nothing about reachability.
+func (s *Server) resolverFailed(up string) {
+	rs := s.resolverState(up)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.consecFails++
+	if rs.consecFails >= resolverFailStreak {
+		rs.unhealthyUntil = time.Now().Add(resolverRestFor)
+		rs.consecFails = 0
+		s.Log.Warn("DNS upstream resting", "upstream", up, "rest_for", resolverRestFor)
+	}
+}
+
+func (s *Server) resolverOK(up string) {
+	rs := s.resolverState(up)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.consecFails = 0
+	rs.unhealthyUntil = time.Time{}
+}
+
+// queryOne sends one query over a reused TCP connection to an upstream.
+// It returns the response, or an error with its failure class and
+// whether the failure counts against the resolver's health.
+func (s *Server) queryOne(ctx context.Context, upstream string, query []byte) ([]byte, error, failClass, bool) {
+	pc, err, class := s.getConn(ctx, upstream)
+	if err != nil {
+		// A failed dial is a failed connection and counts against
+		// health; only cancellation and pool exhaustion do not.
+		health := class != failCancelled && class != failNoWorker
+		return nil, err, class, health
+	}
+	c := pc.conn
+	if dl, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(dl)
+	} else {
+		_ = c.SetDeadline(time.Now().Add(queryTimeout))
+	}
+	fail := func(err error, class failClass, health bool) ([]byte, error, failClass, bool) {
+		s.dropConn(upstream, pc)
+		return nil, err, class, health
+	}
 	var hdr [2]byte
 	binary.BigEndian.PutUint16(hdr[:], uint16(len(query)))
 	if _, err := c.Write(hdr[:]); err != nil {
-		return nil, err
+		return fail(err, classifyConnErr(ctx, err), true)
 	}
 	if _, err := c.Write(query); err != nil {
-		return nil, err
+		return fail(err, classifyConnErr(ctx, err), true)
 	}
 	if _, err := io.ReadFull(c, hdr[:]); err != nil {
-		return nil, err
+		return fail(err, classifyConnErr(ctx, err), true)
 	}
 	n := int(binary.BigEndian.Uint16(hdr[:]))
 	if n <= 0 || n > 65535 {
-		return nil, fmt.Errorf("bad response length %d", n)
+		// A malformed reply is an upstream failure, but it does not
+		// count against health: the connection itself worked.
+		s.dropConn(upstream, pc)
+		return nil, fmt.Errorf("bad response length %d", n), failUpstream, false
 	}
 	resp := make([]byte, n)
 	if _, err := io.ReadFull(c, resp); err != nil {
-		return nil, err
+		return fail(err, classifyConnErr(ctx, err), true)
 	}
-	return resp, nil
+	_ = c.SetDeadline(time.Time{})
+	s.releaseConn(upstream, pc)
+	return resp, nil, "", false
+}
+
+// classifyConnErr maps a connection error to a failure class: a
+// deadline that fired (ours or the socket's) is a timeout; anything
+// else on an established connection is a failed connection.
+func classifyConnErr(ctx context.Context, err error) failClass {
+	if ctx.Err() == context.DeadlineExceeded || os.IsTimeout(err) {
+		return failTimedOut
+	}
+	if ctx.Err() != nil {
+		return failCancelled
+	}
+	return failUpstream
+}
+
+// getConn returns a reusable connection to an upstream, dialing a new
+// one when the pool has room (maxConnsPerResolver per resolver,
+// maxTotalConns overall). The returned connection is marked in-use
+// until releaseConn or dropConn.
+func (s *Server) getConn(ctx context.Context, upstream string) (*pooledConn, error, failClass) {
+	rs := s.resolverState(upstream)
+	rs.mu.Lock()
+	for _, pc := range rs.conns {
+		if !pc.inUse && !pc.closed && pc.used < maxQueriesPerConn {
+			pc.inUse = true
+			rs.mu.Unlock()
+			return pc, nil, ""
+		}
+	}
+	if len(rs.conns) >= maxConnsPerResolver {
+		rs.mu.Unlock()
+		return nil, fmt.Errorf("no worker connection for %s", upstream), failNoWorker
+	}
+	rs.mu.Unlock()
+
+	// Reserve a slot in the global pool before dialing.
+	s.resolversMu.Lock()
+	if s.totalConns >= maxTotalConns {
+		s.resolversMu.Unlock()
+		return nil, fmt.Errorf("connection pool exhausted"), failNoWorker
+	}
+	s.totalConns++
+	s.resolversMu.Unlock()
+
+	c, err := s.Dial(ctx, "tcp", upstream)
+	if err != nil {
+		s.resolversMu.Lock()
+		s.totalConns--
+		s.resolversMu.Unlock()
+		return nil, err, classifyConnErr(ctx, err)
+	}
+	pc := &pooledConn{conn: c, inUse: true}
+	rs.mu.Lock()
+	rs.conns = append(rs.conns, pc)
+	rs.mu.Unlock()
+	return pc, nil, ""
+}
+
+// releaseConn returns a connection to the pool after a successful
+// query. Connections that served maxQueriesPerConn are closed and
+// rotated out.
+func (s *Server) releaseConn(upstream string, pc *pooledConn) {
+	pc.used++
+	rs := s.resolverState(upstream)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	pc.inUse = false
+	if pc.used >= maxQueriesPerConn || pc.closed {
+		s.removeConnLocked(rs, pc)
+		_ = pc.conn.Close()
+		s.resolversMu.Lock()
+		s.totalConns--
+		s.resolversMu.Unlock()
+	}
+}
+
+// dropConn removes a broken connection from the pool and closes it.
+func (s *Server) dropConn(upstream string, pc *pooledConn) {
+	rs := s.resolverState(upstream)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if pc.closed {
+		return
+	}
+	s.removeConnLocked(rs, pc)
+	_ = pc.conn.Close()
+	s.resolversMu.Lock()
+	s.totalConns--
+	s.resolversMu.Unlock()
+}
+
+func (s *Server) removeConnLocked(rs *resolverState, pc *pooledConn) {
+	pc.closed = true
+	for i, c := range rs.conns {
+		if c == pc {
+			rs.conns = append(rs.conns[:i], rs.conns[i+1:]...)
+			return
+		}
+	}
 }
 
 func (s *Server) cacheGet(key string) ([]byte, bool) {

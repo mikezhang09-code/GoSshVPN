@@ -1,0 +1,334 @@
+// Tests for the bounded DNS forwarder (Phase 3, Item 2), mirroring
+// Swift's DnsForwarderLimitTests: coalescing, waiter/outstanding caps,
+// a single 5s deadline per query, connection reuse/rotation, and
+// resolver resting after repeated failures.
+package dns
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"sshvpn/internal/log"
+)
+
+func testLogger() *log.Logger { return log.New(log.ParseLevel("error")) }
+
+// buildQuery builds a minimal DNS query for <name> A.
+func buildQuery(t *testing.T, id uint16, name string) []byte {
+	t.Helper()
+	var pkt []byte
+	pkt = append(pkt, byte(id>>8), byte(id))
+	pkt = append(pkt, 0x01, 0x00) // RD
+	pkt = append(pkt, 0x00, 0x01) // QDCOUNT=1
+	pkt = append(pkt, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+	for _, label := range splitLabels(name) {
+		pkt = append(pkt, byte(len(label)))
+		pkt = append(pkt, label...)
+	}
+	pkt = append(pkt, 0x00)
+	pkt = append(pkt, 0x00, 0x01, 0x00, 0x01) // A IN
+	return pkt
+}
+
+func splitLabels(name string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(name); i++ {
+		if name[i] == '.' {
+			out = append(out, name[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, name[start:])
+}
+
+// buildResponse builds a minimal A answer (93.184.216.34, TTL 60) for q.
+func buildResponse(q []byte) []byte {
+	resp := make([]byte, len(q))
+	copy(resp, q)
+	resp[2] = 0x81
+	resp[3] = 0x80
+	resp[6], resp[7] = 0x00, 0x01               // ANCOUNT=1
+	resp = append(resp, 0xc0, 0x0c)             // pointer to QNAME
+	resp = append(resp, 0x00, 0x01)             // A
+	resp = append(resp, 0x00, 0x01)             // IN
+	resp = append(resp, 0x00, 0x00, 0x00, 0x3c) // TTL 60
+	resp = append(resp, 0x00, 0x04)             // RDLEN 4
+	resp = append(resp, 93, 184, 216, 34)
+	return resp
+}
+
+func rcode(resp []byte) int {
+	if len(resp) < 4 {
+		return -1
+	}
+	return int(resp[3] & 0x0f)
+}
+
+// fakeUpstream is a DNS-over-TCP server speaking over net.Pipe.
+// handler is called per query; it returns the response bytes (nil to
+// never answer) and may block to simulate a slow upstream.
+type fakeUpstream struct {
+	dials    atomic.Int32
+	requests atomic.Int32
+	handler  func(q []byte) []byte
+}
+
+func (f *fakeUpstream) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	f.dials.Add(1)
+	client, server := net.Pipe()
+	go f.serve(server)
+	return client, nil
+}
+
+func (f *fakeUpstream) serve(c net.Conn) {
+	defer c.Close()
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n <= 0 || n > 65535 {
+			return
+		}
+		q := make([]byte, n)
+		if _, err := io.ReadFull(c, q); err != nil {
+			return
+		}
+		f.requests.Add(1)
+		resp := f.handler(q)
+		if resp == nil {
+			// Never answer: block until the client gives up (deadline).
+			time.Sleep(30 * time.Second)
+			return
+		}
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(resp)))
+		if _, err := c.Write(hdr[:]); err != nil {
+			return
+		}
+		if _, err := c.Write(resp); err != nil {
+			return
+		}
+	}
+}
+
+func newTestServer(upstreams []string, dial DialFunc) *Server {
+	return &Server{
+		Addr:      "127.0.0.1:0",
+		Upstreams: upstreams,
+		Dial:      dial,
+		CacheSize: 1024,
+		Log:       testLogger(),
+		cache:     make(map[string]*entry),
+		pending:   make(map[string]*pendingQuery),
+		resolvers: make(map[string]*resolverState),
+	}
+}
+
+func TestCoalescing(t *testing.T) {
+	up := &fakeUpstream{handler: func(q []byte) []byte {
+		time.Sleep(100 * time.Millisecond)
+		return buildResponse(q)
+	}}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	q := buildQuery(t, 0x1234, "example.com")
+	const n = 20
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	results := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i] = s.handle(q)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if got := up.requests.Load(); got != 1 {
+		t.Fatalf("duplicate queries: upstream requests = %d, want 1 (coalesced)", got)
+	}
+	for i, r := range results {
+		if rcode(r) != 0 {
+			t.Fatalf("result %d: rcode = %d, want 0", i, rcode(r))
+		}
+	}
+}
+
+func TestWaiterCap(t *testing.T) {
+	up := &fakeUpstream{handler: func(q []byte) []byte {
+		time.Sleep(200 * time.Millisecond)
+		return buildResponse(q)
+	}}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	q := buildQuery(t, 0x1234, "example.com")
+	const n = 40 // 1 leader + 32 waiters max; the rest get SERVFAIL at once
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	results := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i] = s.handle(q)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if got := up.requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d, want 1", got)
+	}
+	ok, fail := 0, 0
+	for _, r := range results {
+		if rcode(r) == 0 {
+			ok++
+		} else if rcode(r) == 2 {
+			fail++
+		}
+	}
+	if ok != 1+maxWaiters {
+		t.Fatalf("successful = %d, want %d (1 leader + %d waiters)", ok, 1+maxWaiters, maxWaiters)
+	}
+	if fail == 0 {
+		t.Fatalf("expected some SERVFAIL answers over the waiter cap, got none")
+	}
+}
+
+func TestSingleDeadline(t *testing.T) {
+	// Upstream never answers: one query must SERVFAIL in ~5s, not
+	// 10s+ (the old per-attempt timeouts across two upstreams).
+	up := &fakeUpstream{handler: func(q []byte) []byte { return nil }}
+	s := newTestServer([]string{"1.1.1.1:53", "8.8.8.8:53"}, up.Dial)
+	q := buildQuery(t, 0x1234, "example.com")
+	start := time.Now()
+	resp := s.handle(q)
+	elapsed := time.Since(start)
+	if rcode(resp) != 2 {
+		t.Fatalf("rcode = %d, want 2 (SERVFAIL)", rcode(resp))
+	}
+	if elapsed < 4*time.Second || elapsed > 7*time.Second {
+		t.Fatalf("dead upstream answered in %v, want ~5s (single deadline)", elapsed)
+	}
+	if got := s.Stats().Timeouts; got == 0 {
+		t.Fatalf("Timeouts counter = 0, want > 0")
+	}
+}
+
+func TestDeadUpstreamFastSERVFAIL(t *testing.T) {
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		return nil, fmt.Errorf("connection refused")
+	}
+	s := newTestServer([]string{"1.1.1.1:53", "8.8.8.8:53"}, dial)
+	q := buildQuery(t, 0x1234, "example.com")
+	start := time.Now()
+	resp := s.handle(q)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("dead upstream took %v, want < 2s", elapsed)
+	}
+	if rcode(resp) != 2 {
+		t.Fatalf("rcode = %d, want 2 (SERVFAIL)", rcode(resp))
+	}
+	if got := s.Stats().UpstreamFailures; got == 0 {
+		t.Fatalf("UpstreamFailures counter = 0, want > 0")
+	}
+}
+
+func TestFloodUniqueQueries(t *testing.T) {
+	// 300 distinct questions against a never-answering upstream: every
+	// client must get SERVFAIL (at once over a cap, or at the 5s
+	// deadline) and the forwarder must not wedge.
+	up := &fakeUpstream{handler: func(q []byte) []byte { return nil }}
+	s := newTestServer([]string{"1.1.1.1:53", "8.8.8.8:53"}, up.Dial)
+	const n = 300
+	var wg sync.WaitGroup
+	results := make([][]byte, n)
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			q := buildQuery(t, uint16(i), fmt.Sprintf("n%d.example.com", i))
+			results[i] = s.handle(q)
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	for i, r := range results {
+		if rcode(r) != 2 {
+			t.Fatalf("result %d: rcode = %d, want 2 (SERVFAIL)", i, rcode(r))
+		}
+	}
+	if elapsed > 8*time.Second {
+		t.Fatalf("flood took %v, want < 8s", elapsed)
+	}
+	if got := s.Stats().Outstanding; got != 0 {
+		t.Fatalf("Outstanding = %d after flood, want 0", got)
+	}
+}
+
+func TestConnReuseAndRotation(t *testing.T) {
+	up := &fakeUpstream{handler: func(q []byte) []byte { return buildResponse(q) }}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	for i := 0; i < 2; i++ {
+		q := buildQuery(t, uint16(i), fmt.Sprintf("reuse%d.example.com", i))
+		if r := s.handle(q); rcode(r) != 0 {
+			t.Fatalf("query %d: rcode = %d, want 0", i, rcode(r))
+		}
+	}
+	if got := up.dials.Load(); got != 1 {
+		t.Fatalf("dials after 2 queries = %d, want 1 (connection reused)", got)
+	}
+	for i := 2; i < maxQueriesPerConn+2; i++ {
+		q := buildQuery(t, uint16(i), fmt.Sprintf("reuse%d.example.com", i))
+		if r := s.handle(q); rcode(r) != 0 {
+			t.Fatalf("query %d: rcode = %d, want 0", i, rcode(r))
+		}
+	}
+	if got := up.dials.Load(); got != 2 {
+		t.Fatalf("dials after %d queries = %d, want 2 (rotated after %d)", maxQueriesPerConn+2, got, maxQueriesPerConn)
+	}
+}
+
+func TestResolverRestsAfterFailures(t *testing.T) {
+	dials := atomic.Int32{}
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, fmt.Errorf("connection refused")
+	}
+	s := newTestServer([]string{"1.1.1.1:53"}, dial)
+	q := buildQuery(t, 0x1234, "example.com")
+	for i := 0; i < resolverFailStreak; i++ {
+		// Distinct questions: identical ones would coalesce, and the
+		// cache is empty, so vary the id... note the cache key is the
+		// question section only (id excluded), so vary the name.
+		qq := buildQuery(t, 0x1234, fmt.Sprintf("fail%d.example.com", i))
+		if r := s.handle(qq); rcode(r) != 2 {
+			t.Fatalf("attempt %d: rcode = %d, want 2", i, rcode(r))
+		}
+	}
+	if got := dials.Load(); got != resolverFailStreak {
+		t.Fatalf("dials = %d, want %d", got, resolverFailStreak)
+	}
+	// Next query must not dial at all: the upstream is resting.
+	start := time.Now()
+	resp := s.handle(q)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("resting upstream query took %v, want < 1s", elapsed)
+	}
+	if rcode(resp) != 2 {
+		t.Fatalf("rcode = %d, want 2 (SERVFAIL)", rcode(resp))
+	}
+	if got := dials.Load(); got != resolverFailStreak {
+		t.Fatalf("dials after rest = %d, want %d (no new dial)", got, resolverFailStreak)
+	}
+}
