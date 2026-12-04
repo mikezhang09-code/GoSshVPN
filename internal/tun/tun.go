@@ -454,11 +454,28 @@ func InterfaceAddr(iface string) (net.IP, error) {
 // gateway and state file are updated, and the default route via the TUN
 // device is left untouched. It is a no-op returning nil when nothing
 // changed.
+//
+// gw may be nil: when the exception route itself is gone (the kernel
+// flushes static routes via an interface when it goes down, and does
+// not restore them when it comes back up), the route to the SSH host
+// falls through to tun0 and no gateway can be discovered from the
+// routing table. In that case the last-known gateway recorded at
+// Setup is used — it is the only gateway that ever worked for this
+// run, and the watcher only fires when the network actually changed.
 func (d *Device) RebuildExceptions(gw net.IP, sshHost string, direct []string, mgmtPeers []net.IP) error {
 	if gw == nil {
-		return fmt.Errorf("no gateway for exception rebuild")
+		gw = d.gateway
+		if gw == nil {
+			return fmt.Errorf("no gateway for exception rebuild (and no gateway recorded)")
+		}
+		d.log.Info("exception rebuild using last-known gateway", "gateway", gw.String())
 	}
-	if d.gateway != nil && gw.Equal(d.gateway) {
+	// Same gateway as before is not enough to skip the rebuild: the
+	// kernel flushes static routes via an interface when it goes
+	// down, so the routes may be gone even though the gateway is
+	// unchanged. Only skip when the SSH-endpoint route is actually
+	// present via this gateway.
+	if d.gateway != nil && gw.Equal(d.gateway) && sshHost != "" && d.routeExists(sshHost, gw) {
 		return nil
 	}
 	old := d.gateway
@@ -490,6 +507,15 @@ func (d *Device) RebuildExceptions(gw net.IP, sshHost string, direct []string, m
 	d.writeState()
 	d.log.Info("exception routes rebuilt", "gateway", gw.String(), "exceptions", len(d.exceptions))
 	return nil
+}
+
+// routeExists reports whether a route to dst via gw is installed.
+func (d *Device) routeExists(dst string, gw net.IP) bool {
+	out, err := exec.Command("ip", "route", "show", dst).Output()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(out), "via "+gw.String())
 }
 
 // RouteTo returns the gateway and device the kernel would use to
@@ -546,6 +572,7 @@ type networkFingerprint struct {
 	defRoutes string
 	addr      string
 	link      string
+	excRoute  string // `ip route show <sshHost>`: the exception route itself; empty when it is gone
 }
 
 // parseLinkState extracts the operstate + flags from `ip link show`
@@ -606,6 +633,15 @@ func currentFingerprint(sshHost string) networkFingerprint {
 			if fp.newGW != "" {
 				break
 			}
+		}
+	}
+	// The exception route itself: the kernel flushes static routes
+	// via an interface when it goes down and does not restore them,
+	// so a vanished exception route must be a visible change even
+	// when the gateway and address are unchanged.
+	if sshHost != "" {
+		if out, err := exec.Command("ip", "route", "show", sshHost).Output(); err == nil {
+			fp.excRoute = strings.TrimSpace(string(out))
 		}
 	}
 	return fp
