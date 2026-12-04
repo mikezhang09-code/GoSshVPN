@@ -1,0 +1,13 @@
+2026-12-04T04:08:42Z INFO sshvpn starting version=0.1.0-phase1 profile=seoul ssh_host=158.247.219.151
+2026-12-04T04:08:42Z INFO tunnel up tunnel=1 socks=127.0.0.1:35189
+2026-12-04T04:08:42Z INFO tunnel up tunnel=0 socks=127.0.0.1:34547
+2026-12-04T04:08:52Z INFO tunnel healthy tunnel=0
+2026-12-04T04:08:52Z INFO tunnel healthy tunnel=1
+2026-12-04T04:08:52Z INFO tunnel pool healthy healthy=2 total=2
+2026-12-04T04:08:52Z INFO SOCKS5 listening addr=127.0.0.1:1080
+2026-12-04T04:08:52Z INFO HTTP proxy listening addr=127.0.0.1:8080
+2026-12-04T04:08:52Z INFO DNS listening addr=127.0.0.1:53 upstreams=[1.1.1.1:53 8.8.8.8:53]
+2026-12-04T04:08:52Z INFO sshvpn up socks5=127.0.0.1:1080 http=127.0.0.1:8080 dns=127.0.0.1:53
+2026-12-04T04:08:56Z DEBUG DNS cache hit q=example.net A
+2026-12-04T04:09:02Z INFO shutdown signal received signal=terminated
+2026-12-04T04:09:02Z INFO sshvpn stopped

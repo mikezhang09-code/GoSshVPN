@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -111,7 +112,7 @@ func (s *Server) handle(pkt []byte) []byte {
 		copy(out, resp)
 		out[0] = pkt[0]
 		out[1] = pkt[1]
-		s.Log.Debug("DNS cache hit", "key", key)
+		s.Log.Debug("DNS cache hit", "q", questionSummary(pkt))
 		return truncate(out, ednsSize)
 	}
 	resp, err := s.queryUpstream(pkt)
@@ -245,6 +246,64 @@ func servFail(pkt []byte) []byte {
 	resp[8], resp[9] = 0, 0
 	resp[10], resp[11] = 0, 0
 	return resp
+}
+
+// questionSummary renders "name TYPE" for logging, so log files stay
+// plain text (the raw question bytes contain NULs).
+func questionSummary(msg []byte) string {
+	if len(msg) < 12 {
+		return "?"
+	}
+	off := 12
+	var labels []string
+	for {
+		if off >= len(msg) {
+			return "?"
+		}
+		l := int(msg[off])
+		if l == 0 {
+			off++
+			break
+		}
+		if l&0xC0 != 0 {
+			return "?"
+		}
+		if off+1+l > len(msg) {
+			return "?"
+		}
+		labels = append(labels, string(msg[off+1:off+1+l]))
+		off += 1 + l
+	}
+	if off+4 > len(msg) {
+		return "?"
+	}
+	qtype := binary.BigEndian.Uint16(msg[off : off+2])
+	return fmt.Sprintf("%s %s", strings.Join(labels, "."), qtypeName(qtype))
+}
+
+func qtypeName(t uint16) string {
+	switch t {
+	case 1:
+		return "A"
+	case 28:
+		return "AAAA"
+	case 5:
+		return "CNAME"
+	case 15:
+		return "MX"
+	case 16:
+		return "TXT"
+	case 2:
+		return "NS"
+	case 6:
+		return "SOA"
+	case 33:
+		return "SRV"
+	case 65:
+		return "HTTPS"
+	default:
+		return fmt.Sprintf("TYPE%d", t)
+	}
 }
 
 // parseQuestions returns the end offset of the question section, a cache
