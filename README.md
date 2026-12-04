@@ -1,4 +1,4 @@
-# sshvpn — Linux SSH VPN (Phase 1)
+# sshvpn — Linux SSH VPN (Phase 2)
 
 A Linux SSH VPN client in Go. It keeps a pool of OpenSSH `-D` (dynamic
 SOCKS5) tunnels to a remote host and serves three local services on top
@@ -17,6 +17,11 @@ of them:
 
 No server-side setup is needed on the remote host: anyone with SSH
 access can use it. The remote side only needs a running `sshd`.
+
+Phase 2 adds **TUN full-VPN mode**: all of the machine's traffic (or
+all but a split-tunnel direct list) goes through the SSH tunnel via a
+userspace TCP stack, with a fail-closed kill switch and optional
+full-UDP relay.
 
 ## Architecture
 
@@ -43,9 +48,29 @@ access can use it. The remote side only needs a running `sshd`.
 - `internal/log` — leveled stdout logging.
 - `internal/relay` — bidirectional copy with half-close.
 
-Phase 1 makes **no system-wide changes**: no TUN device, no routing
-table or firewall changes, no system proxy settings. Everything
-listens on localhost only.
+Phase 2 adds:
+
+- `internal/tun` — opens `/dev/net/tun`, installs the routing (main
+  default route via the TUN device + exception routes via the normal
+  gateway for the SSH endpoint, the management SSH session and
+  split-tunnel direct CIDRs), records the pre-TUN gateway in
+  `/run/sshvpn-tun-gateway` for crash recovery.
+- `internal/tunmode` — packet loop: TCP to the userspace stack, UDP/53
+  to the DNS-over-TCP service, other UDP to the badvpn-udpgw relay when
+  detected, everything else dropped.
+- `internal/tcpip` — minimal userspace TCP stack (IPv4 only, in-order,
+  retransmission) that terminates kernel connections and relays them
+  through the pool; plus IPv4/TCP/UDP parse/build helpers.
+- `internal/split` — split-tunnel direct CIDR list (inline or file);
+  used by the TUN exception routes, the nft filter and the
+  split-aware dial path (SOCKS5/HTTP dial direct for listed hosts).
+- `internal/killswitch` — nftables `inet sshvpn` filter chain: accepts
+  loopback, the SSH endpoint, the management SSH session, the TUN
+  interface and split direct destinations, drops everything else.
+  The table survives a crash (fail-closed) and is removed by clean
+  shutdown or by `sshvpn cleanup`.
+- `internal/udpgw` — badvpn-udpgw probe + multiplexed relay client.
+- `systemd/sshvpn.service` — systemd unit (proxy-only `config.json`).
 
 ## Build
 
@@ -67,6 +92,13 @@ the remote host. Defaults: pool size 2, SOCKS5 `127.0.0.1:1080`,
 HTTP `127.0.0.1:8080`, DNS `127.0.0.1:53`, upstreams
 `1.1.1.1:53` + `8.8.8.8:53`, log level `info`.
 
+TUN mode is enabled per config (`"tun": {"enabled": true, ...}`).
+The `tun` object takes `interface` (default `tun0`), `address`
+(default `10.8.0.1/24`), `mtu` (default 1500) and `kill_switch`
+(default false). `split.direct` lists CIDRs that bypass the tunnel;
+`udp.relay` enables the badvpn-udpgw relay (default udpgw address
+`127.0.0.1:7300` on the remote host).
+
 ## Run
 
 ```bash
@@ -76,10 +108,28 @@ HTTP `127.0.0.1:8080`, DNS `127.0.0.1:53`, upstreams
 # in another shell
 ./sshvpn status -c config.json
 ./sshvpn down -c config.json
+
+# remove stale TUN/nft artefacts after a crash (restores the default
+# route from /run/sshvpn-tun-gateway)
+./sshvpn cleanup -c config.json
 ```
 
 Graceful shutdown kills the ssh children, closes the listeners and
-removes the pidfile.
+removes the pidfile. In TUN mode it also disarms the nft table,
+restores the default route and removes the exception routes.
+
+systemd:
+
+```bash
+cp systemd/sshvpn.service /etc/systemd/system/sshvpn.service
+systemctl daemon-reload
+systemctl start sshvpn    # start / stop / status as usual
+systemctl is-active sshvpn
+```
+
+The unit runs the proxy-only `config.json` (`tun` unset), so it makes
+no routing changes. It is installed disabled; enable it only if the
+service should start on boot.
 
 ## Smoke test (against a working tunnel)
 
@@ -96,10 +146,111 @@ dig @127.0.0.1 -p 53 example.com A +short
 dig @127.0.0.1 -p 53 example.com A +short   # second run: cache hit
 ```
 
-## Phase 2 (planned)
+## Phase 2 verification (2026-12-04, tokyo-dev → Seoul 158.247.219.151)
 
-- TUN full-VPN mode (`/dev/net/tun`, routing via `ip rule`/`ip route`)
-- Split tunneling (CIDR lists, e.g. CN IPs direct, rest via tunnel)
-- Kill switch (nftables: block non-tunnel egress when the tunnel is down)
-- Full-UDP relay via badvpn-udpgw auto-detection on the remote host
-- systemd unit
+All tests run inside a network namespace (`vpntest`, veth pair
+10.200.0.0/24 + NAT, resolv.conf → 127.0.0.1) so a mistake cannot cut
+the management SSH session. Test configs: `config-tun.json` (TUN,
+no split list) and `config-split.json` (TUN + `split.direct`
+`["1.1.1.1/32"]`).
+
+```bash
+# set up the namespace once (on the dev box)
+ip netns add vpntest
+ip link add veth-host type veth peer name veth-test
+ip link set veth-test netns vpntest
+ip addr add 10.200.0.1/24 dev veth-host; ip link set veth-host up
+ip netns exec vpntest ip addr add 10.200.0.2/24 dev veth-test
+ip netns exec vpntest ip link set veth-test up
+ip netns exec vpntest ip route add default via 10.200.0.1
+sysctl -w net.ipv4.ip_forward=1
+iptables -t nat -A POSTROUTING -s 10.200.0.0/24 -o enp1s0 -j MASQUERADE
+iptables -A FORWARD -s 10.200.0.0/24 -o enp1s0 -j ACCEPT
+iptables -A FORWARD -d 10.200.0.0/24 -i enp1s0 -j ACCEPT
+mkdir -p /etc/netns/vpntest; printf 'nameserver 127.0.0.1\n' > /etc/netns/vpntest/resolv.conf
+
+# start TUN mode in the namespace
+ip netns exec vpntest /root/sshvpn/sshvpn up -c /root/sshvpn/config-tun.json
+```
+
+Results (all observed 2026-12-04):
+
+- **Build**: `go build ./...`, `go vet ./...`, `gofmt -l .` clean;
+  static binary rebuilt, `sshvpn version` → `0.2.0-phase2`.
+- **TUN mode**: log `TUN routing installed dev=tun0 addr=10.8.0.1/24
+  gateway=10.200.0.1 exceptions=1`; main table `default dev tun0`,
+  exception `158.247.219.151 via 10.200.0.1`; `curl https://ifconfig.me`
+  → `158.247.219.151`; `curl https://1.1.1.1/cdn-cgi/trace` →
+  `ip=158.247.219.151 loc=KR`. DNS inside the namespace resolves via
+  the local service. Stop restores `default via 10.200.0.1`, removes
+  tun0, the nft table and `/run/sshvpn-tun-gateway`.
+- **Split tunneling** (`config-split.json`, direct `1.1.1.1/32`):
+  TUN path — `1.1.1.1` → `149.28.28.12` (direct, `loc=JP`),
+  `ifconfig.me` → `158.247.219.151` (tunnel); SOCKS5 path — the same
+  two IPs (split-aware dial). Route `1.1.1.1 via 10.200.0.1` and nft
+  `ip daddr 1.1.1.1 accept` present.
+- **Kill switch**: killing both `ssh -D` tunnels → `curl` fails
+  (exit 35), tcpdump on veth-test shows 0 packets to the target (no
+  leak); pool restarts both tunnels in ~4 s and egress returns to
+  `158.247.219.151`. `kill -9` on sshvpn (crash) → tun0 and the
+  default route are gone but the nft `inet sshvpn` table **remains**
+  (fail-closed); egress fails (exit 6), 0 leaked packets;
+  `ip netns exec vpntest ./sshvpn cleanup -c config-split.json`
+  removes the table, restores the default route and the exception
+  routes, egress back to direct `149.28.28.12`.
+- **UDP relay**: badvpn is not in Ubuntu 24.04 apt; built from source
+  on Seoul (`/root/badvpn`, `cmake -DBUILD_NOTHING_BY_DEFAULT=1
+  -DBUILD_UDPGW=1`, binary `build/udpgw/badvpn-udpgw`), run as
+  `badvpn-udpgw --listen-addr 127.0.0.1:7300`. With it running, log
+  `udpgw detected, full-UDP relay enabled` and an NTP request from
+  the namespace to 162.159.200.1:123 gets a 48-byte reply in 0.07 s.
+  With it stopped, log `udpgw not detected, non-DNS UDP will be
+  dropped (TCP fallback)` and the same NTP request times out.
+- **systemd**: unit installed, `daemon-reload`, `systemctl start
+  sshvpn` → `active (running)`, main PID + 2 ssh children, SOCKS5
+  egress `158.247.219.151`; `systemctl stop` → `inactive (dead)`,
+  journal `shutdown signal received`, `sshvpn stopped`,
+  `Deactivated successfully`. Unit left `disabled`.
+
+## Findings from verification (read before changing TUN/routing)
+
+- **fwmark policy routing does not work here.** The original design
+  marked packets in an nft route chain and selected a policy table
+  with `ip rule fwmark`. nft tracing showed the mark was set, and
+  `ip route get … mark` returned the tunnel table — but packets kept
+  their original route and never entered the TUN device (they were
+  dropped by the kill switch instead). A mark applied in the route
+  chain is set after the initial routing lookup and no re-route
+  follows. TUN mode now points the **main default route** at the
+  TUN device and installs explicit exception routes via the normal
+  gateway (SSH endpoint, management peers, split direct CIDRs).
+  The fwmark/table-100 code and the nft mark chain were removed.
+- **Go's `os.File` cannot read `/dev/net/tun`.** `os.OpenFile` +
+  `Read` fails immediately with `read /dev/net/tun: not pollable`
+  (Go's runtime poller rejects the fd), so the packet loop spun on
+  errors and no packet ever reached the userspace stack — while
+  tcpdump proved packets were arriving on tun0. `internal/tun`
+  now uses raw syscalls: `syscall.Open`, non-blocking fd,
+  `syscall.Select` + `syscall.Read`/`syscall.Write`. Note the
+  stdlib `syscall` package has no `FDSet`/`FDZero` helpers on Linux;
+  the code sets the bit in `FdSet.Bits` directly.
+- **`ip -s link` counters on a TUN device are not a reliable
+  packet-flow signal** in this setup: tcpdump on tun0 showed SYNs
+  arriving while TX/RX stayed 0. Use tcpdump, not the counters,
+  to confirm packets reach the device.
+- **Split direct list size**: a full APNIC CN list would mean
+  thousands of individual `ip route add` calls at startup (one per
+  CIDR). Acceptable for small lists; a large list needs batching or
+  an ipset/nft-set approach before it is used in production.
+- **Crash orphans the `ssh -D` tunnels.** A clean shutdown
+  (SIGTERM via `down` / systemd stop) kills them, but `kill -9` on
+  sshvpn leaves the ssh children running (reparented to PID 1).
+  They hold idle tunnels to Seoul; kill them by hand after a crash
+  (`ps --ppid 1` / `pgrep -f 'ssh -N -D 127.0.0.1:'`, checking the
+  PPID is 1 first). A future fix is to run the pool children in
+  their own process group and kill the group on shutdown/cleanup.
+- **Netns DNS**: `/etc/netns/vpntest/resolv.conf` points at
+  127.0.0.1 (sshvpn's DNS service). After sshvpn stops, name
+  resolution inside the namespace fails until the service is back
+  or the file is pointed at a public resolver — that is expected,
+  not a routing failure.
