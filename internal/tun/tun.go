@@ -474,7 +474,9 @@ func (d *Device) RebuildExceptions(gw net.IP, sshHost string, direct []string, m
 	// kernel flushes static routes via an interface when it goes
 	// down, so the routes may be gone even though the gateway is
 	// unchanged. Only skip when the SSH-endpoint route is actually
-	// present via this gateway.
+	// present via this gateway on a real device (routeExists also
+	// rejects a route the kernel resolved via tun0 while the link
+	// was still down).
 	if d.gateway != nil && gw.Equal(d.gateway) && sshHost != "" && d.routeExists(sshHost, gw) {
 		return nil
 	}
@@ -509,13 +511,30 @@ func (d *Device) RebuildExceptions(gw net.IP, sshHost string, direct []string, m
 	return nil
 }
 
-// routeExists reports whether a route to dst via gw is installed.
+// routeExists reports whether a route to dst via gw is installed on
+// a real (non-TUN) device. The device matters: if the route was
+// (re)built while the physical link was still down, the kernel
+// resolves the gateway through the default route and the exception
+// route ends up "via <gw> dev tun0" — present by gateway, but
+// useless (packets loop back into the tunnel). Such a route must be
+// rebuilt, not accepted.
 func (d *Device) routeExists(dst string, gw net.IP) bool {
 	out, err := exec.Command("ip", "route", "show", dst).Output()
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(out), "via "+gw.String())
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.Contains(line, "via "+gw.String()) {
+			continue
+		}
+		f := strings.Fields(line)
+		for i, tok := range f {
+			if tok == "dev" && i+1 < len(f) {
+				return f[i+1] != d.Name
+			}
+		}
+	}
+	return false
 }
 
 // RouteTo returns the gateway and device the kernel would use to
