@@ -224,6 +224,30 @@ func TestSingleDeadline(t *testing.T) {
 	}
 }
 
+func TestDialRespectsDeadline(t *testing.T) {
+	// A Dial that blocks (SOCKS handshake to a blackholed upstream)
+	// must not stretch the query past its single 5s deadline.
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		select {
+		case <-time.After(30 * time.Second):
+			return nil, fmt.Errorf("too slow")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	s := newTestServer([]string{"192.0.2.1:53"}, dial)
+	q := buildQuery(t, 0x1234, "example.com")
+	start := time.Now()
+	resp := s.handle(q)
+	elapsed := time.Since(start)
+	if rcode(resp) != 2 {
+		t.Fatalf("rcode = %d, want 2 (SERVFAIL)", rcode(resp))
+	}
+	if elapsed < 4*time.Second || elapsed > 7*time.Second {
+		t.Fatalf("blocking dial answered in %v, want ~5s", elapsed)
+	}
+}
+
 func TestDeadUpstreamFastSERVFAIL(t *testing.T) {
 	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
 		return nil, fmt.Errorf("connection refused")

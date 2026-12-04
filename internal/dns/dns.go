@@ -479,12 +479,41 @@ func (s *Server) getConn(ctx context.Context, upstream string) (*pooledConn, err
 	s.totalConns++
 	s.resolversMu.Unlock()
 
-	c, err := s.Dial(ctx, "tcp", upstream)
-	if err != nil {
+	// Dial with the query deadline enforced: pool.DialContext only
+	// applies the context to the local TCP dial, while the SOCKS
+	// handshake that follows has its own (longer) deadline — without
+	// this wrapper a blackholed upstream could keep a query waiting
+	// ~10s, past the 5s deadline the client was promised. A dial
+	// that finishes after the deadline has its connection closed by
+	// the dial goroutine; nothing leaks past the handshake.
+	type dialResult struct {
+		c   net.Conn
+		err error
+	}
+	ch := make(chan dialResult, 1)
+	go func() {
+		c, err := s.Dial(ctx, "tcp", upstream)
+		if err == nil && ctx.Err() != nil {
+			c.Close()
+			return
+		}
+		ch <- dialResult{c, err}
+	}()
+	var c net.Conn
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			s.resolversMu.Lock()
+			s.totalConns--
+			s.resolversMu.Unlock()
+			return nil, r.err, classifyConnErr(ctx, r.err)
+		}
+		c = r.c
+	case <-ctx.Done():
 		s.resolversMu.Lock()
 		s.totalConns--
 		s.resolversMu.Unlock()
-		return nil, err, classifyConnErr(ctx, err)
+		return nil, ctx.Err(), failTimedOut
 	}
 	pc := &pooledConn{conn: c, inUse: true}
 	rs.mu.Lock()
