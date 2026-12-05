@@ -134,6 +134,54 @@ Phase 4 (DNS hardening, from the Tencent Phase 3 test) adds:
   `example.com` share entries. Only the key is normalised; the
   response itself is untouched.
 
+Phase 4 continued (Gemini review, Sprint 1 + Sprint 2 items 1, 3–7):
+
+- **readLoop no longer blocks on DNS/UDP** (item 1): TUN-mode DNS
+  queries are dispatched to a bounded worker pool (256 in-flight,
+  matching the DNS forwarder cap) and udpgw sends go through a
+  bounded queue drained by a single sender goroutine, so a stalled
+  DNS upstream (5s) or udpgw reconnect (~10s) can no longer freeze
+  TCP/ACK processing on tun0.
+- **Pool hardening** (item 3): `Nudge()` is now a broadcast
+  (close-and-replace channel) so every supervisor and the health
+  loop wake up, not just one consumer; `launch()` SIGTERMs (then
+  SIGKILLs) a stray ssh child when it times out or the pool stops,
+  instead of leaking it; `socks5Dial` honours the caller's context
+  deadline (capped at 10s); health probes run concurrently and a
+  successful launch triggers an immediate probe; ssh is started
+  with `-F /dev/null` so a host `~/.ssh/config` cannot inject a
+  conflicting ProxyCommand/ControlMaster.
+- **TUN via poll(2)** (item 4): `Device.Read` uses `poll` instead
+  of `syscall.Select`, removing the panic if the TUN fd ever reaches
+  1024 (unlikely in practice — the fd is opened early and is
+  normally a low number — but real); `Write` waits briefly for
+  POLLOUT on EAGAIN instead of silently dropping; a default route
+  with no gateway (`default dev eth0`) now installs exception
+  routes as `dev <iface>` instead of `via <nil>`, and failure to
+  install the SSH-host exception route is fatal in `Setup`.
+- **Userspace TCP stack flow control** (item 5): `sendBuf` is
+  capped at 256 KiB per connection with backpressure to the SSH
+  tunnel (was unbounded); the advertised window is computed from
+  remaining `inBuf` capacity (0 when full, for clean zero-window
+  probing, instead of always advertising 65535 while dropping);
+  a cumulative ACK covering data+FIN now trims `sendBuf`
+  correctly; a lost FIN is retransmitted by `Tick`. The optional
+  SYN-ACK deferral was left as a follow-up (larger behavioural
+  change, current path already works).
+- **HTTP proxy** (item 6): header parsing is case-insensitive
+  (`Content-Length:123` and `content-length:` now work; malformed
+  or conflicting duplicate Content-Length → 400);
+  `Transfer-Encoding: chunked` request bodies are forwarded
+  byte-for-byte (chunked wins over Content-Length, which is
+  stripped); stalled upstream responses are cut off after 60s
+  idle so a handler goroutine cannot park forever.
+- **udpgw hardening** (item 7): `f.rebind`/`f.lastSeen` are now
+  only touched under the client mutex; `connID` allocation probes
+  for a free ID on wraparound instead of colliding; IPv6 replies
+  are parsed at the right offset instead of mis-sliced; every
+  relay write has a 5s deadline; the flow table is capped at 1024
+  with oldest-idle eviction.
+
 ## Build
 
 Requires Go 1.22+ (stdlib only, no external dependencies).

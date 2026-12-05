@@ -40,7 +40,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.3.1-phase4"
+const version = "0.4.0-phase4"
 
 func main() {
 	if len(os.Args) < 2 {
