@@ -24,13 +24,32 @@ import (
 	"sshvpn/internal/log"
 )
 
+// listenerTimeout bounds how long launch waits for the ssh SOCKS
+// listener to accept connections. A variable (not a constant) so
+// tests can shorten it; production value is 20s.
+var listenerTimeout = 20 * time.Second
+
+// killGrace is how long killChild waits for SIGTERM to take effect
+// before escalating to SIGKILL.
+const killGrace = 2 * time.Second
+
 // Pool is a set of supervised SSH tunnels to one host.
 type Pool struct {
 	cfg     config.SSHConfig
 	log     *log.Logger
 	tunnels []*tunnel
 	stopCh  chan struct{}
-	nudgeCh chan struct{} // wakes supervisors / health loop for an immediate retry (network change)
+	// nudgeCh is a broadcast channel: Nudge closes the current
+	// channel and replaces it, so every waiter (all supervisors
+	// plus the health loop) wakes instead of just one consumer
+	// of a shared buffered channel. Guarded by nudgeMu, along
+	// with nudges, a generation count: a Nudge that lands while
+	// the health loop is mid-probe closes a channel it is not
+	// selecting on, so the count is how the loop notices it
+	// afterwards instead of waiting for the next tick.
+	nudgeMu sync.Mutex
+	nudgeCh chan struct{}
+	nudges  uint64
 	wg      sync.WaitGroup
 	stopped int32
 }
@@ -76,16 +95,38 @@ func (w *lockedBuffer) Reset() {
 
 // New returns a Pool that is not yet started.
 func New(cfg config.SSHConfig, logger *log.Logger) *Pool {
-	return &Pool{cfg: cfg, log: logger, stopCh: make(chan struct{}), nudgeCh: make(chan struct{}, 1)}
+	return &Pool{cfg: cfg, log: logger, stopCh: make(chan struct{}), nudgeCh: make(chan struct{})}
 }
 
 // Nudge wakes the supervisors and the health loop for an immediate
-// retry/check, e.g. after the network changed. It never blocks.
+// retry/check, e.g. after the network changed. It never blocks and
+// is safe to call concurrently and repeatedly: closing the current
+// broadcast channel wakes every waiter at once, and the replacement
+// channel is fresh for the next round of waiters.
 func (p *Pool) Nudge() {
-	select {
-	case p.nudgeCh <- struct{}{}:
-	default:
-	}
+	p.nudgeMu.Lock()
+	ch := p.nudgeCh
+	p.nudgeCh = make(chan struct{})
+	p.nudges++
+	p.nudgeMu.Unlock()
+	close(ch)
+}
+
+// nudgeCount returns how many Nudges have happened so far.
+func (p *Pool) nudgeCount() uint64 {
+	p.nudgeMu.Lock()
+	defer p.nudgeMu.Unlock()
+	return p.nudges
+}
+
+// nudgeChan returns the current broadcast channel. Callers must
+// re-read it on every wait: a Nudge closes the channel they hold,
+// so a stale channel still wakes them, and the next wait picks up
+// the replacement.
+func (p *Pool) nudgeChan() chan struct{} {
+	p.nudgeMu.Lock()
+	defer p.nudgeMu.Unlock()
+	return p.nudgeCh
 }
 
 // Start allocates a local SOCKS port per tunnel and starts supervision.
@@ -171,6 +212,10 @@ func (p *Pool) supervise(t *tunnel) {
 			p.log.Info("tunnel up", "tunnel", t.id, "socks", t.socksAddr)
 			backoff = time.Second
 			localUntil = time.Time{}
+			// Probe now instead of waiting up to 10s for the next
+			// health tick: the first checkAll at startup usually
+			// runs before any launch finishes.
+			p.Nudge()
 			err := <-waitCh
 			atomic.StoreInt32(&t.healthy, 0)
 			if p.isStopped() {
@@ -183,7 +228,7 @@ func (p *Pool) supervise(t *tunnel) {
 		select {
 		case <-p.stopCh:
 			return
-		case <-p.nudgeCh:
+		case <-p.nudgeChan():
 			// Network change (or a manual nudge): retry now.
 		case <-time.After(delay):
 		}
@@ -232,6 +277,12 @@ func (p *Pool) launch(t *tunnel) (chan error, error) {
 	atomic.AddUint64(&t.gen, 1)
 	atomic.StoreInt32(&t.inflight, 0)
 	args := []string{
+		// No user config file: ~/.ssh/config must not inject a
+		// conflicting ProxyCommand or ControlMaster. The setup
+		// relies on nothing from it — key (-i) and host-key
+		// policy are explicit below, and known_hosts keeps its
+		// default (~/.ssh/known_hosts).
+		"-F", "/dev/null",
 		"-N",
 		"-D", t.socksAddr,
 		"-o", "BatchMode=yes",
@@ -257,12 +308,13 @@ func (p *Pool) launch(t *tunnel) (chan error, error) {
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
 
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(listenerTimeout)
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-waitCh:
 			return nil, fmt.Errorf("ssh exited early: %v (stderr: %s)", err, t.stderr.String())
 		case <-p.stopCh:
+			killChild(cmd, waitCh)
 			return nil, fmt.Errorf("stopping")
 		default:
 		}
@@ -273,7 +325,28 @@ func (p *Pool) launch(t *tunnel) (chan error, error) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	return nil, fmt.Errorf("tunnel %d: SOCKS listener %s did not come up in 20s", t.id, t.socksAddr)
+	killChild(cmd, waitCh)
+	return nil, fmt.Errorf("tunnel %d: SOCKS listener %s did not come up in %s", t.id, t.socksAddr, listenerTimeout)
+}
+
+// killChild terminates a still-running ssh child and drains waitCh
+// so the process is reaped before the caller returns. SIGTERM
+// first, SIGKILL after a short grace. It never kills a child that
+// already exited: Signal/Kill on a finished process fail
+// harmlessly, and the buffered waitCh already holds its exit
+// error, so the drain returns at once. Callers must not use waitCh
+// afterwards — it has been consumed here.
+func killChild(cmd *exec.Cmd, waitCh chan error) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-waitCh:
+	case <-time.After(killGrace):
+		_ = cmd.Process.Kill()
+		<-waitCh
+	}
 }
 
 // healthLoop probes every tunnel on a schedule.
@@ -281,44 +354,71 @@ func (p *Pool) healthLoop() {
 	defer p.wg.Done()
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	p.checkAll()
 	for {
+		// Probe until a round completes with no new Nudge: a
+		// Nudge that lands mid-round closes a channel this loop
+		// is not selecting on, so without the generation check
+		// it would be missed and the tunnel would wait for the
+		// next tick to be marked healthy.
+		for {
+			before := p.nudgeCount()
+			p.checkAll()
+			if p.nudgeCount() == before {
+				break
+			}
+		}
 		select {
 		case <-p.stopCh:
 			return
-		case <-p.nudgeCh:
-			p.checkAll()
+		case <-p.nudgeChan():
 		case <-ticker.C:
-			p.checkAll()
 		}
 	}
 }
 
 func (p *Pool) checkAll() {
+	// Probes run concurrently: sequential probing costs up to
+	// PoolSize * 5s (one probe timeout each) per round. Each
+	// goroutine touches only its own tunnel, and health updates
+	// are atomic stores guarded by the generation check, so
+	// concurrent rounds are safe.
+	var wg sync.WaitGroup
 	for _, t := range p.tunnels {
-		gen := atomic.LoadUint64(&t.gen)
-		healthy, class := p.probe(t)
-		// A probe that outlived a relaunch belongs to the old worker:
-		// ignore it instead of letting it mark the new worker.
-		if atomic.LoadUint64(&t.gen) != gen {
-			p.log.Debug("stale probe result ignored", "tunnel", t.id)
-			continue
-		}
-		// A local-fault probe (network changing under us) says
-		// nothing about the tunnel: do not mark it unhealthy.
-		if !healthy && class == FailLocal {
-			p.log.Debug("probe failed with local fault, keeping health", "tunnel", t.id)
-			continue
-		}
-		was := atomic.LoadInt32(&t.healthy) == 1
-		if healthy != was {
-			if healthy {
-				atomic.StoreInt32(&t.healthy, 1)
-				p.log.Info("tunnel healthy", "tunnel", t.id)
-			} else {
-				atomic.StoreInt32(&t.healthy, 0)
-				p.log.Warn("tunnel unhealthy", "tunnel", t.id, "class", string(class))
-			}
+		wg.Add(1)
+		go func(t *tunnel) {
+			defer wg.Done()
+			p.checkOne(t)
+		}(t)
+	}
+	wg.Wait()
+}
+
+// checkOne probes a single tunnel and applies the result, ignoring
+// probes that outlived a relaunch and local-fault probes (which say
+// nothing about the tunnel).
+func (p *Pool) checkOne(t *tunnel) {
+	gen := atomic.LoadUint64(&t.gen)
+	healthy, class := p.probe(t)
+	// A probe that outlived a relaunch belongs to the old worker:
+	// ignore it instead of letting it mark the new worker.
+	if atomic.LoadUint64(&t.gen) != gen {
+		p.log.Debug("stale probe result ignored", "tunnel", t.id)
+		return
+	}
+	// A local-fault probe (network changing under us) says
+	// nothing about the tunnel: do not mark it unhealthy.
+	if !healthy && class == FailLocal {
+		p.log.Debug("probe failed with local fault, keeping health", "tunnel", t.id)
+		return
+	}
+	was := atomic.LoadInt32(&t.healthy) == 1
+	if healthy != was {
+		if healthy {
+			atomic.StoreInt32(&t.healthy, 1)
+			p.log.Info("tunnel healthy", "tunnel", t.id)
+		} else {
+			atomic.StoreInt32(&t.healthy, 0)
+			p.log.Warn("tunnel unhealthy", "tunnel", t.id, "class", string(class))
 		}
 	}
 }
@@ -451,13 +551,28 @@ func (c *countedConn) CloseWrite() error {
 
 // socks5Dial opens a TCP connection to a SOCKS5 proxy and asks it to
 // CONNECT to target. It is a minimal SOCKS5 client (no-auth only).
+//
+// The handshake is bounded by the caller's context deadline when it
+// is sooner than the 10s cap, and by 10s otherwise; a cancelled
+// context aborts the handshake at once instead of waiting out the
+// deadline.
 func socks5Dial(ctx context.Context, proxyAddr, target string) (net.Conn, error) {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
 		return nil, err
 	}
-	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	handshakeDeadline := time.Now().Add(10 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(handshakeDeadline) {
+		handshakeDeadline = dl
+	}
+	_ = c.SetDeadline(handshakeDeadline)
+	// Cancel the handshake promptly: closing the conn unblocks any
+	// in-flight Read/Write with an error instead of waiting for the
+	// deadline. Stopped (via the deferred call) once the handshake
+	// succeeds, so a later cancel cannot close the returned conn.
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
 	fail := func(err error) (net.Conn, error) {
 		c.Close()
 		return nil, err

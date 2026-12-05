@@ -1,0 +1,543 @@
+// Tests for the Item 3 pool fixes: Nudge broadcast, launch child
+// cleanup, and socks5Dial context handling.
+//
+// The launch tests use a fake `ssh`: installFakeSSH puts a wrapper
+// script named `ssh` on PATH that re-executes this test binary as
+// TestFakeSSH (below), which then behaves like an ssh child in one
+// of three modes. No live SSH host is ever contacted.
+package pool
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"sshvpn/internal/config"
+	"sshvpn/internal/log"
+)
+
+func testSSHConfig() config.SSHConfig {
+	return config.SSHConfig{
+		Host:                "203.0.113.10",
+		User:                "root",
+		KeyFile:             "/nonexistent/key",
+		Port:                22,
+		PoolSize:            2,
+		ServerAliveInterval: 10,
+		ServerAliveCountMax: 3,
+	}
+}
+
+func testLogger() *log.Logger { return log.New(log.ErrorLevel) }
+
+// TestFakeSSH is not a real test: it is the fake `ssh` child process
+// used by the launch tests. The wrapper script installed by
+// installFakeSSH re-executes this test binary with
+// GO_TEST_FAKE_SSH=1, and this function then behaves like ssh: it
+// parses -D <addr> from its arguments and, depending on
+// GO_TEST_FAKE_SSH_MODE, hangs forever ("hang"), serves a minimal
+// SOCKS5 listener on the -D address ("listen"), or exits 255 at
+// once ("exit"). Its pid is appended to GO_TEST_FAKE_SSH_PIDFILE
+// when set, so tests can prove no child is left behind.
+func TestFakeSSH(t *testing.T) {
+	if os.Getenv("GO_TEST_FAKE_SSH") != "1" {
+		return
+	}
+	mode := os.Getenv("GO_TEST_FAKE_SSH_MODE")
+	var socksAddr string
+	for i, a := range os.Args {
+		if a == "-D" && i+1 < len(os.Args) {
+			socksAddr = os.Args[i+1]
+		}
+	}
+	if pidFile := os.Getenv("GO_TEST_FAKE_SSH_PIDFILE"); pidFile != "" {
+		if f, err := os.OpenFile(pidFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			fmt.Fprintf(f, "%d\n", os.Getpid())
+			f.Close()
+		}
+	}
+	switch mode {
+	case "exit":
+		os.Exit(255)
+	case "listen":
+		if socksAddr == "" {
+			os.Exit(2)
+		}
+		ln, err := net.Listen("tcp", socksAddr)
+		if err != nil {
+			os.Exit(2)
+		}
+		serveFakeSocks5Listener(ln, 0)
+		select {} // killed by the test via SIGTERM
+	default: // "hang": never opens the SOCKS listener
+		select {}
+	}
+}
+
+// installFakeSSH puts a fake `ssh` executable first on PATH for the
+// test. The wrapper re-executes the test binary as TestFakeSSH.
+func installFakeSSH(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	script := "#!/bin/sh\nGO_TEST_FAKE_SSH=1 exec " + strconv.Quote(bin) +
+		" -test.run '^TestFakeSSH$' -- \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake ssh: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// waitForPIDs polls pidFile until it holds at least n pids.
+func waitForPIDs(t *testing.T, pidFile string, n int, timeout time.Duration) []int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pids := readPIDs(t, pidFile); len(pids) >= n {
+			return pids
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d pid(s) in %s", n, pidFile)
+	return nil
+}
+
+func readPIDs(t *testing.T, pidFile string) []int {
+	t.Helper()
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, line := range strings.Fields(string(b)) {
+		if pid, err := strconv.Atoi(line); err == nil {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// assertProcessGone fails if pid is still alive after timeout.
+func assertProcessGone(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return // ESRCH: no such process
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("process %d still alive after %s (leaked ssh child?)", pid, timeout)
+}
+
+func TestNudgeWakesAllWaiters(t *testing.T) {
+	p := New(testSSHConfig(), testLogger())
+	const n = 8
+	for round := 0; round < 2; round++ {
+		ready := make(chan struct{}, n)
+		woke := make(chan int, n)
+		for i := 0; i < n; i++ {
+			go func(id int) {
+				ch := p.nudgeChan()
+				ready <- struct{}{}
+				<-ch
+				woke <- id
+			}(i)
+		}
+		// Every waiter must be blocked on the current channel
+		// before the Nudge fires, or it would pick up the
+		// replacement channel and miss this round.
+		for i := 0; i < n; i++ {
+			select {
+			case <-ready:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("round %d: waiter %d never blocked", round, i)
+			}
+		}
+		p.Nudge()
+		timeout := time.After(2 * time.Second)
+		for i := 0; i < n; i++ {
+			select {
+			case <-woke:
+			case <-timeout:
+				t.Fatalf("round %d: only %d/%d waiters woke after Nudge", round, i, n)
+			}
+		}
+	}
+}
+
+func TestNudgeConcurrentAndNonblocking(t *testing.T) {
+	p := New(testSSHConfig(), testLogger())
+	// Concurrent Nudges must not panic or deadlock (each closes a
+	// distinct channel), and a waiter must still wake afterwards.
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.Nudge()
+		}()
+	}
+	wg.Wait()
+	// The waiter must have acquired the current channel before
+	// the Nudge fires, or it would pick up the replacement
+	// channel and miss it.
+	ready := make(chan struct{})
+	woke := make(chan struct{})
+	go func() {
+		ch := p.nudgeChan()
+		close(ready)
+		<-ch
+		close(woke)
+	}()
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter never blocked")
+	}
+	p.Nudge()
+	select {
+	case <-woke:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not wake after concurrent Nudges")
+	}
+	// With no waiters at all, Nudge must never block.
+	start := time.Now()
+	for i := 0; i < 1000; i++ {
+		p.Nudge()
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("1000 uncontended Nudges took %s, want < 1s", d)
+	}
+}
+
+func TestLaunchStopKillsChild(t *testing.T) {
+	installFakeSSH(t)
+	t.Setenv("GO_TEST_FAKE_SSH_MODE", "hang")
+	pidFile := filepath.Join(t.TempDir(), "pids")
+	t.Setenv("GO_TEST_FAKE_SSH_PIDFILE", pidFile)
+
+	p := New(testSSHConfig(), testLogger())
+	port, err := freePort()
+	if err != nil {
+		t.Fatalf("freePort: %v", err)
+	}
+	tun := &tunnel{id: 0, socksAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.launch(tun)
+		errCh <- err
+	}()
+	pid := waitForPIDs(t, pidFile, 1, 5*time.Second)[0]
+	close(p.stopCh)
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "stopping") {
+			t.Fatalf("launch err = %v, want \"stopping\"", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("launch did not return after stop")
+	}
+	assertProcessGone(t, pid, 5*time.Second)
+}
+
+func TestLaunchTimeoutKillsChild(t *testing.T) {
+	installFakeSSH(t)
+	t.Setenv("GO_TEST_FAKE_SSH_MODE", "hang")
+	pidFile := filepath.Join(t.TempDir(), "pids")
+	t.Setenv("GO_TEST_FAKE_SSH_PIDFILE", pidFile)
+
+	old := listenerTimeout
+	listenerTimeout = 2 * time.Second
+	defer func() { listenerTimeout = old }()
+
+	p := New(testSSHConfig(), testLogger())
+	port, err := freePort()
+	if err != nil {
+		t.Fatalf("freePort: %v", err)
+	}
+	tun := &tunnel{id: 0, socksAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	start := time.Now()
+	_, err = p.launch(tun)
+	if err == nil || !strings.Contains(err.Error(), "did not come up") {
+		t.Fatalf("launch err = %v, want listener timeout", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("launch took %s to time out, want < 10s", d)
+	}
+	pids := readPIDs(t, pidFile)
+	if len(pids) == 0 {
+		t.Fatal("fake ssh never started (no pid recorded)")
+	}
+	assertProcessGone(t, pids[0], 5*time.Second)
+}
+
+func TestLaunchEarlyExit(t *testing.T) {
+	installFakeSSH(t)
+	t.Setenv("GO_TEST_FAKE_SSH_MODE", "exit")
+	p := New(testSSHConfig(), testLogger())
+	port, err := freePort()
+	if err != nil {
+		t.Fatalf("freePort: %v", err)
+	}
+	tun := &tunnel{id: 0, socksAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	start := time.Now()
+	_, err = p.launch(tun)
+	if err == nil || !strings.Contains(err.Error(), "exited early") {
+		t.Fatalf("launch err = %v, want \"exited early\"", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("launch took %s for an early exit, want < 5s", d)
+	}
+}
+
+func TestLaunchSuccess(t *testing.T) {
+	installFakeSSH(t)
+	t.Setenv("GO_TEST_FAKE_SSH_MODE", "listen")
+	pidFile := filepath.Join(t.TempDir(), "pids")
+	t.Setenv("GO_TEST_FAKE_SSH_PIDFILE", pidFile)
+
+	p := New(testSSHConfig(), testLogger())
+	port, err := freePort()
+	if err != nil {
+		t.Fatalf("freePort: %v", err)
+	}
+	tun := &tunnel{id: 0, socksAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	p.tunnels = []*tunnel{tun}
+	waitCh, err := p.launch(tun)
+	if err != nil {
+		t.Fatalf("launch err = %v, want success", err)
+	}
+	if waitCh == nil {
+		t.Fatal("launch returned nil waitCh on success")
+	}
+	// The normal success path must keep working end to end: Stop
+	// terminates the child and waitCh still delivers its exit
+	// error.
+	p.Stop()
+	select {
+	case err := <-waitCh:
+		if err == nil {
+			t.Fatal("waitCh delivered nil error for a SIGTERMed child")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waitCh did not deliver the child exit error")
+	}
+	pids := readPIDs(t, pidFile)
+	if len(pids) == 0 {
+		t.Fatal("fake ssh never started (no pid recorded)")
+	}
+	assertProcessGone(t, pids[0], 5*time.Second)
+}
+
+func TestPoolStartMarksHealthyPromptly(t *testing.T) {
+	installFakeSSH(t)
+	t.Setenv("GO_TEST_FAKE_SSH_MODE", "listen")
+	pidFile := filepath.Join(t.TempDir(), "pids")
+	t.Setenv("GO_TEST_FAKE_SSH_PIDFILE", pidFile)
+
+	cfg := testSSHConfig()
+	cfg.PoolSize = 2
+	p := New(cfg, testLogger())
+	if err := p.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// The health tick is 10s: if the launch-success Nudge did not
+	// trigger an immediate probe, no tunnel would be healthy
+	// before it. 8s leaves margin while still proving the point.
+	start := time.Now()
+	if !p.WaitHealthy(8 * time.Second) {
+		t.Fatal("no tunnel healthy within 8s (launch-success probe missing?)")
+	}
+	if d := time.Since(start); d > 8*time.Second {
+		t.Fatalf("WaitHealthy took %s, want < 8s", d)
+	}
+	if got := p.HealthyCount(); got != 2 {
+		t.Fatalf("HealthyCount = %d, want 2", got)
+	}
+	// The pool must also dial through a fake tunnel.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := p.DialContext(ctx, "tcp", "93.184.216.34:80")
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	c.Close()
+	p.Stop()
+	pids := waitForPIDs(t, pidFile, 2, 5*time.Second)
+	for _, pid := range pids {
+		assertProcessGone(t, pid, 5*time.Second)
+	}
+}
+
+// listenLoopback returns a loopback listener, closed on test cleanup.
+func listenLoopback(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln
+}
+
+// serveFakeSocks5Listener serves minimal SOCKS5 handshakes on ln
+// (greeting + CONNECT success, no relaying). replyDelay delays the
+// greeting reply, to simulate a slow proxy.
+func serveFakeSocks5Listener(ln net.Listener, replyDelay time.Duration) {
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleFakeSocks5(c, replyDelay)
+		}
+	}()
+}
+
+func handleFakeSocks5(c net.Conn, replyDelay time.Duration) {
+	defer c.Close()
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(c, hdr); err != nil {
+		return
+	}
+	if _, err := io.CopyN(io.Discard, c, int64(hdr[1])); err != nil {
+		return
+	}
+	if replyDelay > 0 {
+		time.Sleep(replyDelay)
+	}
+	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(c, req); err != nil {
+		return
+	}
+	var skip int
+	switch req[3] {
+	case 0x01:
+		skip = 4
+	case 0x04:
+		skip = 16
+	case 0x03:
+		b := make([]byte, 1)
+		if _, err := io.ReadFull(c, b); err != nil {
+			return
+		}
+		skip = int(b[0])
+	default:
+		return
+	}
+	if _, err := io.CopyN(io.Discard, c, int64(skip+2)); err != nil {
+		return
+	}
+	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+}
+
+// serveHangListener accepts connections and never answers the SOCKS5
+// greeting, so a dial blocks in the handshake until its context
+// ends.
+func serveHangListener(t *testing.T, ln net.Listener) {
+	t.Helper()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 3)
+				if _, err := io.ReadFull(c, buf); err != nil {
+					return
+				}
+				// Never reply: block until the client goes away.
+				_, _ = c.Read(make([]byte, 1))
+			}(c)
+		}
+	}()
+}
+
+func TestSocks5DialContextCancel(t *testing.T) {
+	ln := listenLoopback(t)
+	serveHangListener(t, ln)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := socks5Dial(ctx, ln.Addr().String(), "1.1.1.1:443")
+	if err == nil {
+		t.Fatal("socks5Dial returned nil error after context cancel")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("socks5Dial took %s after cancel, want < 2s", d)
+	}
+}
+
+func TestSocks5DialContextDeadline(t *testing.T) {
+	ln := listenLoopback(t)
+	serveHangListener(t, ln)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := socks5Dial(ctx, ln.Addr().String(), "1.1.1.1:443")
+	if err == nil {
+		t.Fatal("socks5Dial returned nil error after context deadline")
+	}
+	// Without the fix the hardcoded 10s handshake deadline would
+	// make this take ~10s instead of ~300ms.
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("socks5Dial took %s for a 300ms deadline, want < 2s", d)
+	}
+}
+
+func TestSocks5DialSuccess(t *testing.T) {
+	ln := listenLoopback(t)
+	serveFakeSocks5Listener(ln, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, target := range []string{"93.184.216.34:80", "example.com:443"} {
+		c, err := socks5Dial(ctx, ln.Addr().String(), target)
+		if err != nil {
+			t.Fatalf("socks5Dial(%s): %v", target, err)
+		}
+		c.Close()
+	}
+}
+
+func TestCheckAllProbesConcurrently(t *testing.T) {
+	const n = 4
+	const delay = 1500 * time.Millisecond
+	p := New(testSSHConfig(), testLogger())
+	for i := 0; i < n; i++ {
+		ln := listenLoopback(t)
+		serveFakeSocks5Listener(ln, delay)
+		p.tunnels = append(p.tunnels, &tunnel{id: i, socksAddr: ln.Addr().String()})
+	}
+	start := time.Now()
+	p.checkAll()
+	elapsed := time.Since(start)
+	// Sequential probing would take n * delay = 6s.
+	if elapsed > 4500*time.Millisecond {
+		t.Fatalf("checkAll took %s for %d x %s probes, want concurrent (< 4.5s)", elapsed, n, delay)
+	}
+	if got := p.HealthyCount(); got != n {
+		t.Fatalf("HealthyCount = %d, want %d", got, n)
+	}
+}
