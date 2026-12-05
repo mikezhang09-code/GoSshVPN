@@ -131,7 +131,7 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	// and nudge the pool to retry immediately instead of waiting
 	// out its backoff.
 	m.watchCtx, m.watchCancel = context.WithCancel(context.Background())
-	go tun.WatchNetworkChanges(m.watchCtx, 2*time.Second, m.cfg.SSH.Host, func(gw net.IP, dev string) {
+	go tun.WatchNetworkChanges(m.watchCtx, 2*time.Second, m.cfg.SSH.Host, true, func(gw net.IP, dev string) {
 		logger.Info("network change detected", "gateway", gw.String(), "dev", dev)
 		mgmt := killswitch.ManagementPeers()
 		if err := m.dev.RebuildExceptions(gw, dev, m.cfg.SSH.Host, m.router.CIDRs(), mgmt); err != nil {

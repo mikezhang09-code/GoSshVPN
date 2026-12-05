@@ -877,11 +877,12 @@ func currentFingerprint(sshHost string) networkFingerprint {
 // shouldFire reports whether the watcher must call onChange for a
 // freshly polled fingerprint: any change fires, and so does an
 // unchanged fingerprint while the exception route to the SSH host is
-// missing. The second case is the flap trap: the kernel flushes the
-// exception route when the physical link goes down, a rebuild
-// attempted during the down window fails (the gateway is invalid
-// while the interface is down), and once the link is back up the
-// fingerprint is identical to the down state — the route is still
+// missing — but only when the caller manages exception routes
+// (watchMissingRoute). The second case is the flap trap: the kernel
+// flushes the exception route when the physical link goes down, a
+// rebuild attempted during the down window fails (the gateway is
+// invalid while the interface is down), and once the link is back up
+// the fingerprint is identical to the down state — the route is still
 // gone, and the link/address signals all read off the tun0 fallback
 // the route lookup falls through to — so a change-only watcher
 // would never fire again and the tunnel would stay down
@@ -889,13 +890,16 @@ func currentFingerprint(sshHost string) networkFingerprint {
 // exception route absent at every 0.5s poll). Retrying the rebuild
 // on every tick while the route is missing closes that trap: the
 // attempt fails harmlessly while the link is down and succeeds as
-// soon as the link is back up. With no SSH host configured there is
-// no exception route to watch, so a missing route alone never fires.
-func shouldFire(prev, next networkFingerprint, sshHost string) bool {
+// soon as the link is back up. In proxy-only mode no exception route
+// is ever installed, so a missing route alone must never fire there
+// — otherwise the watcher would fire (and Nudge the pool) on every
+// tick forever (observed live: "network change detected" every 2s
+// with a stable fingerprint).
+func shouldFire(prev, next networkFingerprint, watchMissingRoute bool) bool {
 	if next != prev {
 		return true
 	}
-	return sshHost != "" && next.excRoute == ""
+	return watchMissingRoute && next.excRoute == ""
 }
 
 // WatchNetworkChanges polls the physical network fingerprint every
@@ -908,7 +912,13 @@ func shouldFire(prev, next networkFingerprint, sshHost string) bool {
 // started is not reported. Intended for the network-switch recovery
 // path: the caller rebuilds exception routes and nudges the pool to
 // retry.
-func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost string, onChange func(gw net.IP, dev string)) {
+//
+// watchMissingRoute enables the flap-trap retry: fire on every tick
+// while the exception route is missing, so a rebuild is retried until
+// it succeeds. Pass true only when the caller installs exception
+// routes (TUN mode); in proxy-only mode no exception route exists,
+// and passing true would fire (and Nudge) on every tick forever.
+func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost string, watchMissingRoute bool, onChange func(gw net.IP, dev string)) {
 	prev := currentFingerprint(sshHost)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -919,7 +929,7 @@ func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost st
 		case <-ticker.C:
 		}
 		next := currentFingerprint(sshHost)
-		if !shouldFire(prev, next, sshHost) {
+		if !shouldFire(prev, next, watchMissingRoute) {
 			continue
 		}
 		prev = next

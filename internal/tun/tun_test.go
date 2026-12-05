@@ -326,21 +326,21 @@ func TestShouldFire(t *testing.T) {
 	// the link went down (and the lookup falls through to tun0).
 	down := networkFingerprint{sshDev: "tun0", addr: "10.8.0.1", link: "UP,BROADCAST,MULTICAST,UP,LOWER_UP", defRoutes: "default dev tun0 scope link", excRoute: ""}
 	cases := []struct {
-		name    string
-		prev    networkFingerprint
-		next    networkFingerprint
-		sshHost string
-		want    bool
+		name              string
+		prev              networkFingerprint
+		next              networkFingerprint
+		watchMissingRoute bool
+		want              bool
 	}{
-		{"unchanged with route", up, up, "158.247.219.151", false},
-		{"route vanished", up, down, "158.247.219.151", true},
-		{"route still missing (flap trap)", down, down, "158.247.219.151", true},
-		{"route restored", down, up, "158.247.219.151", true},
-		{"no ssh host, route missing", down, down, "", false},
+		{"unchanged with route", up, up, true, false},
+		{"route vanished", up, down, true, true},
+		{"route still missing (flap trap)", down, down, true, true},
+		{"route restored", down, up, true, true},
+		{"route missing, not watching (proxy mode)", down, down, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := shouldFire(tc.prev, tc.next, tc.sshHost); got != tc.want {
+			if got := shouldFire(tc.prev, tc.next, tc.watchMissingRoute); got != tc.want {
 				t.Fatalf("shouldFire = %v, want %v", got, tc.want)
 			}
 		})

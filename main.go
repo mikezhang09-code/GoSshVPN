@@ -164,7 +164,7 @@ func cmdUp(args []string) {
 		// once (Phase 3, Item 3) instead of waiting out backoff.
 		watchCtx, watchCancel := context.WithCancel(context.Background())
 		defer watchCancel()
-		go tun.WatchNetworkChanges(watchCtx, 2*time.Second, cfg.SSH.Host, func(gw net.IP, dev string) {
+		go tun.WatchNetworkChanges(watchCtx, 2*time.Second, cfg.SSH.Host, false, func(gw net.IP, dev string) {
 			logger.Info("network change detected (proxy mode)", "gateway", gw.String(), "dev", dev)
 			p.Nudge()
 		})
