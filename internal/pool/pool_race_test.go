@@ -348,9 +348,17 @@ func TestSocks5DialAfterFuncRace(t *testing.T) {
 	srv := &signalSocksServer{}
 	srv.serve(ln)
 
-	const iterations = 1500
+	// Run until enough dials have succeeded to check the success
+	// path, instead of a fixed iteration count: on a loaded box
+	// the cancel goroutine usually wins before the handshake
+	// completes (~5% success on a 1.5-CPU VM), so a fixed count
+	// with a success floor fails on timing, not on code. The
+	// safety property is dead == 0 below; the loop only guarantees
+	// the success path was exercised at all.
+	const wantSucceeded = 50
+	const maxIterations = 5000
 	var succeeded, cancelled, dead int
-	for i := 0; i < iterations; i++ {
+	for i := 0; succeeded < wantSucceeded && i < maxIterations; i++ {
 		sig := make(chan struct{}, 1)
 		done := make(chan struct{})
 		srv.setSignal(sig)
@@ -378,10 +386,13 @@ func TestSocks5DialAfterFuncRace(t *testing.T) {
 		}
 		c.Close()
 	}
-	t.Logf("socks5Dial race: %d iterations, %d succeeded, %d cancelled mid-handshake, %d returned dead",
-		iterations, succeeded, cancelled, dead)
-	if succeeded < iterations/10 {
-		t.Fatalf("only %d/%d dials succeeded; the cancel is landing before the handshake completes, so the test is vacuous", succeeded, iterations)
+	t.Logf("socks5Dial race: %d succeeded, %d cancelled mid-handshake, %d returned dead",
+		succeeded, cancelled, dead)
+	// The floor is a liveness check, not a performance target: it
+	// only proves the success path was exercised at all. The
+	// safety property is dead == 0 below.
+	if succeeded < wantSucceeded {
+		t.Fatalf("only %d dials succeeded in %d iterations; the cancel is landing before the handshake completes, so the test is vacuous", succeeded, maxIterations)
 	}
 	if dead != 0 {
 		t.Fatalf("socks5Dial returned %d dead connections (closed by the AfterFunc callback)", dead)
