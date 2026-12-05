@@ -241,7 +241,7 @@ func (s *Server) handle(pkt []byte) []byte {
 	if int(binary.BigEndian.Uint16(pkt[4:6])) == 0 {
 		return nil
 	}
-	_, key, ednsSize, err := parseQuestions(pkt)
+	qEnd, key, ednsSize, err := parseQuestions(pkt)
 	if err != nil {
 		return nil
 	}
@@ -251,6 +251,7 @@ func (s *Server) handle(pkt []byte) []byte {
 		copy(out, resp)
 		out[0] = pkt[0]
 		out[1] = pkt[1]
+		restoreQuestionCase(out, pkt, qEnd)
 		s.Log.Debug("DNS cache hit", "q", questionSummary(pkt))
 		return truncate(out, ednsSize)
 	}
@@ -277,20 +278,26 @@ func (s *Server) handle(pkt []byte) []byte {
 		s.Log.Warn("DNS upstream query failed", "err", err, "class", string(class), "q", questionSummary(pkt))
 		return servFail(pkt)
 	}
-	// Every caller gets its own Transaction ID back. The response
-	// carries the ID the upstream saw — for a coalesced query that is
-	// the leader's ID, and a waiter returning it verbatim would have
-	// its reply dropped by its stub resolver (verified live on
-	// Tencent: waiter 0xBBBB got the leader 0xAAAA's response). Copy
-	// first: the shared pq.resp slice must never be mutated in place.
-	// The cached copy is stored with this caller's ID; the cache-hit
-	// path rewrites the ID again on the next hit, so any one stored
-	// ID is fine.
+	// Every caller gets its own Transaction ID back, and its own
+	// QNAME case back. The response carries the ID the upstream saw —
+	// for a coalesced query that is the leader's ID, and a waiter
+	// returning it verbatim would have its reply dropped by its stub
+	// resolver (verified live on Tencent: waiter 0xBBBB got the leader
+	// 0xAAAA's response). The same holds for QNAME case: the cache key
+	// and the coalescing key fold case (RFC 1035 §2.3.3), so a response
+	// cached or coalesced under another caller's spelling carries that
+	// caller's case, and a stub doing 0x20 case checks (or a binary
+	// comparison, as systemd-resolved does) drops a reply whose QNAME
+	// case differs from the query it sent. Copy first: the shared
+	// pq.resp slice must never be mutated in place. The cache stores
+	// the upstream's original bytes; every return path overwrites the
+	// question section with the current caller's own bytes.
 	out := make([]byte, len(resp))
 	copy(out, resp)
 	out[0], out[1] = pkt[0], pkt[1]
+	restoreQuestionCase(out, pkt, qEnd)
 	if ttl := minTTL(out); ttl > 0 {
-		s.cachePut(key, out, ttl)
+		s.cachePut(key, resp, ttl)
 	}
 	return truncate(out, ednsSize)
 }
@@ -729,6 +736,18 @@ func removeFromOrder(order []string, key string) []string {
 		}
 	}
 	return order
+}
+
+// restoreQuestionCase overwrites the question section of resp with
+// the caller's own question bytes (pkt[12:qEnd]). The two sections
+// are the same length — only ASCII label case differs, because the
+// cache/coalescing key folds case — so the caller's bytes can be
+// copied over directly. The length check guards against a malformed
+// upstream reply whose question section is shorter than the query's.
+func restoreQuestionCase(resp, pkt []byte, qEnd int) {
+	if len(resp) >= qEnd && qEnd > 12 {
+		copy(resp[12:qEnd], pkt[12:qEnd])
+	}
 }
 
 // truncate limits a response to the client's advertised UDP size,

@@ -5,6 +5,7 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -23,6 +24,12 @@ func testLogger() *log.Logger { return log.New(log.ParseLevel("error")) }
 // buildQuery builds a minimal DNS query for <name> A.
 func buildQuery(t *testing.T, id uint16, name string) []byte {
 	t.Helper()
+	return buildQueryType(t, id, name, 1)
+}
+
+// buildQueryType builds a minimal DNS query for <name> of qtype.
+func buildQueryType(t *testing.T, id uint16, name string, qtype uint16) []byte {
+	t.Helper()
 	var pkt []byte
 	pkt = append(pkt, byte(id>>8), byte(id))
 	pkt = append(pkt, 0x01, 0x00) // RD
@@ -33,8 +40,19 @@ func buildQuery(t *testing.T, id uint16, name string) []byte {
 		pkt = append(pkt, label...)
 	}
 	pkt = append(pkt, 0x00)
-	pkt = append(pkt, 0x00, 0x01, 0x00, 0x01) // A IN
+	pkt = append(pkt, byte(qtype>>8), byte(qtype), 0x00, 0x01) // qtype IN
 	return pkt
+}
+
+// questionSection returns the raw question section (msg[12:qEnd]) of
+// a query or response, for byte-exact comparisons of QNAME case.
+func questionSection(t *testing.T, msg []byte) []byte {
+	t.Helper()
+	qEnd, _, _, err := parseQuestions(msg)
+	if err != nil {
+		t.Fatalf("parseQuestions: %v", err)
+	}
+	return msg[12:qEnd]
 }
 
 func splitLabels(name string) []string {
@@ -238,6 +256,137 @@ func TestCacheKeyCaseInsensitive(t *testing.T) {
 	}
 	if got := s.Stats().CacheHits; got != 1 {
 		t.Fatalf("CacheHits = %d, want 1", got)
+	}
+}
+
+func TestCacheHitRestoresQNameCase(t *testing.T) {
+	// Example.COM and example.com share one cache entry, but each
+	// caller must get its own QNAME case back in the response: a
+	// stub doing 0x20 case checks (or a binary comparison, as
+	// systemd-resolved does) drops a reply whose QNAME case differs
+	// from the query it sent. The cache itself keeps the upstream's
+	// original bytes (the first caller's case).
+	up := &fakeUpstream{handler: func(q []byte) []byte { return buildResponse(q) }}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	q1 := buildQuery(t, 0x1111, "Example.COM")
+	r1 := s.handle(q1)
+	if rcode(r1) != 0 {
+		t.Fatalf("first query: rcode = %d, want 0", rcode(r1))
+	}
+	if !bytes.Equal(questionSection(t, r1), questionSection(t, q1)) {
+		t.Fatalf("first response question section = %q, want %q (caller's own case)", questionSection(t, r1), questionSection(t, q1))
+	}
+	q2 := buildQuery(t, 0x2222, "example.com")
+	r2 := s.handle(q2)
+	if rcode(r2) != 0 {
+		t.Fatalf("second query: rcode = %d, want 0", rcode(r2))
+	}
+	if got := up.requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d, want 1 (second query served from cache)", got)
+	}
+	if got := s.Stats().CacheHits; got != 1 {
+		t.Fatalf("CacheHits = %d, want 1", got)
+	}
+	if !bytes.Equal(questionSection(t, r2), questionSection(t, q2)) {
+		t.Fatalf("cache-hit response question section = %q, want %q (second caller's case, not the cached first caller's)", questionSection(t, r2), questionSection(t, q2))
+	}
+	// A third spelling hits the same entry and gets its own case too.
+	q3 := buildQuery(t, 0x3333, "ExAmPle.CoM")
+	r3 := s.handle(q3)
+	if !bytes.Equal(questionSection(t, r3), questionSection(t, q3)) {
+		t.Fatalf("third response question section = %q, want %q", questionSection(t, r3), questionSection(t, q3))
+	}
+	// The cached bytes still carry the upstream's original (first
+	// caller's) case — only the returned copy is rewritten.
+	_, key, _, err := parseQuestions(q1)
+	if err != nil {
+		t.Fatalf("parseQuestions: %v", err)
+	}
+	cached, ok := s.cacheGet(key)
+	if !ok {
+		t.Fatalf("cache entry missing for key")
+	}
+	if !bytes.Equal(questionSection(t, cached), questionSection(t, q1)) {
+		t.Fatalf("cached response question section = %q, want %q (upstream original bytes)", questionSection(t, cached), questionSection(t, q1))
+	}
+}
+
+func TestCoalescedWaitersRestoreQNameCase(t *testing.T) {
+	// Concurrent queries for the same question in different casings
+	// coalesce onto one upstream query, but each waiter must get its
+	// own TXID and its own QNAME case back — not the leader's.
+	up := &fakeUpstream{handler: func(q []byte) []byte {
+		time.Sleep(100 * time.Millisecond)
+		return buildResponse(q)
+	}}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	names := []string{"Example.COM", "example.com", "eXaMpLe.CoM"}
+	ids := []uint16{0xAAAA, 0xBBBB, 0xCCCC}
+	results := make([][]byte, len(names))
+	queries := make([][]byte, len(names))
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i, name := range names {
+		queries[i] = buildQuery(t, ids[i], name)
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i] = s.handle(queries[i])
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if got := up.requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d, want 1 (coalesced)", got)
+	}
+	for i, r := range results {
+		if rcode(r) != 0 {
+			t.Fatalf("result %d: rcode = %d, want 0", i, rcode(r))
+		}
+		if gotID := binary.BigEndian.Uint16(r[0:2]); gotID != ids[i] {
+			t.Fatalf("result %d: TXID = 0x%04X, want 0x%04X (caller's own)", i, gotID, ids[i])
+		}
+		if !bytes.Equal(questionSection(t, r), questionSection(t, queries[i])) {
+			t.Fatalf("result %d: question section = %q, want %q (waiter's own case, not the leader's)", i, questionSection(t, r), questionSection(t, queries[i]))
+		}
+	}
+}
+
+func TestQType65UnaffectedByCaseFolding(t *testing.T) {
+	// The cache key folds only QNAME label bytes: QTYPE 65 (HTTPS,
+	// 0x0041) must not be lowercased into 0x0061. HTTPS queries in
+	// different casings must share one cache entry, and both
+	// responses must still carry QTYPE 65 with the caller's own case.
+	up := &fakeUpstream{handler: func(q []byte) []byte { return buildResponse(q) }}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	q1 := buildQueryType(t, 0x1111, "Example.COM", 65)
+	r1 := s.handle(q1)
+	if rcode(r1) != 0 {
+		t.Fatalf("first query: rcode = %d, want 0", rcode(r1))
+	}
+	q2 := buildQueryType(t, 0x2222, "example.com", 65)
+	r2 := s.handle(q2)
+	if rcode(r2) != 0 {
+		t.Fatalf("second query: rcode = %d, want 0", rcode(r2))
+	}
+	if got := up.requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d, want 1 (HTTPS queries share the cache entry)", got)
+	}
+	if got := s.Stats().CacheHits; got != 1 {
+		t.Fatalf("CacheHits = %d, want 1", got)
+	}
+	for i, r := range [][]byte{r1, r2} {
+		qs := questionSection(t, r)
+		if got := binary.BigEndian.Uint16(qs[len(qs)-4:]); got != 65 {
+			t.Fatalf("response %d: QTYPE = %d, want 65 (HTTPS must survive case folding)", i, got)
+		}
+	}
+	if !bytes.Equal(questionSection(t, r1), questionSection(t, q1)) {
+		t.Fatalf("first response question section = %q, want %q", questionSection(t, r1), questionSection(t, q1))
+	}
+	if !bytes.Equal(questionSection(t, r2), questionSection(t, q2)) {
+		t.Fatalf("cache-hit response question section = %q, want %q (second caller's case)", questionSection(t, r2), questionSection(t, q2))
 	}
 }
 
