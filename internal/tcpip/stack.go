@@ -95,15 +95,15 @@ type tcpConn struct {
 	state int
 	mu    sync.Mutex // guards everything below
 
-	closed       bool
-	done         chan struct{}
-	kISN         uint32
-	kSeq         uint32 // next expected seq from kernel
-	kWindow      uint16
-	peerMSS      uint16
-	oISN         uint32
-	oUna         uint32 // oldest unacked seq
-	sendBuf      []byte // upstream bytes not yet ACKed; sendBuf[0] is oUna
+	closed  bool
+	done    chan struct{}
+	kISN    uint32
+	kSeq    uint32 // next expected seq from kernel
+	kWindow uint16
+	peerMSS uint16
+	oISN    uint32
+	oUna    uint32 // oldest unacked seq
+	sendBuf []byte // upstream bytes not yet ACKed; sendBuf[0] is oUna
 	// sendCond is signalled whenever sendBuf shrinks (ACK) or the
 	// connection closes, so a blocked upstreamReader wakes up.
 	// It uses c.mu; see upstreamReader.
