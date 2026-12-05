@@ -640,7 +640,7 @@ func TestDialRelaunchedMidDialKeepsNewWorkerHealthy(t *testing.T) {
 	p := New(testSSHConfig(), testLogger())
 	tun := &tunnel{id: 0, socksAddr: ln.Addr().String()}
 	atomic.StoreInt32(&tun.healthy, 1)
-	atomic.StoreUint64(&tun.gen, 1)
+	tun.nextGeneration() // gen 0 -> 1
 	p.tunnels = []*tunnel{tun}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -657,7 +657,7 @@ func TestDialRelaunchedMidDialKeepsNewWorkerHealthy(t *testing.T) {
 	}
 	// The worker relaunches while the dial is in flight: the new
 	// generation must not be blamed for the stale dial.
-	atomic.AddUint64(&tun.gen, 1)
+	tun.nextGeneration()
 	close(release)
 	select {
 	case err := <-errCh:
