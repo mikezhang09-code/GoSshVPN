@@ -88,6 +88,8 @@ type Device struct {
 
 	gateway    net.IP   // normal default gateway, recorded at Setup; nil for an interface default route
 	iface      string   // physical interface carrying the pre-TUN default route, recorded at Setup
+	gateway6   net.IP   // IPv6 default gateway, recorded at Setup/RebuildExceptions; nil when none
+	iface6     string   // physical interface carrying the IPv6 default route
 	exceptions []string // CIDRs given an exception route via the gateway (or device)
 
 	// Owner of the current TUN run, recorded in the state file so a
@@ -127,6 +129,8 @@ func (d *Device) stateFileOrDefault() string {
 type State struct {
 	Gateway    net.IP
 	Iface      string // physical interface of the pre-TUN default route ("none" gateway case)
+	Gateway6   net.IP // IPv6 default gateway at Setup time (nil when none)
+	Iface6     string // physical interface of the IPv6 default route
 	Exceptions []string
 	OwnerPID   int
 	Profile    string
@@ -174,6 +178,10 @@ func readStateFile(path string) (State, bool) {
 				st.Started = strings.TrimSpace(v)
 			case "iface":
 				st.Iface = strings.TrimSpace(v)
+			case "gateway6":
+				st.Gateway6 = net.ParseIP(strings.TrimSpace(v))
+			case "iface6":
+				st.Iface6 = strings.TrimSpace(v)
 			}
 			continue
 		}
@@ -249,6 +257,12 @@ func (d *Device) writeStateTo(path string) {
 	}
 	if d.iface != "" {
 		fmt.Fprintf(&sb, "# iface=%s\n", d.iface)
+	}
+	if d.gateway6 != nil {
+		fmt.Fprintf(&sb, "# gateway6=%s\n", d.gateway6.String())
+	}
+	if d.iface6 != "" {
+		fmt.Fprintf(&sb, "# iface6=%s\n", d.iface6)
 	}
 	if d.ownerPID > 0 {
 		fmt.Fprintf(&sb, "# owner_pid=%d\n", d.ownerPID)
@@ -447,6 +461,11 @@ func runOK(name string, args ...string) {
 }
 
 // toCIDR turns a bare IP into a /32 (or /128) CIDR; CIDRs pass through.
+// The returned address is the parsed IP's canonical form: an
+// IPv4-mapped IPv6 address (::ffff:10.1.0.0) becomes the dotted-quad
+// 10.1.0.0/32 — keeping the original string would make `ip` (and
+// ParseCIDR) read "/32" as a 128-bit prefix length and mask the
+// address away entirely.
 func toCIDR(s string) string {
 	if strings.Contains(s, "/") {
 		return s
@@ -455,11 +474,10 @@ func toCIDR(s string) string {
 	if ip == nil {
 		return s
 	}
-	bits := 32
-	if ip.To4() == nil {
-		bits = 128
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String() + "/32"
 	}
-	return fmt.Sprintf("%s/%d", strings.TrimSpace(s), bits)
+	return ip.String() + "/128"
 }
 
 // exceptionRouteArgs returns the `ip route` nexthop arguments for an
@@ -486,6 +504,174 @@ func exceptionRouteArgs(gw net.IP, iface string) []string {
 	return []string{"dev", iface}
 }
 
+// writeRouteLine appends one `route <op> <cidr> <spec...>` line to a
+// batch script.
+func writeRouteLine(sb *strings.Builder, op, cidr string, spec []string) {
+	sb.WriteString("route ")
+	sb.WriteString(op)
+	sb.WriteString(" ")
+	sb.WriteString(cidr)
+	for _, s := range spec {
+		sb.WriteString(" ")
+		sb.WriteString(s)
+	}
+	sb.WriteString("\n")
+}
+
+// routeBatchScript renders the `ip -batch -` script for one operation
+// ("add" or "del") over cidrs with a shared nexthop spec. For "add",
+// each route is deleted first (same spec) so a stale same-spec route
+// is replaced instead of failing with "File exists". An empty cidr
+// list renders an empty script (the caller skips the invocation).
+// Split out so the batch input is unit-testable without root or a
+// real `ip` command.
+func routeBatchScript(op string, cidrs []string, spec []string) string {
+	var sb strings.Builder
+	for _, c := range cidrs {
+		if op == "add" {
+			writeRouteLine(&sb, "del", c, spec)
+		}
+		writeRouteLine(&sb, op, c, spec)
+	}
+	return sb.String()
+}
+
+// runRouteBatch executes one `ip [-6] -force -batch -` invocation with
+// script on stdin. -force keeps the batch going past per-line errors,
+// so one duplicate add or missing delete cannot abort the other
+// ~8000 routes (without it, `ip -batch` stops at the first error —
+// verified live: a duplicate in the middle aborts the rest). The exit
+// code is nonzero whenever ANY line failed, so stderr is filtered:
+// "File exists" (adding a route that is already there) and "No such
+// process" (deleting a route that is already gone) are expected and
+// dropped; any other output is returned as an error. Callers that
+// need certainty (the SSH host route) verify the result with
+// routeExists instead of relying on the exit code.
+func runRouteBatch(ipv6 bool, script string) error {
+	args := []string{"-force", "-batch", "-"}
+	if ipv6 {
+		args = append([]string{"-6"}, args...)
+	}
+	cmd := exec.Command("ip", args...)
+	cmd.Stdin = strings.NewReader(script)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	if _, ok := err.(*exec.ExitError); ok {
+		rest := filterBatchErrors(string(out))
+		if rest == "" {
+			return nil
+		}
+		return fmt.Errorf("ip %s: %s", strings.Join(args, " "), strings.TrimSpace(rest))
+	}
+	return fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+}
+
+// filterBatchErrors drops the expected per-line failures from `ip
+// -batch` stderr: "File exists" (adding a route that is already
+// there) and "No such process" (deleting a route that is already
+// gone), each followed by its "Command failed -:N" line. Anything
+// else (bad gateway, missing device, syntax errors) is kept, so a
+// real failure still surfaces. Split out for unit testing.
+func filterBatchErrors(out string) string {
+	var keep []string
+	lines := strings.Split(out, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if strings.HasPrefix(line, "RTNETLINK answers: File exists") ||
+			strings.HasPrefix(line, "RTNETLINK answers: No such process") {
+			// Skip the following "Command failed -:N" line too.
+			if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "Command failed ") {
+				i++
+			}
+			continue
+		}
+		if strings.TrimSpace(line) != "" {
+			keep = append(keep, line)
+		}
+	}
+	return strings.Join(keep, "\n")
+}
+
+// splitCIDRs partitions CIDR/IP strings by address family, turning
+// bare IPs into /32 (or /128) CIDRs first. Unparseable entries go to
+// the IPv4 list: the `ip` command will reject them visibly rather
+// than them being silently dropped.
+func splitCIDRs(cidrs []string) (v4, v6 []string) {
+	for _, c := range cidrs {
+		cidr := toCIDR(c)
+		_, n, err := net.ParseCIDR(cidr)
+		if err != nil || n.IP.To4() != nil {
+			v4 = append(v4, cidr)
+		} else {
+			v6 = append(v6, cidr)
+		}
+	}
+	return v4, v6
+}
+
+// isIPv6CIDR reports whether s is an IPv6 CIDR or bare IPv6 address
+// (unparseable input reports false, i.e. the IPv4 path).
+func isIPv6CIDR(s string) bool {
+	cidr := toCIDR(s)
+	_, n, err := net.ParseCIDR(cidr)
+	return err == nil && n.IP.To4() == nil
+}
+
+// DefaultRoute6 returns the IPv6 default gateway and device, parsed
+// from `ip -6 route show default`. An empty table (no IPv6 default
+// route, or IPv6 disabled) is an error; callers that treat IPv6 as
+// optional skip the v6 exception routes in that case.
+func DefaultRoute6() (net.IP, string, error) {
+	out, err := exec.Command("ip", "-6", "route", "show", "default").Output()
+	if err != nil {
+		return nil, "", fmt.Errorf("ip -6 route show default: %w", err)
+	}
+	return parseDefaultRoute(string(out))
+}
+
+// discoverV6Exceptions returns the IPv6 gateway/interface for
+// exception routes, or ("", "", reason) when IPv6 exceptions must be
+// skipped. IPv6 is optional: callers log the reason and continue
+// with IPv4 — a missing v6 gateway must never fail the v4 rebuild.
+// The guards mirror the IPv4 flap-trap refusal: a route via the TUN
+// device itself, or a bare gateway with no pinned device (which the
+// kernel could resolve via the tunnel default while the link is
+// down), is never installed.
+func (d *Device) discoverV6Exceptions() (net.IP, string, string) {
+	gw6, iface6, err := DefaultRoute6()
+	if err != nil {
+		return nil, "", fmt.Sprintf("no IPv6 default route: %v", err)
+	}
+	if gw6 == nil && iface6 == "" {
+		return nil, "", "IPv6 default route has neither gateway nor device"
+	}
+	if d.Name != "" && iface6 == d.Name {
+		return nil, "", fmt.Sprintf("IPv6 default route points at %s", d.Name)
+	}
+	if gw6 != nil && iface6 == "" {
+		return nil, "", fmt.Sprintf("IPv6 gateway %s without a device", gw6.String())
+	}
+	return gw6, iface6, ""
+}
+
+// exceptionDests collects the exception-route destinations for Setup
+// / RebuildExceptions: the SSH host, the management peers and the
+// split-direct CIDRs, in that order.
+func exceptionDests(sshHost string, direct []string, mgmtPeers []net.IP) []string {
+	var dsts []string
+	if sshHost != "" {
+		dsts = append(dsts, sshHost)
+	}
+	for _, ip := range mgmtPeers {
+		if ip != nil {
+			dsts = append(dsts, ip.String())
+		}
+	}
+	return append(dsts, direct...)
+}
+
 // Setup configures the device address/MTU, brings it up, installs
 // exception routes for sshHost, mgmtPeers and direct CIDRs via the normal
 // gateway, and points the main default route at the TUN device.
@@ -500,37 +686,52 @@ func (d *Device) Setup(address string, mtu int, sshHost string, direct []string,
 	// Exception routes via the normal gateway (or the physical
 	// interface when there is no gateway), installed before the
 	// default is moved so the SSH endpoint and the management session
-	// stay reachable.
-	spec := exceptionRouteArgs(gw, iface)
-	addException := func(dst string) error {
-		cidr := toCIDR(dst)
-		runOK("ip", append([]string{"route", "del", cidr}, spec...)...)
-		if err := run("ip", append([]string{"route", "add", cidr}, spec...)...); err != nil {
-			d.log.Warn("exception route failed", "dst", cidr, "err", err)
-			return err
+	// stay reachable. One `ip -batch -` invocation per family
+	// instead of one fork+exec per CIDR.
+	//
+	// IPv6 exception routes (Sprint C C1 item 6): the direct list may
+	// hold IPv6 CIDRs, which previously got a (failing) `ip route
+	// add` and no exception route at all. The v6 gateway is
+	// discovered here; IPv6 is optional — no v6 gateway means no v6
+	// exceptions, and that must never fail the v4 setup below.
+	gw6, iface6, reason := d.discoverV6Exceptions()
+	if reason != "" {
+		d.log.Info("skipping IPv6 exception routes", "reason", reason)
+	} else {
+		d.gateway6, d.iface6 = gw6, iface6
+	}
+	dsts := exceptionDests(sshHost, direct, mgmtPeers)
+	v4, v6 := splitCIDRs(dsts)
+	if len(v4) > 0 {
+		if err := runRouteBatch(false, routeBatchScript("add", v4, exceptionRouteArgs(gw, iface))); err != nil {
+			d.log.Warn("IPv4 exception route batch failed", "err", err)
 		}
-		d.exceptions = append(d.exceptions, cidr)
-		return nil
+	}
+	if len(v6) > 0 && (gw6 != nil || iface6 != "") {
+		if err := runRouteBatch(true, routeBatchScript("add", v6, exceptionRouteArgs(gw6, iface6))); err != nil {
+			d.log.Warn("IPv6 exception route batch failed", "err", err)
+		}
+	}
+	for _, c := range dsts {
+		d.exceptions = append(d.exceptions, toCIDR(c))
 	}
 	// The SSH host route is fatal: without it the tunnel endpoint is
 	// unreachable through the tunnel and TUN mode cannot work at all.
 	// (Setup runs after the kill switch is armed, so failing here
 	// leaves the machine offline-but-safe per tunmode.Start.)
-	if sshHost != "" {
-		if err := addException(sshHost); err != nil {
-			return fmt.Errorf("exception route for SSH host %s: %w", sshHost, err)
-		}
-	}
 	// Management peers and split-direct CIDRs stay best-effort: a
 	// stale peer or a transiently unroutable CIDR must not abort an
-	// otherwise working tunnel.
-	for _, ip := range mgmtPeers {
-		if ip != nil {
-			_ = addException(ip.String())
+	// otherwise working tunnel. The batch exit code cannot prove the
+	// SSH host route landed (a single duplicate line fails the
+	// batch), so verify the route itself.
+	if sshHost != "" {
+		checkGW, checkIface := gw, iface
+		if isIPv6CIDR(sshHost) {
+			checkGW, checkIface = gw6, iface6
 		}
-	}
-	for _, c := range direct {
-		_ = addException(c)
+		if !d.routeExists(sshHost, checkGW, checkIface) {
+			return fmt.Errorf("exception route for SSH host %s: not present after install", sshHost)
+		}
 	}
 
 	// Record the gateway, owner and exception routes for crash
@@ -559,13 +760,27 @@ func (d *Device) Setup(address string, mtu int, sshHost string, direct []string,
 // routes, and brings the device down. The interface itself is deleted by
 // the kernel when the device file is closed.
 func (d *Device) Teardown() {
-	spec := exceptionRouteArgs(d.gateway, d.iface)
 	if d.gateway != nil || d.iface != "" {
+		spec := exceptionRouteArgs(d.gateway, d.iface)
 		runOK("ip", "route", "del", "default")
 		runOK("ip", append([]string{"route", "add", "default"}, spec...)...)
 	}
-	for _, cidr := range d.exceptions {
-		runOK("ip", append([]string{"route", "del", cidr}, spec...)...)
+	v4, v6 := splitCIDRs(d.exceptions)
+	if len(v4) > 0 {
+		// No recorded gateway/interface: delete bare, matching any
+		// nexthop.
+		var spec []string
+		if d.gateway != nil || d.iface != "" {
+			spec = exceptionRouteArgs(d.gateway, d.iface)
+		}
+		_ = runRouteBatch(false, routeBatchScript("del", v4, spec))
+	}
+	if len(v6) > 0 {
+		var spec6 []string
+		if d.gateway6 != nil || d.iface6 != "" {
+			spec6 = exceptionRouteArgs(d.gateway6, d.iface6)
+		}
+		_ = runRouteBatch(true, routeBatchScript("del", v6, spec6))
 	}
 	d.exceptions = nil
 	runOK("ip", "link", "set", "dev", d.Name, "down")
@@ -591,13 +806,25 @@ func CleanupAll(iface, profile string) {
 		exceptions = st.Exceptions
 	}
 	runOK("ip", "route", "del", "default", "dev", iface)
+	if ok {
+		v4, v6 := splitCIDRs(exceptions)
+		if len(v4) > 0 {
+			var spec []string
+			if st.Gateway != nil || st.Iface != "" {
+				spec = exceptionRouteArgs(st.Gateway, st.Iface)
+			}
+			_ = runRouteBatch(false, routeBatchScript("del", v4, spec))
+		}
+		if len(v6) > 0 {
+			var spec6 []string
+			if st.Gateway6 != nil || st.Iface6 != "" {
+				spec6 = exceptionRouteArgs(st.Gateway6, st.Iface6)
+			}
+			_ = runRouteBatch(true, routeBatchScript("del", v6, spec6))
+		}
+	}
 	if ok && (st.Gateway != nil || st.Iface != "") {
 		spec := exceptionRouteArgs(st.Gateway, st.Iface)
-		for _, cidr := range exceptions {
-			if strings.TrimSpace(cidr) != "" {
-				runOK("ip", append([]string{"route", "del", strings.TrimSpace(cidr)}, spec...)...)
-			}
-		}
 		runOK("ip", append([]string{"route", "add", "default"}, spec...)...)
 		_ = os.Remove(GatewayStateFile(profile))
 	}
@@ -704,44 +931,73 @@ func (d *Device) RebuildExceptions(gw net.IP, iface string, sshHost string, dire
 	if gw != nil && (iface == "" || iface == d.Name) {
 		return fmt.Errorf("no physical interface for exception rebuild (gateway %s, iface %q): refusing a route that could resolve via %s", gw.String(), iface, d.Name)
 	}
+	// Discover the IPv6 default route fresh: the watcher only tracks
+	// the IPv4 fingerprint, so the v6 gateway is re-read on every
+	// rebuild. On discovery failure the existing v6 routes (if any)
+	// are left alone — a transient `ip` failure must not delete
+	// working routes, and must never fail the v4 rebuild below.
+	gw6, iface6, reason := d.discoverV6Exceptions()
+	v6ok := reason == ""
+	if !v6ok {
+		d.log.Info("skipping IPv6 exception routes", "reason", reason)
+		gw6, iface6 = d.gateway6, d.iface6
+	}
 	// Same gateway/interface as before is not enough to skip the rebuild: the
 	// kernel flushes static routes via an interface when it goes
 	// down, so the routes may be gone even though the gateway is
 	// unchanged. Only skip when the SSH-endpoint route is actually
 	// present via this gateway (or device) on a real device (routeExists also
 	// rejects a route the kernel resolved via tun0 while the link
-	// was still down).
-	if gatewayEqual(d.gateway, gw) && d.iface == iface && sshHost != "" && d.routeExists(sshHost, gw, iface) {
-		return nil
+	// was still down). The check uses the SSH host's own family:
+	// an IPv6 endpoint is checked against the v6 gateway.
+	if sshHost != "" {
+		checkGW, checkIface := gw, iface
+		oldGW, oldIface := d.gateway, d.iface
+		if isIPv6CIDR(sshHost) {
+			checkGW, checkIface = gw6, iface6
+			oldGW, oldIface = d.gateway6, d.iface6
+		}
+		if gatewayEqual(oldGW, checkGW) && oldIface == checkIface && d.routeExists(sshHost, checkGW, checkIface) {
+			return nil
+		}
 	}
 	old, oldIface := d.gateway, d.iface
-	oldSpec := exceptionRouteArgs(old, oldIface)
-	for _, cidr := range d.exceptions {
-		runOK("ip", append([]string{"route", "del", cidr}, oldSpec...)...)
+	old6, oldIface6 := d.gateway6, d.iface6
+	// Phase 1: delete the old exception routes (both families, old
+	// specs) in one batch each. When IPv6 discovery failed above,
+	// the old v6 routes are left in place (see above).
+	oldV4, oldV6 := splitCIDRs(d.exceptions)
+	if len(oldV4) > 0 {
+		_ = runRouteBatch(false, routeBatchScript("del", oldV4, exceptionRouteArgs(old, oldIface)))
+	}
+	if v6ok && len(oldV6) > 0 {
+		var spec6 []string
+		if old6 != nil || oldIface6 != "" {
+			spec6 = exceptionRouteArgs(old6, oldIface6)
+		}
+		_ = runRouteBatch(true, routeBatchScript("del", oldV6, spec6))
 	}
 	d.exceptions = nil
 	d.gateway = gw
 	d.iface = iface
-	spec := exceptionRouteArgs(gw, iface)
-	add := func(dst string) {
-		cidr := toCIDR(dst)
-		runOK("ip", append([]string{"route", "del", cidr}, spec...)...)
-		if err := run("ip", append([]string{"route", "add", cidr}, spec...)...); err != nil {
-			d.log.Warn("exception route rebuild failed", "dst", cidr, "err", err)
-			return
-		}
-		d.exceptions = append(d.exceptions, cidr)
+	if v6ok {
+		d.gateway6, d.iface6 = gw6, iface6
 	}
-	if sshHost != "" {
-		add(sshHost)
-	}
-	for _, ip := range mgmtPeers {
-		if ip != nil {
-			add(ip.String())
+	// Phase 2: add the new exception routes (both families, new specs).
+	dsts := exceptionDests(sshHost, direct, mgmtPeers)
+	v4, v6 := splitCIDRs(dsts)
+	if len(v4) > 0 {
+		if err := runRouteBatch(false, routeBatchScript("add", v4, exceptionRouteArgs(gw, iface))); err != nil {
+			d.log.Warn("exception route rebuild failed", "err", err)
 		}
 	}
-	for _, c := range direct {
-		add(c)
+	if v6ok && len(v6) > 0 && (gw6 != nil || iface6 != "") {
+		if err := runRouteBatch(true, routeBatchScript("add", v6, exceptionRouteArgs(gw6, iface6))); err != nil {
+			d.log.Warn("exception route rebuild failed (IPv6)", "err", err)
+		}
+	}
+	for _, c := range dsts {
+		d.exceptions = append(d.exceptions, toCIDR(c))
 	}
 	d.writeState()
 	if gw != nil {
@@ -758,9 +1014,14 @@ func (d *Device) RebuildExceptions(gw net.IP, iface string, sshHost string, dire
 // still down, the kernel resolves the gateway through the default
 // route and the exception route ends up "via <gw> dev tun0" — present
 // by gateway, but useless (packets loop back into the tunnel). Such a
-// route must be rebuilt, not accepted.
+// route must be rebuilt, not accepted. dst may be IPv4 or IPv6; the
+// lookup uses `ip -6` for IPv6.
 func (d *Device) routeExists(dst string, gw net.IP, iface string) bool {
-	out, err := exec.Command("ip", "route", "show", dst).Output()
+	args := []string{"route", "show", dst}
+	if isIPv6CIDR(dst) {
+		args = append([]string{"-6"}, args...)
+	}
+	out, err := exec.Command("ip", args...).Output()
 	if err != nil {
 		return false
 	}

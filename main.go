@@ -183,22 +183,31 @@ func cmdUp(args []string) {
 	}
 	logger.Info("sshvpn up", "socks5", cfg.SOCKS5.Listen, "http", cfg.HTTP.Listen, "dns", cfg.DNS.Listen, "tun", cfg.Tun.Enabled)
 
-	// SIGHUP reloads the split-tunnel direct list (TUN mode only). Any
-	// other config change needs a restart.
-	if tm != nil {
-		go func() {
-			hupCh := make(chan os.Signal, 2)
-			signal.Notify(hupCh, syscall.SIGHUP)
-			for range hupCh {
-				logger.Info("SIGHUP received, reloading split list")
-				if err := tm.ReloadSplit(); err != nil {
-					logger.Error("split reload failed", "err", err)
+	// SIGHUP reloads the split-tunnel direct list. In TUN mode the
+	// kill switch is re-armed with the new list; in proxy-only mode
+	// there is no kill switch or TUN device, so only the router is
+	// reloaded — the dial path picks the new list up atomically
+	// (Router swaps its tables under a write lock). Any other config
+	// change needs a restart.
+	go func() {
+		hupCh := make(chan os.Signal, 2)
+		signal.Notify(hupCh, syscall.SIGHUP)
+		for range hupCh {
+			logger.Info("SIGHUP received, reloading split list")
+			var err error
+			if tm != nil {
+				err = tm.ReloadSplit()
+			} else {
+				_, err = router.Load(cfg.Split.Direct, cfg.Split.DirectFile)
+				if err == nil {
+					logger.Info("split list reloaded", "cidrs", router.Count())
 				}
 			}
-		}()
-	} else {
-		signal.Ignore(syscall.SIGHUP)
-	}
+			if err != nil {
+				logger.Error("split reload failed", "err", err)
+			}
+		}
+	}()
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

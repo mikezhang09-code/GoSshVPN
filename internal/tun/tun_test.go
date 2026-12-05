@@ -6,11 +6,166 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"sshvpn/internal/log"
 )
+
+func TestRouteBatchScript(t *testing.T) {
+	// Add: each route is deleted first (same spec), then added.
+	got := routeBatchScript("add", []string{"10.0.0.0/8", "192.168.0.0/16"}, []string{"via", "192.168.1.1", "dev", "eth0"})
+	want := "route del 10.0.0.0/8 via 192.168.1.1 dev eth0\n" +
+		"route add 10.0.0.0/8 via 192.168.1.1 dev eth0\n" +
+		"route del 192.168.0.0/16 via 192.168.1.1 dev eth0\n" +
+		"route add 192.168.0.0/16 via 192.168.1.1 dev eth0\n"
+	if got != want {
+		t.Fatalf("routeBatchScript(add) =\n%s\nwant\n%s", got, want)
+	}
+	// Del: one line per route, no pre-delete.
+	got = routeBatchScript("del", []string{"10.0.0.0/8", "192.168.0.0/16"}, []string{"via", "192.168.1.1", "dev", "eth0"})
+	want = "route del 10.0.0.0/8 via 192.168.1.1 dev eth0\n" +
+		"route del 192.168.0.0/16 via 192.168.1.1 dev eth0\n"
+	if got != want {
+		t.Fatalf("routeBatchScript(del) =\n%s\nwant\n%s", got, want)
+	}
+	// Device-only spec (no gateway) and bare spec (cleanup fallback).
+	got = routeBatchScript("add", []string{"2001:db8::/32"}, []string{"dev", "eth0"})
+	want = "route del 2001:db8::/32 dev eth0\nroute add 2001:db8::/32 dev eth0\n"
+	if got != want {
+		t.Fatalf("routeBatchScript(dev spec) =\n%s\nwant\n%s", got, want)
+	}
+	got = routeBatchScript("del", []string{"2001:db8::/32"}, nil)
+	want = "route del 2001:db8::/32\n"
+	if got != want {
+		t.Fatalf("routeBatchScript(bare del) =\n%s\nwant\n%s", got, want)
+	}
+	// Empty list: empty script (caller skips the invocation).
+	if got := routeBatchScript("add", nil, []string{"via", "1.2.3.4", "dev", "eth0"}); got != "" {
+		t.Fatalf("routeBatchScript(empty) = %q, want empty", got)
+	}
+	// A full-country-scale script: one line per route (two per add),
+	// no per-route fork.
+	var big []string
+	for i := 0; i < 8000; i++ {
+		big = append(big, fmt.Sprintf("10.%d.%d.0/24", i/256, i%256))
+	}
+	script := routeBatchScript("add", big, []string{"via", "192.168.1.1", "dev", "eth0"})
+	if lines := strings.Count(script, "\n"); lines != 16000 {
+		t.Fatalf("8000-route add script has %d lines, want 16000", lines)
+	}
+}
+
+func TestFilterBatchErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			"empty",
+			"", "",
+		},
+		{
+			// A duplicate add and a missing delete: both expected,
+			// both dropped with their "Command failed" lines.
+			"tolerable only",
+			"RTNETLINK answers: File exists\nCommand failed -:2\nRTNETLINK answers: No such process\nCommand failed -:3\n",
+			"",
+		},
+		{
+			// A real failure is kept, tolerable lines around it dropped.
+			"real failure kept",
+			"RTNETLINK answers: File exists\nCommand failed -:1\nRTNETLINK answers: Network is unreachable\nCommand failed -:2\nRTNETLINK answers: No such process\nCommand failed -:3\n",
+			"RTNETLINK answers: Network is unreachable\nCommand failed -:2",
+		},
+		{
+			"missing device kept",
+			"Cannot find device \"nonexistent0\"\nCommand failed -:1\n",
+			"Cannot find device \"nonexistent0\"\nCommand failed -:1",
+		},
+		{
+			// A tolerable line without a following "Command failed"
+			// line (truncated stderr) is still dropped.
+			"tolerable without trailer",
+			"RTNETLINK answers: File exists\n",
+			"",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := filterBatchErrors(tc.in); got != tc.want {
+				t.Fatalf("filterBatchErrors(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSplitCIDRs(t *testing.T) {
+	v4, v6 := splitCIDRs([]string{
+		"10.0.0.0/8",
+		"2001:db8::/32",
+		"192.0.2.1",       // bare IPv4 -> /32
+		"2001:db8::1",     // bare IPv6 -> /128
+		"::ffff:10.1.0.0", // IPv4-mapped -> v4 /32
+		"junk",            // unparseable -> v4 (fails visibly in `ip`)
+	})
+	wantV4 := []string{"10.0.0.0/8", "192.0.2.1/32", "10.1.0.0/32", "junk"}
+	wantV6 := []string{"2001:db8::/32", "2001:db8::1/128"}
+	if len(v4) != len(wantV4) || len(v6) != len(wantV6) {
+		t.Fatalf("splitCIDRs = (%v, %v), want (%v, %v)", v4, v6, wantV4, wantV6)
+	}
+	for i := range wantV4 {
+		if v4[i] != wantV4[i] {
+			t.Fatalf("splitCIDRs v4 = %v, want %v", v4, wantV4)
+		}
+	}
+	for i := range wantV6 {
+		if v6[i] != wantV6[i] {
+			t.Fatalf("splitCIDRs v6 = %v, want %v", v6, wantV6)
+		}
+	}
+	if v4, v6 := splitCIDRs(nil); len(v4) != 0 || len(v6) != 0 {
+		t.Fatalf("splitCIDRs(nil) = (%v, %v), want empty", v4, v6)
+	}
+}
+
+func TestIsIPv6CIDR(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"10.0.0.0/8", false},
+		{"1.2.3.4", false},
+		{"2001:db8::/32", true},
+		{"2001:db8::1", true},
+		{"::ffff:10.0.0.1", false},
+		{"junk", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isIPv6CIDR(tc.in); got != tc.want {
+			t.Errorf("isIPv6CIDR(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestExceptionDests(t *testing.T) {
+	got := exceptionDests("203.0.113.7", []string{"10.0.0.0/8"}, []net.IP{net.ParseIP("192.0.2.1"), nil, net.ParseIP("2001:db8::5")})
+	want := []string{"203.0.113.7", "192.0.2.1", "2001:db8::5", "10.0.0.0/8"}
+	if len(got) != len(want) {
+		t.Fatalf("exceptionDests = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("exceptionDests = %v, want %v", got, want)
+		}
+	}
+	if got := exceptionDests("", nil, nil); len(got) != 0 {
+		t.Fatalf("exceptionDests(empty) = %v, want empty", got)
+	}
+}
 
 func TestParseLinkState(t *testing.T) {
 	cases := []struct {
@@ -121,6 +276,18 @@ func TestParseDefaultRoute(t *testing.T) {
 			"default via 10.0.0.1 dev ens3 proto static\n10.0.0.0/24 dev ens3 proto kernel scope link src 10.0.0.5\n",
 			"10.0.0.1", "ens3", false,
 		},
+		{
+			// IPv6 default routes parse identically: DefaultRoute6
+			// feeds on the same parser.
+			"v6 via gateway",
+			"default via fd8b:4f84:7d32:99::1 dev host0 metric 1024 pref medium\n",
+			"fd8b:4f84:7d32:99::1", "host0", false,
+		},
+		{
+			"v6 device only",
+			"default dev eth0 proto ra metric 1024\n",
+			"", "eth0", false,
+		},
 		{"no default", "10.0.0.0/24 dev ens3 proto kernel scope link src 10.0.0.5\n", "", "", true},
 		{"empty", "", "", "", true},
 	}
@@ -196,44 +363,51 @@ func TestRebuildExceptionsRefusesTunDevice(t *testing.T) {
 
 func TestReadStateFile(t *testing.T) {
 	cases := []struct {
-		name      string
-		content   string
-		wantOK    bool
-		wantGW    string
-		wantIface string
-		wantExc   []string
-		wantOwner int
-		wantKill  bool
+		name       string
+		content    string
+		wantOK     bool
+		wantGW     string
+		wantIface  string
+		wantGW6    string
+		wantIface6 string
+		wantExc    []string
+		wantOwner  int
+		wantKill   bool
 	}{
 		{
 			"gateway with comments and exceptions",
 			"192.168.1.1\n# owner_pid=1234\n# profile=test\n# kill_switch=true\n# started=2026-12-05T00:00:00Z\n1.2.3.4/32\n10.0.0.0/8\n",
-			true, "192.168.1.1", "", []string{"1.2.3.4/32", "10.0.0.0/8"}, 1234, true,
+			true, "192.168.1.1", "", "", "", []string{"1.2.3.4/32", "10.0.0.0/8"}, 1234, true,
+		},
+		{
+			"gateway with IPv6 gateway comments",
+			"192.168.1.1\n# iface=eth0\n# gateway6=fd8b:4f84:7d32:99::1\n# iface6=host0\n# owner_pid=1234\n1.2.3.4/32\n2001:db8::/32\n",
+			true, "192.168.1.1", "eth0", "fd8b:4f84:7d32:99::1", "host0", []string{"1.2.3.4/32", "2001:db8::/32"}, 1234, false,
 		},
 		{
 			"none gateway with iface",
 			"none\n# iface=ppp0\n# owner_pid=99\n1.2.3.4/32\n",
-			true, "", "ppp0", []string{"1.2.3.4/32"}, 99, false,
+			true, "", "ppp0", "", "", []string{"1.2.3.4/32"}, 99, false,
 		},
 		{
 			"old style gateway only, no comments",
 			"10.0.0.1\n",
-			true, "10.0.0.1", "", nil, 0, false,
+			true, "10.0.0.1", "", "", "", nil, 0, false,
 		},
 		{
 			"comments only, no gateway line",
 			"# owner_pid=1\n",
-			false, "", "", nil, 0, false,
+			false, "", "", "", "", nil, 0, false,
 		},
 		{
 			"corrupt first line",
 			"garbage\n1.2.3.4/32\n",
-			false, "", "", nil, 0, false,
+			false, "", "", "", "", nil, 0, false,
 		},
 		{
 			"empty file",
 			"",
-			false, "", "", nil, 0, false,
+			false, "", "", "", "", nil, 0, false,
 		},
 	}
 	for _, tc := range cases {
@@ -259,6 +433,16 @@ func TestReadStateFile(t *testing.T) {
 			if st.Iface != tc.wantIface {
 				t.Fatalf("iface = %q, want %q", st.Iface, tc.wantIface)
 			}
+			var wantGW6 net.IP
+			if tc.wantGW6 != "" {
+				wantGW6 = net.ParseIP(tc.wantGW6)
+			}
+			if (st.Gateway6 == nil) != (wantGW6 == nil) || (st.Gateway6 != nil && !st.Gateway6.Equal(wantGW6)) {
+				t.Fatalf("gateway6 = %v, want %v", st.Gateway6, wantGW6)
+			}
+			if st.Iface6 != tc.wantIface6 {
+				t.Fatalf("iface6 = %q, want %q", st.Iface6, tc.wantIface6)
+			}
 			if len(st.Exceptions) != len(tc.wantExc) {
 				t.Fatalf("exceptions = %v, want %v", st.Exceptions, tc.wantExc)
 			}
@@ -282,7 +466,7 @@ func TestWriteReadStateRoundTrip(t *testing.T) {
 	path := filepath.Join(dir, "state")
 
 	// Gateway case.
-	d := &Device{gateway: net.ParseIP("192.168.1.1"), iface: "eth0", exceptions: []string{"1.2.3.4/32", "10.0.0.0/8"}}
+	d := &Device{gateway: net.ParseIP("192.168.1.1"), iface: "eth0", gateway6: net.ParseIP("fd8b:4f84:7d32:99::1"), iface6: "host0", exceptions: []string{"1.2.3.4/32", "10.0.0.0/8"}}
 	d.SetOwner(1234, "test", true)
 	d.writeStateTo(path)
 	st, ok := readStateFile(path)
@@ -294,6 +478,12 @@ func TestWriteReadStateRoundTrip(t *testing.T) {
 	}
 	if st.Iface != "eth0" {
 		t.Fatalf("iface = %q, want eth0", st.Iface)
+	}
+	if st.Gateway6 == nil || !st.Gateway6.Equal(net.ParseIP("fd8b:4f84:7d32:99::1")) {
+		t.Fatalf("gateway6 = %v, want fd8b:4f84:7d32:99::1", st.Gateway6)
+	}
+	if st.Iface6 != "host0" {
+		t.Fatalf("iface6 = %q, want host0", st.Iface6)
 	}
 	if len(st.Exceptions) != 2 || st.Exceptions[0] != "1.2.3.4/32" || st.Exceptions[1] != "10.0.0.0/8" {
 		t.Fatalf("exceptions = %v", st.Exceptions)
