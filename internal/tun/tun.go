@@ -874,6 +874,30 @@ func currentFingerprint(sshHost string) networkFingerprint {
 	return fp
 }
 
+// shouldFire reports whether the watcher must call onChange for a
+// freshly polled fingerprint: any change fires, and so does an
+// unchanged fingerprint while the exception route to the SSH host is
+// missing. The second case is the flap trap: the kernel flushes the
+// exception route when the physical link goes down, a rebuild
+// attempted during the down window fails (the gateway is invalid
+// while the interface is down), and once the link is back up the
+// fingerprint is identical to the down state — the route is still
+// gone, and the link/address signals all read off the tun0 fallback
+// the route lookup falls through to — so a change-only watcher
+// would never fire again and the tunnel would stay down
+// indefinitely (observed live: 60s with no post-link-up fire, the
+// exception route absent at every 0.5s poll). Retrying the rebuild
+// on every tick while the route is missing closes that trap: the
+// attempt fails harmlessly while the link is down and succeeds as
+// soon as the link is back up. With no SSH host configured there is
+// no exception route to watch, so a missing route alone never fires.
+func shouldFire(prev, next networkFingerprint, sshHost string) bool {
+	if next != prev {
+		return true
+	}
+	return sshHost != "" && next.excRoute == ""
+}
+
 // WatchNetworkChanges polls the physical network fingerprint every
 // interval and calls onChange (with the new physical gateway +
 // device) when any part of it changes. The gateway passed is the one
@@ -895,7 +919,7 @@ func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost st
 		case <-ticker.C:
 		}
 		next := currentFingerprint(sshHost)
-		if next == prev {
+		if !shouldFire(prev, next, sshHost) {
 			continue
 		}
 		prev = next

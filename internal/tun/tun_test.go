@@ -318,3 +318,31 @@ func TestWriteReadStateRoundTrip(t *testing.T) {
 		t.Fatalf("exceptions = %v, want [1.2.3.4/32]", st.Exceptions)
 	}
 }
+
+func TestShouldFire(t *testing.T) {
+	// Fingerprint with the exception route present (healthy TUN).
+	up := networkFingerprint{sshGW: "10.200.0.1", sshDev: "veth-test", addr: "10.200.0.2", link: "UP,BROADCAST,MULTICAST,UP,LOWER_UP", excRoute: "158.247.219.151 via 10.200.0.1 dev veth-test"}
+	// Same signals, but the kernel flushed the exception route when
+	// the link went down (and the lookup falls through to tun0).
+	down := networkFingerprint{sshDev: "tun0", addr: "10.8.0.1", link: "UP,BROADCAST,MULTICAST,UP,LOWER_UP", defRoutes: "default dev tun0 scope link", excRoute: ""}
+	cases := []struct {
+		name    string
+		prev    networkFingerprint
+		next    networkFingerprint
+		sshHost string
+		want    bool
+	}{
+		{"unchanged with route", up, up, "158.247.219.151", false},
+		{"route vanished", up, down, "158.247.219.151", true},
+		{"route still missing (flap trap)", down, down, "158.247.219.151", true},
+		{"route restored", down, up, "158.247.219.151", true},
+		{"no ssh host, route missing", down, down, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldFire(tc.prev, tc.next, tc.sshHost); got != tc.want {
+				t.Fatalf("shouldFire = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
