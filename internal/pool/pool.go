@@ -9,6 +9,7 @@ package pool
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -32,6 +33,13 @@ var listenerTimeout = 20 * time.Second
 // killGrace is how long killChild waits for SIGTERM to take effect
 // before escalating to SIGKILL.
 const killGrace = 2 * time.Second
+
+// errRelaunchedDuringDial marks a dial that completed against a
+// worker which relaunched while the dial was in flight. The
+// connection belongs to the old generation, so the error says
+// nothing about the new worker and must not mark it unhealthy —
+// the same generation rule as checkOne's stale-probe ignore.
+var errRelaunchedDuringDial = errors.New("relaunched during dial")
 
 // Pool is a set of supervised SSH tunnels to one host.
 type Pool struct {
@@ -491,10 +499,15 @@ func (p *Pool) DialContext(ctx context.Context, network, address string) (net.Co
 		}
 		lastErr = err
 		class := ClassifyDialError(err, "")
-		// A local failure (listener gone, no route) is not the
-		// tunnel's fault: keep its health marking and let the
-		// supervisor's local retry handle it.
-		if class != FailLocal {
+		// Only an unattributed failure marks the tunnel
+		// unhealthy. A local fault is this machine's problem, a
+		// remote failure (e.g. the SOCKS layer refusing the
+		// target, rep=5) is the target's problem, and a dial
+		// that outlived a relaunch says nothing about the new
+		// worker. Marking on any of those lets one closed
+		// target port — or one relaunch — clear the whole
+		// pool's health, one tunnel at a time.
+		if !errors.Is(err, errRelaunchedDuringDial) && class != FailLocal && class != FailRemote {
 			atomic.StoreInt32(&t.healthy, 0)
 		}
 		p.log.Debug("dial via tunnel failed", "tunnel", t.id, "class", string(class), "target", address, "err", err)
@@ -512,10 +525,12 @@ func (p *Pool) dialVia(t *tunnel, ctx context.Context, address string) (net.Conn
 		return nil, err
 	}
 	// The worker relaunched mid-dial: this connection belongs to the
-	// old generation and must not count against the new one.
+	// old generation and must not count against the new one. The
+	// sentinel lets DialContext tell this apart from a real
+	// failure, so the new worker is not marked unhealthy for it.
 	if atomic.LoadUint64(&t.gen) != gen {
 		c.Close()
-		return nil, fmt.Errorf("tunnel %d relaunched during dial", t.id)
+		return nil, fmt.Errorf("tunnel %d %w", t.id, errRelaunchedDuringDial)
 	}
 	atomic.AddInt32(&t.inflight, 1)
 	return &countedConn{Conn: c, t: t, gen: gen}, nil
