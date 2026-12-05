@@ -321,12 +321,27 @@ func (p *Pool) supervise(t *tunnel) {
 	backoff := time.Second
 	var localUntil time.Time
 	for !p.isStopped() {
+		// Sample the Nudge count before launch (Grok 7): a
+		// Nudge that lands while launch is in progress closes
+		// a channel nobody is selecting on yet, so the select
+		// below would read the replacement channel and miss
+		// it. The count is how the retry below notices it.
+		nudgesBefore := p.nudgeCount()
 		waitCh, err := p.launch(t)
 		var delay time.Duration
 		if err != nil {
 			class := ClassifyDialError(err, t.stderr.String())
 			p.log.Error("tunnel launch failed", "tunnel", t.id, "class", string(class), "err", err)
 			delay = p.retryDelay(class, &backoff, &localUntil)
+			// The network changed while ssh was starting, so
+			// the backoff this failure earned is already stale:
+			// retry at once instead of waiting it out. This
+			// only zeroes this one retry — a later failure
+			// with no new Nudge takes the normal delay, and
+			// the backoff state above still advanced.
+			if p.nudgeCount() != nudgesBefore {
+				delay = 0
+			}
 		} else {
 			p.log.Info("tunnel up", "tunnel", t.id, "socks", t.socksAddr)
 			backoff = time.Second
