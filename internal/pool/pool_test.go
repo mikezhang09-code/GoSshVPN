@@ -9,6 +9,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -397,18 +399,29 @@ func listenLoopback(t *testing.T) net.Listener {
 // (greeting + CONNECT success, no relaying). replyDelay delays the
 // greeting reply, to simulate a slow proxy.
 func serveFakeSocks5Listener(ln net.Listener, replyDelay time.Duration) {
+	serveFakeSocks5ListenerRep(ln, replyDelay, 0x00)
+}
+
+// serveFakeSocks5ListenerRep is serveFakeSocks5Listener with an
+// explicit CONNECT reply code: rep 0x05 (connection refused) makes
+// the proxy refuse every target, as a closed target port would.
+func serveFakeSocks5ListenerRep(ln net.Listener, replyDelay time.Duration, rep byte) {
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go handleFakeSocks5(c, replyDelay)
+			go handleFakeSocks5Rep(c, replyDelay, rep)
 		}
 	}()
 }
 
 func handleFakeSocks5(c net.Conn, replyDelay time.Duration) {
+	handleFakeSocks5Rep(c, replyDelay, 0x00)
+}
+
+func handleFakeSocks5Rep(c net.Conn, replyDelay time.Duration, rep byte) {
 	defer c.Close()
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(c, hdr); err != nil {
@@ -445,7 +458,7 @@ func handleFakeSocks5(c net.Conn, replyDelay time.Duration) {
 	if _, err := io.CopyN(io.Discard, c, int64(skip+2)); err != nil {
 		return
 	}
-	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	_, _ = c.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 }
 
 // serveHangListener accepts connections and never answers the SOCKS5
@@ -539,5 +552,167 @@ func TestCheckAllProbesConcurrently(t *testing.T) {
 	}
 	if got := p.HealthyCount(); got != n {
 		t.Fatalf("HealthyCount = %d, want %d", got, n)
+	}
+}
+
+// TestDialTargetRefusedKeepsTunnelHealthy: a target port that the
+// SOCKS layer refuses (rep=5, FailRemote) is the target's problem,
+// not the tunnel's. Before the fix, DialContext marked every tunnel
+// it tried unhealthy, so one closed port cleared the whole pool.
+func TestDialTargetRefusedKeepsTunnelHealthy(t *testing.T) {
+	p := New(testSSHConfig(), testLogger())
+	for i := 0; i < 2; i++ {
+		ln := listenLoopback(t)
+		serveFakeSocks5ListenerRep(ln, 0, 0x05)
+		tun := &tunnel{id: i, socksAddr: ln.Addr().String()}
+		atomic.StoreInt32(&tun.healthy, 1)
+		p.tunnels = append(p.tunnels, tun)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := p.DialContext(ctx, "tcp", "93.184.216.34:9")
+	if err == nil {
+		t.Fatal("DialContext returned nil error for a refused target")
+	}
+	if !strings.Contains(err.Error(), "socks5: connect failed, rep=5") {
+		t.Fatalf("DialContext err = %v, want rep=5 refusal", err)
+	}
+	if got := p.HealthyCount(); got != 2 {
+		t.Fatalf("HealthyCount = %d after target refusal, want 2", got)
+	}
+}
+
+// TestDialRelaunchedMidDialKeepsNewWorkerHealthy: a dial that is in
+// flight when its worker relaunches must not mark the new worker
+// unhealthy. The fake proxy blocks before sending the CONNECT
+// success reply, so the test can bump the generation mid-dial
+// deterministically: inFlight closes once the CONNECT request has
+// been read, and the reply is only sent after release closes.
+func TestDialRelaunchedMidDialKeepsNewWorkerHealthy(t *testing.T) {
+	ln := listenLoopback(t)
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		hdr := make([]byte, 2)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		if _, err := io.CopyN(io.Discard, c, int64(hdr[1])); err != nil {
+			return
+		}
+		if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+			return
+		}
+		req := make([]byte, 4)
+		if _, err := io.ReadFull(c, req); err != nil {
+			return
+		}
+		var skip int
+		switch req[3] {
+		case 0x01:
+			skip = 4
+		case 0x04:
+			skip = 16
+		case 0x03:
+			b := make([]byte, 1)
+			if _, err := io.ReadFull(c, b); err != nil {
+				return
+			}
+			skip = int(b[0])
+		default:
+			return
+		}
+		if _, err := io.CopyN(io.Discard, c, int64(skip+2)); err != nil {
+			return
+		}
+		close(inFlight)
+		<-release
+		_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		// Hold the connection until the client closes it.
+		_, _ = c.Read(make([]byte, 1))
+	}()
+
+	p := New(testSSHConfig(), testLogger())
+	tun := &tunnel{id: 0, socksAddr: ln.Addr().String()}
+	atomic.StoreInt32(&tun.healthy, 1)
+	atomic.StoreUint64(&tun.gen, 1)
+	p.tunnels = []*tunnel{tun}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.DialContext(ctx, "tcp", "93.184.216.34:80")
+		errCh <- err
+	}()
+	select {
+	case <-inFlight:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dial never reached the fake proxy")
+	}
+	// The worker relaunches while the dial is in flight: the new
+	// generation must not be blamed for the stale dial.
+	atomic.AddUint64(&tun.gen, 1)
+	close(release)
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("DialContext returned nil error for a relaunched-during-dial")
+		}
+		if !errors.Is(err, errRelaunchedDuringDial) {
+			t.Fatalf("DialContext err = %v, want errRelaunchedDuringDial", err)
+		}
+		if !strings.Contains(err.Error(), "tunnel 0 relaunched during dial") {
+			t.Fatalf("DialContext err = %v, want \"tunnel 0 relaunched during dial\"", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DialContext did not return after release")
+	}
+	if got := atomic.LoadInt32(&tun.healthy); got != 1 {
+		t.Fatalf("tunnel healthy = %d after relaunched-during-dial, want 1", got)
+	}
+}
+
+// TestDialUnknownFailureMarksUnhealthy pins the other side of the
+// boundary: an unattributed dial failure still marks the tunnel
+// unhealthy. The fake proxy reads the greeting and then closes
+// without replying, so the handshake dies with an unexpected EOF
+// (FailUnknown) — the tunnel's problem, not the target's.
+func TestDialUnknownFailureMarksUnhealthy(t *testing.T) {
+	ln := listenLoopback(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				_, _ = io.CopyN(io.Discard, c, int64(hdr[1]))
+				// Close without a greeting reply.
+			}(c)
+		}
+	}()
+	p := New(testSSHConfig(), testLogger())
+	tun := &tunnel{id: 0, socksAddr: ln.Addr().String()}
+	atomic.StoreInt32(&tun.healthy, 1)
+	p.tunnels = []*tunnel{tun}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := p.DialContext(ctx, "tcp", "93.184.216.34:80")
+	if err == nil {
+		t.Fatal("DialContext returned nil error for a dead handshake")
+	}
+	if got := atomic.LoadInt32(&tun.healthy); got != 0 {
+		t.Fatalf("tunnel healthy = %d after unattributed dial failure, want 0", got)
 	}
 }
