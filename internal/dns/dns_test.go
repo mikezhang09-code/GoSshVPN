@@ -7,6 +7,7 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -577,5 +578,111 @@ func TestResolverRestsAfterFailures(t *testing.T) {
 	}
 	if got := dials.Load(); got != resolverFailStreak {
 		t.Fatalf("dials after rest = %d, want %d (no new dial)", got, resolverFailStreak)
+	}
+}
+
+// TestExchangeShortResponseLength covers the upstream TCP short-packet
+// fix (Sprint A, A1): a DNS message is at least 12 bytes (the header),
+// so exchange must reject length prefixes 0..11 with
+// errBadResponseLength instead of handing a short packet to handle,
+// where rewriting the Transaction ID would index out of range and
+// panic the UDP goroutine / TUN ResolvePacket caller. 12 bytes is the
+// boundary: a header-only message is accepted.
+func TestExchangeShortResponseLength(t *testing.T) {
+	cases := []struct {
+		n       int
+		wantErr bool
+	}{
+		{0, true},
+		{1, true},
+		{11, true},
+		{12, false},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("len=%d", tc.n), func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			go func() {
+				defer server.Close()
+				var hdr [2]byte
+				if _, err := io.ReadFull(server, hdr[:]); err != nil {
+					return
+				}
+				qlen := int(binary.BigEndian.Uint16(hdr[:]))
+				if _, err := io.ReadFull(server, make([]byte, qlen)); err != nil {
+					return
+				}
+				binary.BigEndian.PutUint16(hdr[:], uint16(tc.n))
+				if _, err := server.Write(hdr[:]); err != nil {
+					return
+				}
+				if tc.n > 0 {
+					_, _ = server.Write(make([]byte, tc.n))
+				}
+			}()
+			s := newTestServer(nil, nil)
+			pc := &pooledConn{conn: client}
+			q := buildQuery(t, 0x1234, "example.com")
+			resp, err := s.exchange(context.Background(), pc, q)
+			if tc.wantErr {
+				if !errors.Is(err, errBadResponseLength) {
+					t.Fatalf("exchange: err = %v, want errBadResponseLength", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("exchange: err = %v, want nil (12-byte response)", err)
+			}
+			if len(resp) != 12 {
+				t.Fatalf("len(resp) = %d, want 12", len(resp))
+			}
+		})
+	}
+}
+
+// TestHandleShortUpstreamResponseServFail is the end-to-end half of the
+// short-packet fix: a malicious or broken upstream answering 1 or 11
+// bytes must yield SERVFAIL, never a panic. Before the fix the 1-byte
+// answer panicked in handle while rewriting the Transaction ID
+// (out[0], out[1] = pkt[0], pkt[1]).
+func TestHandleShortUpstreamResponseServFail(t *testing.T) {
+	for _, n := range []int{1, 11} {
+		t.Run(fmt.Sprintf("len=%d", n), func(t *testing.T) {
+			up := &fakeUpstream{handler: func(q []byte) []byte {
+				return make([]byte, n)
+			}}
+			s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+			resp := s.handle(buildQuery(t, 0x1234, fmt.Sprintf("short%d.example.com", n)))
+			if rcode(resp) != 2 {
+				t.Fatalf("rcode = %d, want 2 (SERVFAIL)", rcode(resp))
+			}
+			if got := s.Stats().UpstreamFailures; got != 0 {
+				t.Fatalf("UpstreamFailures = %d, want 0 (malformed reply is not a health failure)", got)
+			}
+			if got := s.Stats().ServFail; got != 1 {
+				t.Fatalf("ServFail = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestHandleTwelveByteUpstreamResponse is the end-to-end boundary: a
+// 12-byte (header-only) upstream answer is accepted, not SERVFAIL.
+func TestHandleTwelveByteUpstreamResponse(t *testing.T) {
+	up := &fakeUpstream{handler: func(q []byte) []byte {
+		resp := make([]byte, 12)
+		copy(resp, q[:12])
+		resp[2] = 0x81 // QR=1
+		resp[3] = 0x80 // RA=1, RCODE=0
+		return resp
+	}}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	resp := s.handle(buildQuery(t, 0x1234, "twelve.example.com"))
+	if rcode(resp) != 0 {
+		t.Fatalf("rcode = %d, want 0 (12-byte header-only answer accepted)", rcode(resp))
+	}
+	if len(resp) != 12 {
+		t.Fatalf("len(resp) = %d, want 12", len(resp))
 	}
 }
