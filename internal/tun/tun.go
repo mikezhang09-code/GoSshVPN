@@ -60,16 +60,17 @@ const readTimeout = 100 * time.Millisecond
 // I/O uses raw syscalls, not os.File: Go's os.File poller rejects
 // /dev/net/tun ("read /dev/net/tun: not pollable"), so the read loop
 // spins on errors and never receives a packet. The fd is set
-// non-blocking and Read waits with syscall.Select, so Close can
-// interrupt it promptly.
+// non-blocking and Read waits with poll(2), so Close can interrupt it
+// promptly.
 type Device struct {
 	Name string
 	fd   int
 	done chan struct{}
 	log  *log.Logger
 
-	gateway    net.IP   // normal default gateway, recorded at Setup
-	exceptions []string // CIDRs given an exception route via the gateway
+	gateway    net.IP   // normal default gateway, recorded at Setup; nil for an interface default route
+	iface      string   // physical interface carrying the pre-TUN default route, recorded at Setup
+	exceptions []string // CIDRs given an exception route via the gateway (or device)
 
 	// Owner of the current TUN run, recorded in the state file so a
 	// later instance can tell a live run's artefacts from a stale
@@ -91,6 +92,7 @@ func (d *Device) SetOwner(pid int, profile string, killSwitch bool) {
 // State describes a previous TUN run as recorded in the state file.
 type State struct {
 	Gateway    net.IP
+	Iface      string // physical interface of the pre-TUN default route ("none" gateway case)
 	Exceptions []string
 	OwnerPID   int
 	Profile    string
@@ -99,13 +101,23 @@ type State struct {
 }
 
 // ReadState parses the gateway state file. ok is false when the file
-// does not exist or is unreadable.
+// does not exist, is unreadable, or has no gateway line. A gateway
+// line of "none" means the pre-TUN default route had no gateway
+// (point-to-point/interface route); Gateway is then nil but ok is
+// still true, and the interface is in State.Iface.
 func ReadState() (State, bool) {
+	return readStateFile(gatewayStateFile)
+}
+
+// readStateFile parses a gateway state file at path. Split out from
+// ReadState for unit testing.
+func readStateFile(path string) (State, bool) {
 	var st State
-	data, err := os.ReadFile(gatewayStateFile)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return st, false
 	}
+	sawGateway := false
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -126,16 +138,28 @@ func ReadState() (State, bool) {
 				st.KillSwitch = strings.TrimSpace(v) == "true"
 			case "started":
 				st.Started = strings.TrimSpace(v)
+			case "iface":
+				st.Iface = strings.TrimSpace(v)
 			}
 			continue
 		}
-		if st.Gateway == nil {
-			st.Gateway = net.ParseIP(line)
-			continue
+		if !sawGateway {
+			sawGateway = true
+			// "none" records a default route with no gateway; the
+			// interface is in the # iface= comment.
+			if line == "none" {
+				continue
+			}
+			if ip := net.ParseIP(line); ip != nil {
+				st.Gateway = ip
+				continue
+			}
+			// Unparseable first line: corrupt state file.
+			return st, false
 		}
 		st.Exceptions = append(st.Exceptions, line)
 	}
-	if st.Gateway == nil {
+	if !sawGateway {
 		return st, false
 	}
 	return st, true
@@ -156,13 +180,31 @@ func StateOwnerAlive() (bool, int) {
 }
 
 // writeState writes the gateway state file. Format: first line is the
-// gateway, then `# key=value` owner comment lines, then one exception
-// CIDR per line. Comment lines are skipped when the file is parsed, and
-// line 1 stays the gateway for backward compatibility with older
-// readers (and older state files without comments still parse).
+// gateway ("none" when the pre-TUN default route had no gateway),
+// then `# key=value` comment lines (including `# iface=` when the
+// physical interface is known), then one exception CIDR per line.
+// Comment lines are skipped when the file is parsed, and line 1 stays
+// the gateway for backward compatibility with older readers (and
+// older state files without comments still parse).
 func (d *Device) writeState() {
+	d.writeStateTo(gatewayStateFile)
+}
+
+// writeStateTo writes the gateway state file to path. Split out from
+// writeState for unit testing.
+func (d *Device) writeStateTo(path string) {
 	var sb strings.Builder
-	sb.WriteString(d.gateway.String() + "\n")
+	if d.gateway != nil {
+		sb.WriteString(d.gateway.String() + "\n")
+	} else {
+		// No gateway: write the "none" sentinel, never "<nil>".
+		// net.ParseIP("<nil>") is nil, so the old String() of a nil
+		// gateway made the state file unparseable.
+		sb.WriteString("none\n")
+	}
+	if d.iface != "" {
+		fmt.Fprintf(&sb, "# iface=%s\n", d.iface)
+	}
 	if d.ownerPID > 0 {
 		fmt.Fprintf(&sb, "# owner_pid=%d\n", d.ownerPID)
 		fmt.Fprintf(&sb, "# profile=%s\n", d.ownerProfile)
@@ -172,7 +214,7 @@ func (d *Device) writeState() {
 	for _, c := range d.exceptions {
 		sb.WriteString(c + "\n")
 	}
-	if err := os.WriteFile(gatewayStateFile, []byte(sb.String()), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
 		d.log.Warn("write gateway state file failed", "err", err)
 	}
 }
@@ -201,18 +243,46 @@ func Open(name string, logger *log.Logger) (*Device, error) {
 	return &Device{Name: actual, fd: fd, done: make(chan struct{}), log: logger}, nil
 }
 
+// pollFd mirrors struct pollfd (poll.h) for poll(2).
+type pollFd struct {
+	fd      int32
+	events  int16
+	revents int16
+}
+
+const (
+	pollIn  = 0x1 // POLLIN: data available to read
+	pollOut = 0x4 // POLLOUT: ready to write
+)
+
+// pollOnce wraps poll(2): it waits up to timeout for events on fds and
+// returns the number of entries with nonzero revents (0 on timeout).
+// Unlike syscall.Select it has no FD_SETSIZE ceiling — Select panics
+// with an index out of range when the fd is >= 1024 (FdSet.Bits is
+// [16]int64), which the old Read could hit if the process had many
+// open fds. The TUN fd is opened early and is normally a low number,
+// so the panic was unlikely in practice, but poll removes the limit
+// entirely. Timeout is truncated to whole milliseconds.
+func pollOnce(fds []pollFd, timeout time.Duration) (int, error) {
+	ms := int(timeout / time.Millisecond)
+	n, _, errno := syscall.Syscall(syscall.SYS_POLL,
+		uintptr(unsafe.Pointer(&fds[0])), uintptr(len(fds)), uintptr(ms))
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(n), nil
+}
+
 // Read reads one packet from the TUN device, waiting up to readTimeout
 // for data before re-checking for Close. It returns errDeviceClosed
 // promptly after Close.
 func (d *Device) Read(buf []byte) (int, error) {
 	for {
-		// Wait for readability with Select. The stdlib syscall package
-		// has no FDSet/FDZero helpers on Linux, so set the bit directly
-		// (FdSet.Bits is [16]int64; FD_SETSIZE is 1024).
-		var rfds syscall.FdSet
-		rfds.Bits[d.fd/64] |= 1 << (uint(d.fd) % 64)
-		tv := syscall.NsecToTimeval(int64(readTimeout))
-		n, err := syscall.Select(d.fd+1, &rfds, nil, nil, &tv)
+		// Wait for readability with poll(2). The stdlib syscall
+		// package has no poll helper on Linux, so the syscall is
+		// made directly; see pollOnce.
+		pfd := pollFd{fd: int32(d.fd), events: pollIn}
+		n, err := pollOnce([]pollFd{pfd}, readTimeout)
 		if err != nil {
 			if err == syscall.EINTR {
 				continue
@@ -236,20 +306,76 @@ func (d *Device) Read(buf []byte) (int, error) {
 	}
 }
 
-// Write writes one packet to the TUN device.
+// writeTimeout is how long Write waits for the TUN queue to drain
+// (POLLOUT) after an EAGAIN before giving up and returning the error.
+// The queue only fills when the reader is stalled, so a short wait is
+// enough; blocking forever would wedge the drain loop, and silently
+// dropping would lose packets without the caller knowing.
+const writeTimeout = 50 * time.Millisecond
+
+// Write writes one packet to the TUN device. On EAGAIN (TUN queue
+// full) it waits briefly for POLLOUT, bounded by Close, and retries
+// once; if the queue is still full it returns EAGAIN so the caller
+// can decide (log, drop, retry) instead of the packet vanishing
+// silently.
 func (d *Device) Write(pkt []byte) (int, error) {
+	waited := false
 	for {
 		n, err := syscall.Write(d.fd, pkt)
 		if err == syscall.EINTR {
 			continue
 		}
+		if err == syscall.EAGAIN && !waited {
+			waited = true
+			if d.waitWritable(writeTimeout) {
+				continue
+			}
+			select {
+			case <-d.done:
+				return 0, errDeviceClosed
+			default:
+				return 0, syscall.EAGAIN
+			}
+		}
 		return n, err
+	}
+}
+
+// waitWritable polls for POLLOUT for up to timeout, returning false on
+// timeout or Close. It polls in short slices so Close interrupts the
+// wait promptly instead of waiting out the whole timeout.
+func (d *Device) waitWritable(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		slice := time.Until(deadline)
+		if slice <= 0 {
+			return false
+		}
+		if slice > 10*time.Millisecond {
+			slice = 10 * time.Millisecond
+		}
+		pfd := pollFd{fd: int32(d.fd), events: pollOut}
+		n, err := pollOnce([]pollFd{pfd}, slice)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if n > 0 {
+			return true
+		}
+		select {
+		case <-d.done:
+			return false
+		default:
+		}
 	}
 }
 
 // Close closes the device. A non-persistent TUN interface is deleted by
 // the kernel when the last file descriptor closes. Close interrupts a
-// Read blocked in select promptly.
+// Read blocked in poll promptly.
 func (d *Device) Close() error {
 	select {
 	case <-d.done:
@@ -291,38 +417,64 @@ func toCIDR(s string) string {
 	return fmt.Sprintf("%s/%d", strings.TrimSpace(s), bits)
 }
 
+// exceptionRouteArgs returns the `ip route` nexthop arguments for an
+// exception route: `via <gw>` when a gateway is known, `dev <iface>`
+// for point-to-point/interface default routes with no gateway. A nil
+// gateway used to be formatted as `via <nil>`, which `ip` rejects —
+// every exception route then failed and the tunnel endpoint became
+// unreachable.
+func exceptionRouteArgs(gw net.IP, iface string) []string {
+	if gw != nil {
+		return []string{"via", gw.String()}
+	}
+	return []string{"dev", iface}
+}
+
 // Setup configures the device address/MTU, brings it up, installs
 // exception routes for sshHost, mgmtPeers and direct CIDRs via the normal
 // gateway, and points the main default route at the TUN device.
 func (d *Device) Setup(address string, mtu int, sshHost string, direct []string, mgmtPeers []net.IP) error {
-	gw, _, err := DefaultRoute()
+	gw, iface, err := DefaultRoute()
 	if err != nil {
 		return fmt.Errorf("find default gateway: %w", err)
 	}
 	d.gateway = gw
+	d.iface = iface
 
-	// Exception routes via the normal gateway, installed before the
+	// Exception routes via the normal gateway (or the physical
+	// interface when there is no gateway), installed before the
 	// default is moved so the SSH endpoint and the management session
 	// stay reachable.
-	addException := func(dst string) {
+	spec := exceptionRouteArgs(gw, iface)
+	addException := func(dst string) error {
 		cidr := toCIDR(dst)
-		runOK("ip", "route", "del", cidr, "via", gw.String())
-		if err := run("ip", "route", "add", cidr, "via", gw.String()); err != nil {
+		runOK("ip", append([]string{"route", "del", cidr}, spec...)...)
+		if err := run("ip", append([]string{"route", "add", cidr}, spec...)...); err != nil {
 			d.log.Warn("exception route failed", "dst", cidr, "err", err)
-			return
+			return err
 		}
 		d.exceptions = append(d.exceptions, cidr)
+		return nil
 	}
+	// The SSH host route is fatal: without it the tunnel endpoint is
+	// unreachable through the tunnel and TUN mode cannot work at all.
+	// (Setup runs after the kill switch is armed, so failing here
+	// leaves the machine offline-but-safe per tunmode.Start.)
 	if sshHost != "" {
-		addException(sshHost)
+		if err := addException(sshHost); err != nil {
+			return fmt.Errorf("exception route for SSH host %s: %w", sshHost, err)
+		}
 	}
+	// Management peers and split-direct CIDRs stay best-effort: a
+	// stale peer or a transiently unroutable CIDR must not abort an
+	// otherwise working tunnel.
 	for _, ip := range mgmtPeers {
 		if ip != nil {
-			addException(ip.String())
+			_ = addException(ip.String())
 		}
 	}
 	for _, c := range direct {
-		addException(c)
+		_ = addException(c)
 	}
 
 	// Record the gateway, owner and exception routes for crash
@@ -339,7 +491,11 @@ func (d *Device) Setup(address string, mtu int, sshHost string, direct []string,
 	if err := run("ip", "route", "add", "default", "dev", d.Name); err != nil {
 		return fmt.Errorf("ip route add default dev %s: %w", d.Name, err)
 	}
-	d.log.Info("TUN routing installed", "dev", d.Name, "addr", address, "gateway", gw.String(), "exceptions", len(d.exceptions))
+	gwStr := "none"
+	if gw != nil {
+		gwStr = gw.String()
+	}
+	d.log.Info("TUN routing installed", "dev", d.Name, "addr", address, "gateway", gwStr, "iface", iface, "exceptions", len(d.exceptions))
 	return nil
 }
 
@@ -347,12 +503,13 @@ func (d *Device) Setup(address string, mtu int, sshHost string, direct []string,
 // routes, and brings the device down. The interface itself is deleted by
 // the kernel when the device file is closed.
 func (d *Device) Teardown() {
-	if d.gateway != nil {
+	spec := exceptionRouteArgs(d.gateway, d.iface)
+	if d.gateway != nil || d.iface != "" {
 		runOK("ip", "route", "del", "default")
-		runOK("ip", "route", "add", "default", "via", d.gateway.String())
+		runOK("ip", append([]string{"route", "add", "default"}, spec...)...)
 	}
 	for _, cidr := range d.exceptions {
-		runOK("ip", "route", "del", cidr, "via", d.gateway.String())
+		runOK("ip", append([]string{"route", "del", cidr}, spec...)...)
 	}
 	d.exceptions = nil
 	runOK("ip", "link", "set", "dev", d.Name, "down")
@@ -369,20 +526,19 @@ func (d *Device) Teardown() {
 // hand.
 func CleanupAll(iface string) {
 	st, ok := ReadState()
-	gw := ""
 	var exceptions []string
 	if ok {
-		gw = st.Gateway.String()
 		exceptions = st.Exceptions
 	}
 	runOK("ip", "route", "del", "default", "dev", iface)
-	if gw != "" {
+	if ok && (st.Gateway != nil || st.Iface != "") {
+		spec := exceptionRouteArgs(st.Gateway, st.Iface)
 		for _, cidr := range exceptions {
 			if strings.TrimSpace(cidr) != "" {
-				runOK("ip", "route", "del", strings.TrimSpace(cidr), "via", gw)
+				runOK("ip", append([]string{"route", "del", strings.TrimSpace(cidr)}, spec...)...)
 			}
 		}
-		runOK("ip", "route", "add", "default", "via", gw)
+		runOK("ip", append([]string{"route", "add", "default"}, spec...)...)
 		_ = os.Remove(gatewayStateFile)
 	}
 	runOK("ip", "link", "set", "dev", iface, "down")
@@ -455,41 +611,51 @@ func InterfaceAddr(iface string) (net.IP, error) {
 // device is left untouched. It is a no-op returning nil when nothing
 // changed.
 //
-// gw may be nil: when the exception route itself is gone (the kernel
-// flushes static routes via an interface when it goes down, and does
-// not restore them when it comes back up), the route to the SSH host
-// falls through to tun0 and no gateway can be discovered from the
-// routing table. In that case the last-known gateway recorded at
-// Setup is used — it is the only gateway that ever worked for this
-// run, and the watcher only fires when the network actually changed.
-func (d *Device) RebuildExceptions(gw net.IP, sshHost string, direct []string, mgmtPeers []net.IP) error {
-	if gw == nil {
+// gw may be nil and iface may be a new physical interface, both from
+// the network watcher. A nil gateway with a real physical interface
+// means the new network has an interface default route: exception
+// routes go `dev <iface>`. A nil gateway with no interface (or the
+// TUN device itself) means the gateway is undiscoverable — the route
+// to the SSH host falls through tun0 — so the last-known pair
+// recorded at Setup is reused: it is the only gateway that ever
+// worked for this run, and the watcher only fires when the network
+// actually changed.
+func (d *Device) RebuildExceptions(gw net.IP, iface string, sshHost string, direct []string, mgmtPeers []net.IP) error {
+	if gw == nil && (iface == "" || iface == d.Name) {
 		gw = d.gateway
-		if gw == nil {
-			return fmt.Errorf("no gateway for exception rebuild (and no gateway recorded)")
+		iface = d.iface
+		if gw == nil && iface == "" {
+			return fmt.Errorf("no gateway for exception rebuild (and no gateway or interface recorded)")
 		}
-		d.log.Info("exception rebuild using last-known gateway", "gateway", gw.String())
+		if gw != nil {
+			d.log.Info("exception rebuild using last-known gateway", "gateway", gw.String())
+		} else {
+			d.log.Info("exception rebuild using last-known interface (no gateway)", "iface", iface)
+		}
 	}
-	// Same gateway as before is not enough to skip the rebuild: the
+	// Same gateway/interface as before is not enough to skip the rebuild: the
 	// kernel flushes static routes via an interface when it goes
 	// down, so the routes may be gone even though the gateway is
 	// unchanged. Only skip when the SSH-endpoint route is actually
-	// present via this gateway on a real device (routeExists also
+	// present via this gateway (or device) on a real device (routeExists also
 	// rejects a route the kernel resolved via tun0 while the link
 	// was still down).
-	if d.gateway != nil && gw.Equal(d.gateway) && sshHost != "" && d.routeExists(sshHost, gw) {
+	if gatewayEqual(d.gateway, gw) && d.iface == iface && sshHost != "" && d.routeExists(sshHost, gw, iface) {
 		return nil
 	}
-	old := d.gateway
+	old, oldIface := d.gateway, d.iface
+	oldSpec := exceptionRouteArgs(old, oldIface)
 	for _, cidr := range d.exceptions {
-		runOK("ip", "route", "del", cidr, "via", old.String())
+		runOK("ip", append([]string{"route", "del", cidr}, oldSpec...)...)
 	}
 	d.exceptions = nil
 	d.gateway = gw
+	d.iface = iface
+	spec := exceptionRouteArgs(gw, iface)
 	add := func(dst string) {
 		cidr := toCIDR(dst)
-		runOK("ip", "route", "del", cidr, "via", gw.String())
-		if err := run("ip", "route", "add", cidr, "via", gw.String()); err != nil {
+		runOK("ip", append([]string{"route", "del", cidr}, spec...)...)
+		if err := run("ip", append([]string{"route", "add", cidr}, spec...)...); err != nil {
 			d.log.Warn("exception route rebuild failed", "dst", cidr, "err", err)
 			return
 		}
@@ -507,32 +673,52 @@ func (d *Device) RebuildExceptions(gw net.IP, sshHost string, direct []string, m
 		add(c)
 	}
 	d.writeState()
-	d.log.Info("exception routes rebuilt", "gateway", gw.String(), "exceptions", len(d.exceptions))
+	if gw != nil {
+		d.log.Info("exception routes rebuilt", "gateway", gw.String(), "exceptions", len(d.exceptions))
+	} else {
+		d.log.Info("exception routes rebuilt", "gateway", "none", "iface", iface, "exceptions", len(d.exceptions))
+	}
 	return nil
 }
 
-// routeExists reports whether a route to dst via gw is installed on
-// a real (non-TUN) device. The device matters: if the route was
-// (re)built while the physical link was still down, the kernel
-// resolves the gateway through the default route and the exception
-// route ends up "via <gw> dev tun0" — present by gateway, but
-// useless (packets loop back into the tunnel). Such a route must be
-// rebuilt, not accepted.
-func (d *Device) routeExists(dst string, gw net.IP) bool {
+// routeExists reports whether a route to dst via gw (or via iface
+// when gw is nil) is installed on a real (non-TUN) device. The device
+// matters: if the route was (re)built while the physical link was
+// still down, the kernel resolves the gateway through the default
+// route and the exception route ends up "via <gw> dev tun0" — present
+// by gateway, but useless (packets loop back into the tunnel). Such a
+// route must be rebuilt, not accepted.
+func (d *Device) routeExists(dst string, gw net.IP, iface string) bool {
 	out, err := exec.Command("ip", "route", "show", dst).Output()
 	if err != nil {
 		return false
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if !strings.Contains(line, "via "+gw.String()) {
-			continue
-		}
 		f := strings.Fields(line)
+		var via, dev string
 		for i, tok := range f {
+			if tok == "via" && i+1 < len(f) {
+				via = f[i+1]
+			}
 			if tok == "dev" && i+1 < len(f) {
-				return f[i+1] != d.Name
+				dev = f[i+1]
 			}
 		}
+		if dev == "" {
+			continue
+		}
+		if gw != nil {
+			if via != gw.String() {
+				continue
+			}
+		} else {
+			// Interface route: no gateway, and the device must be
+			// the physical interface, not a leftover via-route.
+			if via != "" || dev != iface {
+				continue
+			}
+		}
+		return dev != d.Name
 	}
 	return false
 }

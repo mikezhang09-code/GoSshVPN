@@ -134,7 +134,7 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	go tun.WatchNetworkChanges(m.watchCtx, 2*time.Second, m.cfg.SSH.Host, func(gw net.IP, dev string) {
 		logger.Info("network change detected", "gateway", gw.String(), "dev", dev)
 		mgmt := killswitch.ManagementPeers()
-		if err := m.dev.RebuildExceptions(gw, m.cfg.SSH.Host, m.router.CIDRs(), mgmt); err != nil {
+		if err := m.dev.RebuildExceptions(gw, dev, m.cfg.SSH.Host, m.router.CIDRs(), mgmt); err != nil {
 			logger.Warn("exception route rebuild failed", "err", err)
 		}
 		if err := killswitch.Rearm(killswitch.Params{
