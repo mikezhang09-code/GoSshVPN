@@ -164,6 +164,86 @@ func TestCoalescing(t *testing.T) {
 	}
 }
 
+func TestCoalescingDistinctTxIDs(t *testing.T) {
+	// Two concurrent queries for the same question with different
+	// Transaction IDs must each get their own ID back. Before the
+	// fix, the waiter received the leader's response slice verbatim
+	// (leader 0xAAAA, waiter 0xBBBB → waiter got 0xAAAA) and its stub
+	// resolver dropped the reply.
+	up := &fakeUpstream{handler: func(q []byte) []byte {
+		time.Sleep(100 * time.Millisecond)
+		return buildResponse(q)
+	}}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	ids := []uint16{0xAAAA, 0xBBBB}
+	results := make([][]byte, 2)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i, id := range ids {
+		wg.Add(1)
+		go func(i int, id uint16) {
+			defer wg.Done()
+			<-start
+			results[i] = s.handle(buildQuery(t, id, "example.com"))
+		}(i, id)
+	}
+	close(start)
+	wg.Wait()
+	if got := up.requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d, want 1 (coalesced)", got)
+	}
+	for i, r := range results {
+		if rcode(r) != 0 {
+			t.Fatalf("result %d: rcode = %d, want 0", i, rcode(r))
+		}
+		gotID := binary.BigEndian.Uint16(r[0:2])
+		if gotID != ids[i] {
+			t.Fatalf("result %d: TXID = 0x%04X, want 0x%04X (caller's own)", i, gotID, ids[i])
+		}
+	}
+}
+
+func TestCacheHitRewritesTxID(t *testing.T) {
+	up := &fakeUpstream{handler: func(q []byte) []byte { return buildResponse(q) }}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	if r := s.handle(buildQuery(t, 0x1111, "example.com")); rcode(r) != 0 {
+		t.Fatalf("first query: rcode = %d, want 0", rcode(r))
+	}
+	r := s.handle(buildQuery(t, 0x2222, "example.com"))
+	if rcode(r) != 0 {
+		t.Fatalf("second query: rcode = %d, want 0", rcode(r))
+	}
+	if got := binary.BigEndian.Uint16(r[0:2]); got != 0x2222 {
+		t.Fatalf("cache hit: TXID = 0x%04X, want 0x2222", got)
+	}
+	if got := s.Stats().CacheHits; got != 1 {
+		t.Fatalf("CacheHits = %d, want 1", got)
+	}
+}
+
+func TestCacheKeyCaseInsensitive(t *testing.T) {
+	// DNS names are case-insensitive: Example.COM and example.com
+	// must share the cache entry (and coalescing). Only the key is
+	// normalised — the response itself is untouched.
+	up := &fakeUpstream{handler: func(q []byte) []byte { return buildResponse(q) }}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	if r := s.handle(buildQuery(t, 0x1111, "Example.COM")); rcode(r) != 0 {
+		t.Fatalf("first query: rcode = %d, want 0", rcode(r))
+	}
+	if r := s.handle(buildQuery(t, 0x2222, "example.com")); rcode(r) != 0 {
+		t.Fatalf("second query: rcode = %d, want 0", rcode(r))
+	}
+	if got := up.requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d, want 1 (second query served from cache)", got)
+	}
+	if got := s.Stats().CacheHits; got != 1 {
+		t.Fatalf("CacheHits = %d, want 1", got)
+	}
+}
+
+// killableUpstream is a fake upstream whose server-side connections
+// the test can close, simulating a middlebox killing idle pooled
+// TCP connections on a lossy path.
 func TestWaiterCap(t *testing.T) {
 	up := &fakeUpstream{handler: func(q []byte) []byte {
 		time.Sleep(200 * time.Millisecond)

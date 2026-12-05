@@ -262,10 +262,22 @@ func (s *Server) handle(pkt []byte) []byte {
 		s.Log.Warn("DNS upstream query failed", "err", err, "class", string(class), "q", questionSummary(pkt))
 		return servFail(pkt)
 	}
-	if ttl := minTTL(resp); ttl > 0 {
-		s.cachePut(key, resp, ttl)
+	// Every caller gets its own Transaction ID back. The response
+	// carries the ID the upstream saw — for a coalesced query that is
+	// the leader's ID, and a waiter returning it verbatim would have
+	// its reply dropped by its stub resolver (verified live on
+	// Tencent: waiter 0xBBBB got the leader 0xAAAA's response). Copy
+	// first: the shared pq.resp slice must never be mutated in place.
+	// The cached copy is stored with this caller's ID; the cache-hit
+	// path rewrites the ID again on the next hit, so any one stored
+	// ID is fine.
+	out := make([]byte, len(resp))
+	copy(out, resp)
+	out[0], out[1] = pkt[0], pkt[1]
+	if ttl := minTTL(out); ttl > 0 {
+		s.cachePut(key, out, ttl)
 	}
-	return truncate(resp, ednsSize)
+	return truncate(out, ednsSize)
 }
 
 // forward resolves a query with bounds and coalescing. Identical
@@ -700,6 +712,40 @@ func qtypeName(t uint16) string {
 	}
 }
 
+// lowerQuestionKey copies the question section msg[qStart:qEnd]
+// with QNAME ASCII label bytes lowercased. The section was already
+// validated by the caller's skipName loop, so the walk below cannot
+// run past qEnd on well-formed input; bounds are still checked.
+func lowerQuestionKey(msg []byte, qStart, qEnd, qd int) string {
+	key := make([]byte, qEnd-qStart)
+	copy(key, msg[qStart:qEnd])
+	off := qStart
+	for i := 0; i < qd && off < qEnd; i++ {
+		for off < qEnd {
+			l := int(msg[off])
+			if l == 0 {
+				off++
+				break
+			}
+			if l&0xC0 == 0xC0 {
+				// Compression pointer: no literal label bytes
+				// follow in this name; stop lowercasing it.
+				off += 2
+				break
+			}
+			for j := 1; j <= l && off+j < qEnd; j++ {
+				b := key[off-qStart+j]
+				if b >= 'A' && b <= 'Z' {
+					key[off-qStart+j] = b + ('a' - 'A')
+				}
+			}
+			off += 1 + l
+		}
+		off += 4 // QTYPE + QCLASS
+	}
+	return string(key)
+}
+
 // parseQuestions returns the end offset of the question section, a cache
 // key (the raw question bytes), and the EDNS UDP payload size (0 if the
 // query carries no OPT record).
@@ -725,7 +771,14 @@ func parseQuestions(msg []byte) (int, string, int, error) {
 		off += 4
 	}
 	qEnd := off
-	key := string(msg[qStart:qEnd])
+	// The cache/coalescing key is the question section with QNAME
+	// label bytes lowercased: DNS names are case-insensitive
+	// (RFC 1035 §2.3.3), so Example.COM and example.com must share
+	// cache entries and coalescing. Only label bytes are touched —
+	// the 2-byte type/class after each name are left alone (QTYPE 65
+	// is 0x0041, which would otherwise be corrupted). The response
+	// itself is never modified, only the key.
+	key := lowerQuestionKey(msg, qStart, qEnd, qd)
 	for i := 0; i < an+ns; i++ {
 		var err error
 		off, err = skipRR(msg, off)
