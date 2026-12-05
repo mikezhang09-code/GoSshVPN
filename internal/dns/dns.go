@@ -277,6 +277,15 @@ func (s *Server) handle(pkt []byte) []byte {
 		s.Log.Warn("DNS upstream query failed", "err", err, "class", string(class), "q", questionSummary(pkt))
 		return servFail(pkt)
 	}
+	// Defensive: exchange rejects lengths < 12, but never index the
+	// response header on trust — a short packet (1 byte) here would
+	// panic the UDP goroutine / TUN ResolvePacket caller and take
+	// the process down. Treat it as a failed upstream query.
+	if len(resp) < 12 {
+		s.count(func(st *Stats) { st.ServFail++ })
+		s.Log.Warn("DNS upstream response too short", "len", len(resp), "q", questionSummary(pkt))
+		return servFail(pkt)
+	}
 	// Every caller gets its own Transaction ID back. The response
 	// carries the ID the upstream saw — for a coalesced query that is
 	// the leader's ID, and a waiter returning it verbatim would have
@@ -417,7 +426,8 @@ func (s *Server) resolverOK(up string) {
 }
 
 // errBadResponseLength is returned by exchange when the upstream
-// sends a length prefix outside 1..65535. It is a malformed reply,
+// sends a length prefix outside 12..65535. A DNS message is at least
+// 12 bytes (the header), so anything shorter is a malformed reply,
 // not a failed connection, so it never counts against resolver health.
 var errBadResponseLength = errors.New("bad response length")
 
@@ -496,7 +506,7 @@ func (s *Server) exchange(ctx context.Context, pc *pooledConn, query []byte) ([]
 		return nil, err
 	}
 	n := int(binary.BigEndian.Uint16(hdr[:]))
-	if n <= 0 || n > 65535 {
+	if n < 12 || n > 65535 {
 		return nil, fmt.Errorf("%w: %d", errBadResponseLength, n)
 	}
 	resp := make([]byte, n)
