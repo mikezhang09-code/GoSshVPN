@@ -3,10 +3,17 @@
 //
 // One chain lives in table inet sshvpn:
 //   - filtering (filter hook, priority 0; only when the kill switch is
-//     on): accepts loopback, the SSH endpoint, the management SSH session,
-//     the tunnel interface and split-tunnel direct destinations, and drops
-//     everything else. So if the tunnel dies, traffic is blocked, not
-//     leaked out the normal interface.
+//     on): accepts loopback, DHCPv4 renewals, the SSH endpoint (TCP
+//     only, on the configured SSH port), established replies of the
+//     management SSH session, the tunnel interface and split-tunnel
+//     direct destinations, and drops everything else. So if the tunnel
+//     dies, traffic is blocked, not leaked out the normal interface.
+//     Exceptions are split by address family: IPv4 uses `ip daddr`,
+//     IPv6 uses `ip6 daddr` — a single IPv6 address in an `ip daddr`
+//     rule fails the whole nft transaction.
+//   - block_ipv6 (filter hook, priority 0; only when the kill switch
+//     is off and tun.block_ipv6 is set, the default): drops all IPv6
+//     output, so an IPv4-only tunnel cannot leak IPv6 traffic past it.
 //
 // Routing itself is done by the main table (default via the TUN device),
 // not by fwmark: an earlier fwmark design was verified not to work, since
@@ -16,6 +23,11 @@
 //
 // The table is removed on clean shutdown. Rules are written with `nft -f -`
 // from a generated ruleset, so no state is kept in the process.
+//
+// Every value interpolated into the ruleset is validated up front
+// (Params.Validate): an invalid SSH host, direct CIDR or interface name
+// fails startup here instead of failing the nft transaction (or being
+// resolved by nft at load time).
 package killswitch
 
 import (
@@ -24,6 +36,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -33,12 +46,84 @@ import (
 
 const tableName = "sshvpn"
 
+// blockIPv6Chain is the chain that blackholes IPv6 when the kill switch
+// is off (see Params.BlockIPv6).
+const blockIPv6Chain = "block_ipv6"
+
 // Params describes the exceptions to filtering.
 type Params struct {
 	Interface string   // tunnel interface name (e.g. tun0)
 	SSHHost   string   // SSH endpoint IP (the tunnel itself)
-	Direct    []string // split-tunnel direct CIDRs
+	SSHPort   int      // SSH port (0 = 22)
+	Direct    []string // split-tunnel direct CIDRs (or bare IPs)
 	Kill      bool     // install the filter (drop) chain
+	// BlockIPv6 installs the IPv6 blackhole chain when Kill is false,
+	// so IPv6 traffic cannot bypass an IPv4-only tunnel. Ignored when
+	// Kill is true: the filtering chain already drops non-excepted
+	// IPv6 traffic.
+	BlockIPv6 bool
+}
+
+// Validate checks that every value interpolated into the nft ruleset is
+// well-formed, so a bad value fails startup with a clear error instead
+// of failing the whole `nft -f` transaction (one bad exception rejects
+// the entire ruleset) or being resolved by nft at load time. Callers
+// must reject startup on error, not arm a partial ruleset.
+func (p Params) Validate() error {
+	if p.Interface != "" && !validIfaceName(p.Interface) {
+		return fmt.Errorf("killswitch: interface %q is not a valid interface name", p.Interface)
+	}
+	if p.SSHHost != "" && net.ParseIP(p.SSHHost) == nil {
+		return fmt.Errorf("killswitch: ssh host %q is not an IP address", p.SSHHost)
+	}
+	if p.SSHPort < 0 || p.SSHPort > 65535 {
+		return fmt.Errorf("killswitch: ssh port %d out of range", p.SSHPort)
+	}
+	for _, d := range p.Direct {
+		if _, _, err := parseDirect(d); err != nil {
+			return fmt.Errorf("killswitch: direct %q: %w", d, err)
+		}
+	}
+	return nil
+}
+
+// validIfaceName reports whether s is a safe Linux interface name:
+// 1-15 characters (IFNAMSIZ), no slash, whitespace, quote or other
+// character that could break out of the quoted oifname in the ruleset.
+var ifaceNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
+
+func validIfaceName(s string) bool {
+	return s != "." && s != ".." && ifaceNameRe.MatchString(s)
+}
+
+// parseDirect parses one Direct entry: a CIDR, or a bare IP (treated as
+// a /32 or /128 host route). It returns the nft address family ("ip"
+// or "ip6") and the canonical CIDR string for the rule. A non-canonical
+// CIDR such as 10.0.0.5/24 is masked to 10.0.0.0/24; an IPv4-mapped
+// IPv6 form is normalised to dotted-quad IPv4.
+func parseDirect(s string) (family, cidr string, err error) {
+	if _, n, err := net.ParseCIDR(s); err == nil {
+		if n.IP.To4() != nil {
+			return "ip", n.String(), nil
+		}
+		return "ip6", n.String(), nil
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		if ip.To4() != nil {
+			return "ip", ip.String() + "/32", nil
+		}
+		return "ip6", ip.String() + "/128", nil
+	}
+	return "", "", fmt.Errorf("not an IP address or CIDR")
+}
+
+// familyOf returns the nft address family for an IP: "ip" for IPv4
+// (including IPv4-mapped IPv6), "ip6" otherwise.
+func familyOf(ip net.IP) string {
+	if ip.To4() != nil {
+		return "ip"
+	}
+	return "ip6"
 }
 
 // ManagementPeers returns the remote IPs of established TCP connections to
@@ -139,11 +224,17 @@ func splitAddr(s string) (net.IP, int, bool) {
 // Disarm on a clean shutdown; on a failed start the table stays armed
 // (fail-closed).
 func Arm(p Params, logger *log.Logger) error {
+	// Validate before touching nft: a bad value must fail startup
+	// here, not abort the transaction (and the previous table) after
+	// the delete has been issued.
+	rs, err := buildRuleset(p, ManagementPeers())
+	if err != nil {
+		return err
+	}
 	// Only include the delete when a table actually exists: deleting a
 	// nonexistent table makes the whole `nft -f` transaction fail, which
 	// would break a first start (no stale table yet). When a table does
 	// exist, delete+create stay in one transaction (atomic replace).
-	rs := buildRuleset(p)
 	if TableExists() {
 		rs = "delete table inet " + tableName + "\n" + rs
 	}
@@ -163,32 +254,73 @@ func Rearm(p Params, logger *log.Logger) error {
 	return nil
 }
 
-func buildRuleset(p Params) string {
-	mgmt := ManagementPeers()
+// buildRuleset renders the nft ruleset for p. mgmt is the management
+// peers list (passed in so tests can control it; production callers
+// pass ManagementPeers()). Every exception is split by address family:
+// IPv4 rules use `ip daddr`, IPv6 rules use `ip6 daddr` — writing an
+// IPv6 address into an `ip daddr` rule is a syntax error that fails
+// the whole transaction.
+func buildRuleset(p Params, mgmt []net.IP) (string, error) {
+	if err := p.Validate(); err != nil {
+		return "", err
+	}
+	sshPort := p.SSHPort
+	if sshPort == 0 {
+		sshPort = 22
+	}
 	var sb strings.Builder
 	sb.WriteString("table inet " + tableName + " {\n")
 	if p.Kill {
 		sb.WriteString("\tchain filtering {\n")
 		sb.WriteString("\t\ttype filter hook output priority 0; policy accept;\n")
 		sb.WriteString("\t\toifname \"lo\" accept\n")
+		// DHCPv4 renewals: without this the client cannot renew its
+		// lease once the filter is up.
+		sb.WriteString("\t\tudp sport 68 udp dport 67 accept\n")
 		if p.SSHHost != "" {
-			fmt.Fprintf(&sb, "\t\tip daddr %s accept\n", p.SSHHost)
+			// The SSH endpoint only, and only its SSH port: the
+			// whole host used to be excepted, which let any service
+			// on the VPS bypass the tunnel.
+			ip := net.ParseIP(p.SSHHost)
+			fmt.Fprintf(&sb, "\t\t%s daddr %s tcp dport %d accept\n", familyOf(ip), ip.String(), sshPort)
 		}
-		sb.WriteString("\t\ttcp sport 22 accept\n")
+		// Management SSH replies only: `ct state established` so a
+		// local process that binds source port 22 cannot start new
+		// flows past the filter.
+		sb.WriteString("\t\ttcp sport 22 ct state established accept\n")
 		for _, ip := range mgmt {
-			fmt.Fprintf(&sb, "\t\tip daddr %s accept\n", ip.String())
+			// Pin the known peers explicitly, narrowed to the
+			// same established-SSH-reply shape as the generic
+			// rule above; the generic rule additionally covers a
+			// management session that starts after arming.
+			fmt.Fprintf(&sb, "\t\t%s daddr %s tcp sport 22 ct state established accept\n", familyOf(ip), ip.String())
 		}
 		if p.Interface != "" {
 			fmt.Fprintf(&sb, "\t\toifname \"%s\" accept\n", p.Interface)
 		}
-		if len(p.Direct) > 0 {
-			fmt.Fprintf(&sb, "\t\tip daddr { %s } accept\n", strings.Join(p.Direct, ", "))
+		// One rule per CIDR, split by family: an anonymous set
+		// rejects overlapping prefixes, so a set would fail the
+		// transaction on an overlapping direct list.
+		for _, d := range p.Direct {
+			family, cidr, err := parseDirect(d)
+			if err != nil {
+				return "", fmt.Errorf("killswitch: direct %q: %w", d, err)
+			}
+			fmt.Fprintf(&sb, "\t\t%s daddr %s accept\n", family, cidr)
 		}
 		sb.WriteString("\t\tcounter drop\n")
 		sb.WriteString("\t}\n")
+	} else if p.BlockIPv6 {
+		// Kill switch off: the IPv4 default still goes via the
+		// tunnel, but nothing stops IPv6 traffic from leaving on
+		// the normal interface, so blackhole it explicitly.
+		sb.WriteString("\tchain " + blockIPv6Chain + " {\n")
+		sb.WriteString("\t\ttype filter hook output priority 0; policy accept;\n")
+		sb.WriteString("\t\tmeta nfproto ipv6 counter drop\n")
+		sb.WriteString("\t}\n")
 	}
 	sb.WriteString("}\n")
-	return sb.String()
+	return sb.String(), nil
 }
 
 func applyRuleset(rs string, logger *log.Logger, p Params) error {
@@ -228,18 +360,49 @@ func TableExists() bool {
 }
 
 // Verify confirms the ruleset is actually loaded: the table must exist,
-// and when p.Kill is set the filtering chain must be present. This
-// catches cases where `nft -f` exited 0 but the rules did not take
-// effect (or were removed by another process in between).
+// and the active chain must contain a drop rule. Checking only for the
+// chain name is not enough: an empty filter chain with `policy accept`
+// verifies as armed and fails open. The drop rule is the load-bearing
+// part, so Verify looks for it inside the chain that is supposed to
+// carry it (filtering when Kill is set, block_ipv6 otherwise).
 func Verify(p Params) error {
 	out, err := Ruleset()
 	if err != nil {
 		return fmt.Errorf("killswitch verify: table inet %s not listed: %w", tableName, err)
 	}
-	if p.Kill && !strings.Contains(out, "chain filtering") {
-		return fmt.Errorf("killswitch verify: table inet %s has no filtering chain", tableName)
+	if p.Kill {
+		if !chainHasDrop(out, "filtering") {
+			return fmt.Errorf("killswitch verify: table inet %s filtering chain has no drop rule (fail-open)", tableName)
+		}
+		return nil
+	}
+	if p.BlockIPv6 && !chainHasDrop(out, blockIPv6Chain) {
+		return fmt.Errorf("killswitch verify: table inet %s %s chain has no drop rule (fail-open)", tableName, blockIPv6Chain)
 	}
 	return nil
+}
+
+// chainHasDrop reports whether the named chain in a `nft list table`
+// dump contains a drop rule. The scan is scoped to the chain: a drop
+// in some other chain does not count.
+func chainHasDrop(ruleset, chain string) bool {
+	inChain := false
+	for _, line := range strings.Split(ruleset, "\n") {
+		t := strings.TrimSpace(line)
+		if !inChain {
+			if strings.HasPrefix(t, "chain "+chain+" ") || strings.HasPrefix(t, "chain "+chain+"{") {
+				inChain = true
+			}
+			continue
+		}
+		if t == "}" {
+			return false
+		}
+		if strings.Contains(t, "drop") {
+			return true
+		}
+	}
+	return false
 }
 
 // Disarm removes the nft table (best effort).

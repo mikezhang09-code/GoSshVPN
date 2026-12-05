@@ -86,8 +86,10 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	armParams := killswitch.Params{
 		Interface: dev.Name,
 		SSHHost:   cfg.SSH.Host,
+		SSHPort:   cfg.SSH.Port,
 		Direct:    router.CIDRs(),
 		Kill:      cfg.Tun.KillSwitch,
+		BlockIPv6: cfg.Tun.BlockIPv6Enabled(),
 	}
 	if err := killswitch.Arm(armParams, logger); err != nil {
 		// Fail closed: do NOT clean up stale routes and do NOT restore
@@ -140,8 +142,10 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 		if err := killswitch.Rearm(killswitch.Params{
 			Interface: m.dev.Name,
 			SSHHost:   m.cfg.SSH.Host,
+			SSHPort:   m.cfg.SSH.Port,
 			Direct:    m.router.CIDRs(),
 			Kill:      m.cfg.Tun.KillSwitch,
+			BlockIPv6: m.cfg.Tun.BlockIPv6Enabled(),
 		}, logger); err != nil {
 			// The old table stays in place (Rearm is atomic), so a
 			// failed re-arm leaves the previous protection up.
@@ -155,7 +159,7 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	go m.drainLoop()
 	m.wg.Add(1)
 	go m.tickLoop()
-	logger.Info("TUN mode up", "dev", dev.Name, "addr", cfg.Tun.Address, "kill_switch", cfg.Tun.KillSwitch, "udp_relay", m.relay != nil)
+	logger.Info("TUN mode up", "dev", dev.Name, "addr", cfg.Tun.Address, "kill_switch", cfg.Tun.KillSwitch, "block_ipv6", cfg.Tun.BlockIPv6Enabled(), "udp_relay", m.relay != nil)
 	return m, nil
 }
 
@@ -206,8 +210,10 @@ func (m *Mode) ReloadSplit() error {
 	if err := killswitch.Rearm(killswitch.Params{
 		Interface: m.dev.Name,
 		SSHHost:   m.cfg.SSH.Host,
+		SSHPort:   m.cfg.SSH.Port,
 		Direct:    m.router.CIDRs(),
 		Kill:      m.cfg.Tun.KillSwitch,
+		BlockIPv6: m.cfg.Tun.BlockIPv6Enabled(),
 	}, m.log); err != nil {
 		return fmt.Errorf("re-arm killswitch: %w", err)
 	}
