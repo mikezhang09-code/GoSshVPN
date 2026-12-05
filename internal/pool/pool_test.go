@@ -226,6 +226,72 @@ func TestNudgeConcurrentAndNonblocking(t *testing.T) {
 	}
 }
 
+// TestNudgeDuringLaunchShortensRetry: a network change (Nudge) that
+// lands while ssh is still starting must not be lost — the retry
+// after that launch fails must happen at once instead of waiting
+// out the backoff (Grok 7). The fake ssh hangs, so every launch
+// fails on the listener timeout (FailUnknown, exponential backoff
+// 1s, 2s, 4s, ...). The Nudge is injected during the third launch,
+// whose post-failure delay would be 4s; the fourth launch must
+// therefore start about one listener timeout (500ms) after the
+// third, not ~4.5s later. The 2s bound leaves ~4x headroom over
+// the ~0.5s fixed case while staying well under the ~4.5s
+// unfixed case; on a heavily loaded machine the fixed case is
+// still bounded by one 500ms timeout plus a process spawn.
+func TestNudgeDuringLaunchShortensRetry(t *testing.T) {
+	installFakeSSH(t)
+	t.Setenv("GO_TEST_FAKE_SSH_MODE", "hang")
+	pidFile := filepath.Join(t.TempDir(), "pids")
+	t.Setenv("GO_TEST_FAKE_SSH_PIDFILE", pidFile)
+
+	old := listenerTimeout
+	listenerTimeout = 500 * time.Millisecond
+	defer func() { listenerTimeout = old }()
+
+	cfg := testSSHConfig()
+	cfg.PoolSize = 1
+	p := New(cfg, testLogger())
+	if err := p.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Wait for the second launch, then the third: the gap between
+	// them is the normal 2s backoff after the second failure, and
+	// pins that an un-nudged retry still waits — the fix must not
+	// zero every delay.
+	waitForPIDs(t, pidFile, 2, 15*time.Second)
+	second := time.Now()
+	waitForPIDs(t, pidFile, 3, 15*time.Second)
+	third := time.Now()
+	gap := third.Sub(second)
+	// Launch 3 is now in progress (it runs for one listener
+	// timeout, 500ms): the network changes mid-launch.
+	p.Nudge()
+	waitForPIDs(t, pidFile, 4, 15*time.Second)
+	d := time.Since(third)
+	// Stop via stopCh, not p.Stop(): Stop reads t.cmd under
+	// t.mu, but launch publishes t.cmd before cmd.Start()
+	// assigns cmd.Process, so stopping mid-launch races on
+	// cmd.Process (pre-existing, out of scope for C4 — see
+	// TestLaunchStopKillsChild, which stops the same way).
+	// The launch poll sees stopCh and kills its own child.
+	// Both timing verdicts are judged only after the pool is
+	// stopped and its goroutines joined, so a failing verdict
+	// cannot leak a supervisor still reading listenerTimeout
+	// while the deferred restore above writes it.
+	close(p.stopCh)
+	p.wg.Wait()
+	if gap < time.Second {
+		t.Fatalf("launch 2 -> launch 3 took %s, want >= 1s (un-nudged backoff still applies?)", gap)
+	}
+	if d > 2*time.Second {
+		t.Fatalf("launch 4 started %s after launch 3, want < 2s (Nudge during launch did not zero the retry delay?)", d)
+	}
+	for _, pid := range readPIDs(t, pidFile) {
+		assertProcessGone(t, pid, 5*time.Second)
+	}
+}
+
 func TestLaunchStopKillsChild(t *testing.T) {
 	installFakeSSH(t)
 	t.Setenv("GO_TEST_FAKE_SSH_MODE", "hang")
