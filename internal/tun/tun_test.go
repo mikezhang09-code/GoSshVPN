@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"sshvpn/internal/log"
 )
 
 func TestParseLinkState(t *testing.T) {
@@ -152,7 +154,8 @@ func TestExceptionRouteArgs(t *testing.T) {
 		iface string
 		want  []string
 	}{
-		{"via gateway", "192.168.1.1", "eth0", []string{"via", "192.168.1.1"}},
+		{"via gateway pins device", "192.168.1.1", "eth0", []string{"via", "192.168.1.1", "dev", "eth0"}},
+		{"via gateway, no iface", "192.168.1.1", "", []string{"via", "192.168.1.1"}},
 		{"no gateway uses device", "", "eth0", []string{"dev", "eth0"}},
 		{"no gateway ppp", "", "ppp0", []string{"dev", "ppp0"}},
 	}
@@ -172,6 +175,19 @@ func TestExceptionRouteArgs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRebuildExceptionsRefusesTunDevice verifies the flap-regression
+// guard: when the watcher reports the TUN device itself as the
+// physical device (gateway momentarily nil mid-flap) and no real
+// interface is recorded, RebuildExceptions must refuse to install a
+// route the kernel would resolve via tun0, instead of wedging the
+// tunnel with `via <gw> dev tun0`.
+func TestRebuildExceptionsRefusesTunDevice(t *testing.T) {
+	d := &Device{Name: "tun0", gateway: net.ParseIP("10.200.0.1"), iface: "", log: log.New(log.ErrorLevel)}
+	if err := d.RebuildExceptions(nil, "tun0", "203.0.113.7", nil, nil); err == nil {
+		t.Fatalf("RebuildExceptions(nil, tun0) = nil, want an error refusing a tun0 route")
 	}
 }
 

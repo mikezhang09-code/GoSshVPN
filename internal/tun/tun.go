@@ -418,13 +418,24 @@ func toCIDR(s string) string {
 }
 
 // exceptionRouteArgs returns the `ip route` nexthop arguments for an
-// exception route: `via <gw>` when a gateway is known, `dev <iface>`
-// for point-to-point/interface default routes with no gateway. A nil
-// gateway used to be formatted as `via <nil>`, which `ip` rejects —
-// every exception route then failed and the tunnel endpoint became
-// unreachable.
+// exception route: `via <gw> dev <iface>` when a gateway and a real
+// physical interface are both known, `dev <iface>` for
+// point-to-point/interface default routes with no gateway. The device
+// is always pinned when known: a bare `via <gw>` lets the kernel
+// resolve the nexthop through the routing table, and while the
+// physical link is down that resolves through the default route —
+// which in TUN mode is tun0 — installing a useless
+// `via <gw> dev tun0` route that the kernel never re-resolves once
+// the link comes back up (observed live: a flap rebuild during the
+// down window wedged the tunnel until the route was fixed by hand).
+// A nil gateway used to be formatted as `via <nil>`, which `ip`
+// rejects — every exception route then failed and the tunnel endpoint
+// became unreachable.
 func exceptionRouteArgs(gw net.IP, iface string) []string {
 	if gw != nil {
+		if iface != "" {
+			return []string{"via", gw.String(), "dev", iface}
+		}
 		return []string{"via", gw.String()}
 	}
 	return []string{"dev", iface}
@@ -632,6 +643,17 @@ func (d *Device) RebuildExceptions(gw net.IP, iface string, sshHost string, dire
 		} else {
 			d.log.Info("exception rebuild using last-known interface (no gateway)", "iface", iface)
 		}
+	}
+	// Never install an exception route the kernel could resolve via
+	// the TUN device: a bare `via <gw>` (no usable physical device
+	// to pin) resolves through the default route while the link is
+	// down, i.e. via tun0, and the bad route then persists after the
+	// link recovers. Refuse instead — the watcher fires again when
+	// the link comes back up (link state / exception route are part
+	// of the fingerprint) and the rebuild is retried with a real
+	// device.
+	if gw != nil && (iface == "" || iface == d.Name) {
+		return fmt.Errorf("no physical interface for exception rebuild (gateway %s, iface %q): refusing a route that could resolve via %s", gw.String(), iface, d.Name)
 	}
 	// Same gateway/interface as before is not enough to skip the rebuild: the
 	// kernel flushes static routes via an interface when it goes
