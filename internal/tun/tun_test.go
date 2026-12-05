@@ -177,14 +177,14 @@ func TestExceptionRouteArgs(t *testing.T) {
 
 func TestReadStateFile(t *testing.T) {
 	cases := []struct {
-		name       string
-		content    string
-		wantOK     bool
-		wantGW     string
-		wantIface  string
-		wantExc    []string
-		wantOwner  int
-		wantKill   bool
+		name      string
+		content   string
+		wantOK    bool
+		wantGW    string
+		wantIface string
+		wantExc   []string
+		wantOwner int
+		wantKill  bool
 	}{
 		{
 			"gateway with comments and exceptions",
