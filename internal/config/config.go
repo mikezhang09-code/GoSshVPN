@@ -55,6 +55,20 @@ type TunConfig struct {
 	Address    string `json:"address"`
 	MTU        int    `json:"mtu"`
 	KillSwitch bool   `json:"kill_switch"`
+	// BlockIPv6 blackholes IPv6 output when the kill switch is off.
+	// The tunnel is IPv4-only, so without this IPv6 traffic bypasses
+	// it entirely. Nil means unset; Load defaults it to true. Set it
+	// explicitly to false only if IPv6 is routed elsewhere on purpose.
+	BlockIPv6 *bool `json:"block_ipv6"`
+}
+
+// BlockIPv6Enabled reports whether IPv6 should be blackholed when the
+// kill switch is off. Default true: unset means block.
+func (t TunConfig) BlockIPv6Enabled() bool {
+	if t.BlockIPv6 == nil {
+		return true
+	}
+	return *t.BlockIPv6
 }
 
 // UnmarshalJSON accepts a bare boolean or a full object.
@@ -141,6 +155,12 @@ func Load(path string) (*Config, error) {
 	}
 	if c.Tun.MTU <= 0 {
 		c.Tun.MTU = 1500
+	}
+	if c.Tun.BlockIPv6 == nil {
+		// Default true: an IPv4-only tunnel must not silently let
+		// IPv6 traffic bypass it when the kill switch is off.
+		v := true
+		c.Tun.BlockIPv6 = &v
 	}
 	if c.UDP.UdpgwAddr == "" {
 		c.UDP.UdpgwAddr = "127.0.0.1:7300"
