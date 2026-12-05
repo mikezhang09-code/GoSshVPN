@@ -50,18 +50,23 @@ const (
 	pooledConnIdleTimeout = 15 * time.Second
 )
 
-// failClass classifies why a DNS query failed. Only timedOut and
-// failed connections (failUpstream with countAgainstHealth) count
-// against a resolver's health — a cancelled or overloaded query says
-// nothing about the upstream.
+// failClass classifies why a DNS query failed. Only failures on an
+// established connection count against a resolver's health — a
+// cancelled or overloaded query says nothing about the upstream, and
+// neither does a dial error: the dial never reached the upstream, so
+// a refused connection, "no SSH tunnels", or a slow tunnel is the
+// tunnel's fault, not the resolver's. failDialTimedOut is a dial-phase
+// timeout (the query deadline fired while dialing); it is distinct
+// from failTimedOut, which is a timeout on an established connection.
 type failClass string
 
 const (
-	failCancelled  failClass = "cancelled"
-	failOverloaded failClass = "overloaded"
-	failTimedOut   failClass = "timed_out"
-	failUpstream   failClass = "upstream_failed"
-	failNoWorker   failClass = "no_worker"
+	failCancelled    failClass = "cancelled"
+	failOverloaded   failClass = "overloaded"
+	failTimedOut     failClass = "timed_out"
+	failDialTimedOut failClass = "dial_timed_out"
+	failUpstream     failClass = "upstream_failed"
+	failNoWorker     failClass = "no_worker"
 )
 
 // Stats is a snapshot of forwarder counters.
@@ -268,7 +273,10 @@ func (s *Server) handle(pkt []byte) []byte {
 			switch class {
 			case failOverloaded, failNoWorker:
 				st.Overloads++
-			case failTimedOut:
+			case failTimedOut, failDialTimedOut:
+				// A dial-phase timeout is still a timeout from the
+				// client's point of view; it just isn't the
+				// upstream's fault (see queryOne).
 				st.Timeouts++
 			case failCancelled:
 				st.Cancelled++
@@ -359,9 +367,11 @@ func (s *Server) queryUpstream(ctx context.Context, query []byte) ([]byte, error
 		case <-ctx.Done():
 			// The query's deadline fired. Report the attempt's
 			// own class (usually timed_out) rather than
-			// "cancelled": the timeout is the informative cause,
-			// and it is what counts against resolver health.
-			if lastClass == failTimedOut {
+			// "cancelled": the timeout is the informative cause.
+			// Whether it counts against resolver health was
+			// already decided in queryOne — a dial-phase timeout
+			// (failDialTimedOut) never does.
+			if lastClass == failTimedOut || lastClass == failDialTimedOut {
 				return nil, lastErr, lastClass
 			}
 			return nil, ctx.Err(), failCancelled
@@ -392,10 +402,12 @@ func (s *Server) resolverResting(up string) bool {
 	return time.Now().Before(rs.unhealthyUntil)
 }
 
-// resolverFailed records a timeout / failed connection against an
-// upstream's health. After resolverFailStreak in a row the upstream
-// rests for resolverRestFor. Other failure kinds (bad response, no
-// worker) do not count — they say nothing about reachability.
+// resolverFailed records a timeout / failed connection on an
+// established connection against an upstream's health. After
+// resolverFailStreak in a row the upstream rests for resolverRestFor.
+// Other failure kinds (bad response, no worker, and any dial error —
+// the dial never reached the upstream) do not count: they say nothing
+// about the resolver's reachability.
 func (s *Server) resolverFailed(up string) {
 	rs := s.resolverState(up)
 	rs.mu.Lock()
@@ -425,21 +437,29 @@ var errBadResponseLength = errors.New("bad response length")
 // It returns the response, or an error with its failure class and
 // whether the failure counts against the resolver's health.
 //
-// A stale pooled connection gets exactly one retry: if the exchange
-// fails with EOF/reset on a connection that already served queries,
-// the dead connection is dropped and the query is sent again on a
-// freshly dialed connection, inside the same per-query deadline.
-// The stale failure itself never counts against resolver health —
-// only the retry's outcome does (a fresh connection failing is a
-// genuine upstream failure). A fresh connection's EOF still counts,
-// exactly as before.
+// Only failures on an established connection count against health.
+// A dial error never reached the upstream, so it never counts —
+// including a dial-phase timeout (failDialTimedOut), which may just
+// be a slow tunnel. A stale pooled connection gets exactly one retry:
+// if the exchange fails with EOF/reset on a connection that already
+// served queries, the dead connection is dropped and the query is
+// sent again on a freshly dialed connection, inside the same
+// per-query deadline. The stale failure itself never counts against
+// resolver health — only the retry's outcome does (a fresh connection
+// failing is a genuine upstream failure). A fresh connection's EOF
+// still counts, exactly as before.
 func (s *Server) queryOne(ctx context.Context, upstream string, query []byte) ([]byte, error, failClass, bool) {
 	pc, err, class := s.getConn(ctx, upstream, false)
 	if err != nil {
-		// A failed dial is a failed connection and counts against
-		// health; only cancellation and pool exhaustion do not.
-		health := class != failCancelled && class != failNoWorker
-		return nil, err, class, health
+		// A dial error never reached the upstream — the tunnel
+		// (or the path to it) failed, not the resolver — so it
+		// never counts against resolver health, whatever its
+		// class: a refused dial or a dial-phase timeout while
+		// the SOCKS tunnel is down must not rest the resolver,
+		// or a brief tunnel flap would blackhole DNS for 30s
+		// after the tunnel recovers. Only failures on an
+		// established connection count (below).
+		return nil, err, class, false
 	}
 	resp, err := s.exchange(ctx, pc, query)
 	if err == nil {
@@ -456,8 +476,10 @@ func (s *Server) queryOne(ctx context.Context, upstream string, query []byte) ([
 		s.dropConn(upstream, pc)
 		pc2, err2, class2 := s.getConn(ctx, upstream, true)
 		if err2 != nil {
-			health := class2 != failCancelled && class2 != failNoWorker
-			return nil, err2, class2, health
+			// As above: the retry dial never reached the
+			// upstream, so it does not count against health
+			// either. The original stale failure already didn't.
+			return nil, err2, class2, false
 		}
 		resp2, err2 := s.exchange(ctx, pc2, query)
 		if err2 == nil {
@@ -532,6 +554,24 @@ func isStaleConnErr(err error) bool {
 func classifyConnErr(ctx context.Context, err error) failClass {
 	if ctx.Err() == context.DeadlineExceeded || os.IsTimeout(err) {
 		return failTimedOut
+	}
+	if ctx.Err() != nil {
+		return failCancelled
+	}
+	return failUpstream
+}
+
+// classifyDialErr maps a dial error to a failure class. A dial that
+// ran into the query deadline (or timed out on its own) is a
+// dial-phase timeout, distinct from a timeout on an established
+// connection: the dial never reached the upstream, so the slowness
+// may be the tunnel's, not the resolver's. Any other dial error
+// (refused, no tunnels, ...) is reported as an upstream failure for
+// the client's SERVFAIL; like every dial error it never counts
+// against resolver health (see queryOne).
+func classifyDialErr(ctx context.Context, err error) failClass {
+	if ctx.Err() == context.DeadlineExceeded || os.IsTimeout(err) {
+		return failDialTimedOut
 	}
 	if ctx.Err() != nil {
 		return failCancelled
@@ -624,14 +664,19 @@ func (s *Server) getConn(ctx context.Context, upstream string, fresh bool) (*poo
 			s.resolversMu.Lock()
 			s.totalConns--
 			s.resolversMu.Unlock()
-			return nil, r.err, classifyConnErr(ctx, r.err)
+			return nil, r.err, classifyDialErr(ctx, r.err)
 		}
 		c = r.c
 	case <-ctx.Done():
 		s.resolversMu.Lock()
 		s.totalConns--
 		s.resolversMu.Unlock()
-		return nil, ctx.Err(), failTimedOut
+		// Dial-phase timeout: the query deadline fired while
+		// dialing, so no connection to the upstream was ever
+		// established. This is not an upstream timeout
+		// (failTimedOut) — a slow tunnel, not a slow resolver —
+		// and queryOne never counts it against resolver health.
+		return nil, ctx.Err(), failDialTimedOut
 	}
 	pc := &pooledConn{conn: c, inUse: true, lastUsed: time.Now()}
 	rs.mu.Lock()

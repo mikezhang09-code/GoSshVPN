@@ -471,7 +471,10 @@ func TestDialRespectsDeadline(t *testing.T) {
 	}
 }
 
-func TestDeadUpstreamFastSERVFAIL(t *testing.T) {
+func TestDialRefusedFastSERVFAIL(t *testing.T) {
+	// A refused dial never reaches the upstream: the client still
+	// gets a fast SERVFAIL, but the failure must not count against
+	// resolver health (see TestDialRefusedDoesNotRestResolver).
 	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
 		return nil, fmt.Errorf("connection refused")
 	}
@@ -485,8 +488,8 @@ func TestDeadUpstreamFastSERVFAIL(t *testing.T) {
 	if rcode(resp) != 2 {
 		t.Fatalf("rcode = %d, want 2 (SERVFAIL)", rcode(resp))
 	}
-	if got := s.Stats().UpstreamFailures; got == 0 {
-		t.Fatalf("UpstreamFailures counter = 0, want > 0")
+	if got := s.Stats().UpstreamFailures; got != 0 {
+		t.Fatalf("UpstreamFailures = %d, want 0 (dial errors never reach the upstream)", got)
 	}
 }
 
@@ -546,13 +549,45 @@ func TestConnReuseAndRotation(t *testing.T) {
 	}
 }
 
+// closingUpstream accepts the TCP connection, reads one query, then
+// closes without answering: the client sees EOF on an established
+// connection — a genuine upstream failure (unlike a refused dial,
+// which never reaches the upstream).
+type closingUpstream struct {
+	dials atomic.Int32
+}
+
+func (f *closingUpstream) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	f.dials.Add(1)
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		var hdr [2]byte
+		if _, err := io.ReadFull(server, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n <= 0 || n > 65535 {
+			return
+		}
+		q := make([]byte, n)
+		if _, err := io.ReadFull(server, q); err != nil {
+			return
+		}
+		// Close without answering.
+	}()
+	return client, nil
+}
+
 func TestResolverRestsAfterFailures(t *testing.T) {
-	dials := atomic.Int32{}
-	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
-		dials.Add(1)
-		return nil, fmt.Errorf("connection refused")
-	}
-	s := newTestServer([]string{"1.1.1.1:53"}, dial)
+	// A genuine upstream failure — EOF on an established connection
+	// — still rests the upstream after resolverFailStreak in a row.
+	// (A refused dial does not: see
+	// TestDialRefusedDoesNotRestResolver. The old version of this
+	// test used a refused dial and asserted a rest; that was the
+	// bug — a dead tunnel is not a dead resolver.)
+	up := &closingUpstream{}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
 	q := buildQuery(t, 0x1234, "example.com")
 	for i := 0; i < resolverFailStreak; i++ {
 		// Distinct questions: identical ones would coalesce, and the
@@ -563,8 +598,11 @@ func TestResolverRestsAfterFailures(t *testing.T) {
 			t.Fatalf("attempt %d: rcode = %d, want 2", i, rcode(r))
 		}
 	}
-	if got := dials.Load(); got != resolverFailStreak {
+	if got := up.dials.Load(); got != resolverFailStreak {
 		t.Fatalf("dials = %d, want %d", got, resolverFailStreak)
+	}
+	if got := s.Stats().UpstreamFailures; got != resolverFailStreak {
+		t.Fatalf("UpstreamFailures = %d, want %d (genuine failures count)", got, resolverFailStreak)
 	}
 	// Next query must not dial at all: the upstream is resting.
 	start := time.Now()
@@ -575,7 +613,145 @@ func TestResolverRestsAfterFailures(t *testing.T) {
 	if rcode(resp) != 2 {
 		t.Fatalf("rcode = %d, want 2 (SERVFAIL)", rcode(resp))
 	}
-	if got := dials.Load(); got != resolverFailStreak {
+	if got := up.dials.Load(); got != resolverFailStreak {
 		t.Fatalf("dials after rest = %d, want %d (no new dial)", got, resolverFailStreak)
+	}
+}
+
+func TestDialRefusedDoesNotRestResolver(t *testing.T) {
+	// SOCKS down (connection refused on 127.0.0.1, or "no SSH
+	// tunnels"): every dial fails before reaching any upstream.
+	// Before the fix, resolverFailStreak queries were enough to rest
+	// both upstreams (resolverFailStreak failures each), so DNS
+	// stayed blackholed for 30s after the tunnel recovered. Dial
+	// errors never count against resolver health now: no rest, and
+	// the first query after the tunnel recovers succeeds at once.
+	for _, dialErr := range []string{"connection refused", "no SSH tunnels"} {
+		t.Run(dialErr, func(t *testing.T) {
+			up := &fakeUpstream{handler: func(q []byte) []byte { return buildResponse(q) }}
+			var down atomic.Bool
+			down.Store(true)
+			var attempts atomic.Int32
+			dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+				attempts.Add(1)
+				if down.Load() {
+					return nil, fmt.Errorf("%s", dialErr)
+				}
+				return up.Dial(ctx, network, address)
+			}
+			s := newTestServer([]string{"1.1.1.1:53", "8.8.8.8:53"}, dial)
+			// resolverFailStreak queries while the tunnel is down:
+			// each tries both upstreams, so each upstream sees
+			// resolverFailStreak dial failures — exactly the
+			// pre-fix rest trigger.
+			for i := 0; i < resolverFailStreak; i++ {
+				q := buildQuery(t, 0x1234, fmt.Sprintf("down%d.example.com", i))
+				if r := s.handle(q); rcode(r) != 2 {
+					t.Fatalf("down query %d: rcode = %d, want 2 (SERVFAIL)", i, rcode(r))
+				}
+			}
+			if got := attempts.Load(); got != resolverFailStreak*2 {
+				t.Fatalf("dial attempts while down = %d, want %d (both upstreams tried per query)", got, resolverFailStreak*2)
+			}
+			if got := s.Stats().UpstreamFailures; got != 0 {
+				t.Fatalf("UpstreamFailures = %d, want 0 (dial errors never count)", got)
+			}
+			for _, u := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
+				if s.resolverResting(u) {
+					t.Fatalf("upstream %s is resting after dial failures, want it live", u)
+				}
+			}
+			// Tunnel recovers: the next query must succeed at once —
+			// no 30s blackhole — and must dial (not skip a resting
+			// upstream).
+			down.Store(false)
+			start := time.Now()
+			if r := s.handle(buildQuery(t, 0x1234, "recovered.example.com")); rcode(r) != 0 {
+				t.Fatalf("recovered query: rcode = %d, want 0", rcode(r))
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("recovered query took %v, want < 2s (no rest to wait out)", elapsed)
+			}
+			if got := attempts.Load(); got != resolverFailStreak*2+1 {
+				t.Fatalf("dial attempts after recovery = %d, want %d (recovery query dialed)", got, resolverFailStreak*2+1)
+			}
+		})
+	}
+}
+
+func TestSlowDialDoesNotRestResolver(t *testing.T) {
+	// A dial that blocks until the query deadline (SOCKS handshake
+	// to a slow tunnel) is a dial-phase timeout, not an upstream
+	// timeout: it must be reported as failDialTimedOut and must not
+	// count against resolver health. queryUpstream is called
+	// directly with a short deadline so the test stays fast (handle
+	// would impose the 5s per-query deadline).
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		select {
+		case <-time.After(30 * time.Second):
+			return nil, fmt.Errorf("too slow")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	s := newTestServer([]string{"1.1.1.1:53"}, dial)
+	q := buildQuery(t, 0x1234, "slow.example.com")
+	for i := 0; i < resolverFailStreak; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		_, err, class := s.queryUpstream(ctx, q)
+		cancel()
+		if err == nil {
+			t.Fatalf("attempt %d: unexpected success", i)
+		}
+		if class != failDialTimedOut {
+			t.Fatalf("attempt %d: class = %q, want %q (dial-phase timeout)", i, class, failDialTimedOut)
+		}
+	}
+	if got := s.Stats().UpstreamFailures; got != 0 {
+		t.Fatalf("UpstreamFailures = %d, want 0 (dial-phase timeouts never count)", got)
+	}
+	if s.resolverResting("1.1.1.1:53") {
+		t.Fatalf("upstream is resting after dial-phase timeouts, want it live")
+	}
+}
+
+func TestGenuineUpstreamTimeoutRestsResolver(t *testing.T) {
+	// A genuine upstream timeout — connection established, resolver
+	// never answers — must still rest the upstream after
+	// resolverFailStreak in a row: the circuit breaker is preserved
+	// for real upstream faults. queryUpstream is called directly
+	// with a short deadline so the test stays fast (handle would
+	// impose the 5s per-query deadline).
+	up := &fakeUpstream{handler: func(q []byte) []byte { return nil }}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	q := buildQuery(t, 0x1234, "slow-upstream.example.com")
+	for i := 0; i < resolverFailStreak; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		_, err, class := s.queryUpstream(ctx, q)
+		cancel()
+		if err == nil {
+			t.Fatalf("attempt %d: unexpected success", i)
+		}
+		if class != failTimedOut {
+			t.Fatalf("attempt %d: class = %q, want %q (established-connection timeout)", i, class, failTimedOut)
+		}
+	}
+	if got := s.Stats().UpstreamFailures; got != resolverFailStreak {
+		t.Fatalf("UpstreamFailures = %d, want %d", got, resolverFailStreak)
+	}
+	if !s.resolverResting("1.1.1.1:53") {
+		t.Fatalf("upstream is not resting after %d genuine timeouts, want it resting", resolverFailStreak)
+	}
+	// While resting, a query must not dial at all: fast SERVFAIL.
+	dialsBefore := up.dials.Load()
+	start := time.Now()
+	if r := s.handle(q); rcode(r) != 2 {
+		t.Fatalf("resting query: rcode = %d, want 2 (SERVFAIL)", rcode(r))
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("resting query took %v, want < 1s", elapsed)
+	}
+	if got := up.dials.Load(); got != dialsBefore {
+		t.Fatalf("dials after rest = %d, want %d (no new dial)", got, dialsBefore)
 	}
 }
