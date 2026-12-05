@@ -1,6 +1,7 @@
 package killswitch
 
 import (
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -62,16 +63,27 @@ func TestBuildRulesetMixedFamilies(t *testing.T) {
 			t.Errorf("missing management-peer rule %q:\n%s", want, rs)
 		}
 	}
-	// Direct CIDRs split by family, one rule each.
+	// Direct CIDRs live in named interval sets, split by family, and
+	// the chain references the sets (one rule per family).
 	for _, want := range []string{
-		"ip daddr 10.0.0.0/8 accept",
-		"ip daddr 192.0.2.0/24 accept",
-		"ip6 daddr 2001:db8:1::/48 accept",
-		"ip6 daddr 2001:db8:2::/48 accept",
+		"set direct_v4 {",
+		"type ipv4_addr",
+		"elements = { 10.0.0.0/8, 192.0.2.0/24 }",
+		"ip daddr @direct_v4 accept",
+		"set direct_v6 {",
+		"type ipv6_addr",
+		"elements = { 2001:db8:1::/48, 2001:db8:2::/48 }",
+		"ip6 daddr @direct_v6 accept",
+		"flags interval",
+		"auto-merge",
 	} {
 		if !strings.Contains(rs, want) {
-			t.Errorf("missing direct rule %q:\n%s", want, rs)
+			t.Errorf("missing direct-set fragment %q:\n%s", want, rs)
 		}
+	}
+	// No per-CIDR direct rules any more.
+	if strings.Contains(rs, "ip daddr 10.0.0.0/8 accept") || strings.Contains(rs, "ip6 daddr 2001:db8:1::/48 accept") {
+		t.Errorf("Direct must be rendered as named sets, not one rule per CIDR:\n%s", rs)
 	}
 	// Port-22 rule is established-only now (Grok 11).
 	if !strings.Contains(rs, "tcp sport 22 ct state established accept") {
@@ -141,35 +153,125 @@ func TestBuildRulesetDirectBareIPAndMasking(t *testing.T) {
 		Kill: true,
 	}, nil)
 	for _, want := range []string{
-		"ip daddr 203.0.113.7/32 accept",
-		"ip6 daddr 2001:db8::1/128 accept",
-		"ip daddr 10.0.0.0/24 accept",
-		"ip daddr 10.1.0.0/24 accept",
+		"elements = { 10.0.0.0/24, 10.1.0.0/24, 203.0.113.7/32 }",
+		"elements = { 2001:db8::1/128 }",
+		"ip daddr @direct_v4 accept",
+		"ip6 daddr @direct_v6 accept",
 	} {
 		if !strings.Contains(rs, want) {
-			t.Errorf("missing direct rule %q:\n%s", want, rs)
+			t.Errorf("missing direct-set fragment %q:\n%s", want, rs)
 		}
 	}
 }
 
 func TestBuildRulesetOverlappingDirect(t *testing.T) {
-	// Overlapping prefixes must both be emitted as separate rules:
+	// Overlapping prefixes must both land in the named interval set:
 	// an anonymous set would reject the overlap and fail the whole
-	// transaction, so Direct is never rendered as a set.
+	// transaction, and one rule per CIDR does not scale — the named
+	// set with `flags interval` + `auto-merge` is the fix.
 	rs := mustRuleset(t, Params{
 		Direct: []string{"10.0.0.0/8", "10.1.0.0/16"},
 		Kill:   true,
 	}, nil)
 	for _, want := range []string{
-		"ip daddr 10.0.0.0/8 accept",
-		"ip daddr 10.1.0.0/16 accept",
+		"set direct_v4 {",
+		"flags interval",
+		"auto-merge",
+		"elements = { 10.0.0.0/8, 10.1.0.0/16 }",
+		"ip daddr @direct_v4 accept",
 	} {
 		if !strings.Contains(rs, want) {
-			t.Errorf("missing direct rule %q:\n%s", want, rs)
+			t.Errorf("missing direct-set fragment %q:\n%s", want, rs)
 		}
 	}
 	if strings.Contains(rs, "ip daddr {") {
 		t.Errorf("Direct must not be rendered as an anonymous set:\n%s", rs)
+	}
+}
+
+func TestBuildRulesetDirectDedupAndEmpty(t *testing.T) {
+	// The same CIDR twice (in different forms) appears once in the set.
+	rs := mustRuleset(t, Params{
+		Direct: []string{"10.0.0.0/8", "10.0.0.0/8", "10.0.0.5/8"},
+		Kill:   true,
+	}, nil)
+	if !strings.Contains(rs, "elements = { 10.0.0.0/8 }") {
+		t.Errorf("duplicate direct CIDRs must collapse to one element:\n%s", rs)
+	}
+	// No Direct list: no set and no @ rule.
+	rs = mustRuleset(t, Params{Kill: true}, nil)
+	if strings.Contains(rs, "set direct_") || strings.Contains(rs, "@direct_") {
+		t.Errorf("empty Direct list must not emit a set:\n%s", rs)
+	}
+	// v4-only Direct: no v6 set.
+	rs = mustRuleset(t, Params{Direct: []string{"10.0.0.0/8"}, Kill: true}, nil)
+	if strings.Contains(rs, "direct_v6") {
+		t.Errorf("v4-only Direct must not emit a v6 set:\n%s", rs)
+	}
+}
+
+// setElements extracts the element list of the (single) named set in
+// a ruleset, for the scale test below.
+func setElements(t *testing.T, rs string) []string {
+	t.Helper()
+	for _, line := range strings.Split(rs, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "elements = {") {
+			continue
+		}
+		inner := strings.TrimPrefix(line, "elements = { ")
+		inner = strings.TrimSuffix(inner, " }")
+		if inner == "" {
+			return nil
+		}
+		return strings.Split(inner, ", ")
+	}
+	t.Fatalf("no elements line in ruleset:\n%s", rs)
+	return nil
+}
+
+func TestBuildRulesetDirectLarge(t *testing.T) {
+	// A full-country-scale list: 8000 IPv4 CIDRs (with overlaps and
+	// duplicates) plus 500 IPv6 CIDRs must render as two named sets
+	// in one ruleset, with every element present exactly once.
+	var direct []string
+	for i := 0; i < 8000; i++ {
+		// 10.<i/256>.<i%256>.0/24 — 8000 distinct /24s, plus a
+		// covering /8 and duplicates to exercise overlap + dedup.
+		direct = append(direct, fmt.Sprintf("10.%d.%d.0/24", i/256, i%256))
+	}
+	direct = append(direct, "10.0.0.0/8", "10.0.0.0/8", "10.1.0.0/16")
+	for i := 0; i < 500; i++ {
+		direct = append(direct, fmt.Sprintf("2001:db8:%x::/48", i))
+	}
+	rs := mustRuleset(t, Params{Direct: direct, Kill: true}, nil)
+	if !strings.Contains(rs, "set direct_v4 {") || !strings.Contains(rs, "set direct_v6 {") {
+		t.Fatalf("large Direct list must render both named sets:\n%.500s", rs)
+	}
+	if !strings.Contains(rs, "ip daddr @direct_v4 accept") || !strings.Contains(rs, "ip6 daddr @direct_v6 accept") {
+		t.Fatalf("large Direct list must render both @ rules:\n%.500s", rs)
+	}
+	if !strings.Contains(rs, "counter drop") {
+		t.Fatalf("large ruleset must keep the final drop")
+	}
+	// Every element present exactly once: parse the v4 set (build a
+	// v4-only ruleset for an unambiguous elements line) and count.
+	v4only := append([]string{}, direct[:8003]...)
+	rs4 := mustRuleset(t, Params{Direct: v4only, Kill: true}, nil)
+	got := setElements(t, rs4)
+	// 8000 /24s + the covering /8 + the /16, duplicates collapsed.
+	if len(got) != 8002 {
+		t.Fatalf("direct_v4 elements = %d, want 8002 (8000 /24 + /8 + /16)", len(got))
+	}
+	seen := map[string]bool{}
+	for _, e := range got {
+		if seen[e] {
+			t.Fatalf("duplicate element %q in direct_v4 set", e)
+		}
+		seen[e] = true
+	}
+	if !seen["10.0.0.0/8"] || !seen["10.1.0.0/16"] || !seen["10.0.0.0/24"] || !seen["10.31.63.0/24"] {
+		t.Fatalf("direct_v4 set is missing expected elements (have %d)", len(got))
 	}
 }
 

@@ -37,6 +37,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -254,6 +255,50 @@ func Rearm(p Params, logger *log.Logger) error {
 	return nil
 }
 
+// directSets splits the Direct list into canonical, deduplicated,
+// sorted CIDR lists per family, for the named sets. parseDirect has
+// already validated every entry (Params.Validate), so an error here
+// is defensive only.
+func directSets(direct []string) (v4, v6 []string, err error) {
+	seen4 := map[string]bool{}
+	seen6 := map[string]bool{}
+	for _, d := range direct {
+		family, cidr, err := parseDirect(d)
+		if err != nil {
+			return nil, nil, fmt.Errorf("killswitch: direct %q: %w", d, err)
+		}
+		if family == "ip" {
+			if !seen4[cidr] {
+				seen4[cidr] = true
+				v4 = append(v4, cidr)
+			}
+		} else {
+			if !seen6[cidr] {
+				seen6[cidr] = true
+				v6 = append(v6, cidr)
+			}
+		}
+	}
+	sort.Strings(v4)
+	sort.Strings(v6)
+	return v4, v6, nil
+}
+
+// renderSet renders a named interval set. `flags interval` lets the
+// set hold prefixes; `auto-merge` makes overlapping or adjacent
+// elements merge on load instead of failing the transaction, so a
+// full country list (~8000 CIDRs, overlaps included) loads in one
+// transaction. An anonymous set rejects overlaps and fails the whole
+// transaction; one rule per CIDR does not scale to that size.
+func renderSet(sb *strings.Builder, name, typ string, elements []string) {
+	fmt.Fprintf(sb, "\tset %s {\n", name)
+	fmt.Fprintf(sb, "\t\ttype %s\n", typ)
+	sb.WriteString("\t\tflags interval\n")
+	sb.WriteString("\t\tauto-merge\n")
+	fmt.Fprintf(sb, "\t\telements = { %s }\n", strings.Join(elements, ", "))
+	sb.WriteString("\t}\n")
+}
+
 // buildRuleset renders the nft ruleset for p. mgmt is the management
 // peers list (passed in so tests can control it; production callers
 // pass ManagementPeers()). Every exception is split by address family:
@@ -268,8 +313,24 @@ func buildRuleset(p Params, mgmt []net.IP) (string, error) {
 	if sshPort == 0 {
 		sshPort = 22
 	}
+	var directV4, directV6 []string
+	if p.Kill {
+		var err error
+		directV4, directV6, err = directSets(p.Direct)
+		if err != nil {
+			return "", err
+		}
+	}
 	var sb strings.Builder
 	sb.WriteString("table inet " + tableName + " {\n")
+	// Named sets are defined at table level, before the chain that
+	// references them. A set is emitted only when it has elements.
+	if len(directV4) > 0 {
+		renderSet(&sb, "direct_v4", "ipv4_addr", directV4)
+	}
+	if len(directV6) > 0 {
+		renderSet(&sb, "direct_v6", "ipv6_addr", directV6)
+	}
 	if p.Kill {
 		sb.WriteString("\tchain filtering {\n")
 		sb.WriteString("\t\ttype filter hook output priority 0; policy accept;\n")
@@ -298,15 +359,13 @@ func buildRuleset(p Params, mgmt []net.IP) (string, error) {
 		if p.Interface != "" {
 			fmt.Fprintf(&sb, "\t\toifname \"%s\" accept\n", p.Interface)
 		}
-		// One rule per CIDR, split by family: an anonymous set
-		// rejects overlapping prefixes, so a set would fail the
-		// transaction on an overlapping direct list.
-		for _, d := range p.Direct {
-			family, cidr, err := parseDirect(d)
-			if err != nil {
-				return "", fmt.Errorf("killswitch: direct %q: %w", d, err)
-			}
-			fmt.Fprintf(&sb, "\t\t%s daddr %s accept\n", family, cidr)
+		// Direct destinations via the named interval sets (see
+		// renderSet): one rule per family, not one rule per CIDR.
+		if len(directV4) > 0 {
+			sb.WriteString("\t\tip daddr @direct_v4 accept\n")
+		}
+		if len(directV6) > 0 {
+			sb.WriteString("\t\tip6 daddr @direct_v6 accept\n")
 		}
 		sb.WriteString("\t\tcounter drop\n")
 		sb.WriteString("\t}\n")
