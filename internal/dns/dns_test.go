@@ -971,6 +971,321 @@ func TestSlowDialDoesNotRestResolver(t *testing.T) {
 	}
 }
 
+func TestTruncateCutsOnRRBoundary(t *testing.T) {
+	// A 40-record A answer (669 bytes) must truncate to whole RRs
+	// only: header + question (29 bytes) + 30 RRs of 16 bytes =
+	// 509 bytes, ANCOUNT=30, TC=1. Before the fix, truncate cut at
+	// byte 512 — mid-RR — producing a message no stub could parse.
+	q := buildQuery(t, 0x1234, "example.com")
+	resp := buildLongResponse(q, 40)
+	if len(resp) <= 512 {
+		t.Fatalf("test setup: len(resp) = %d, want > 512", len(resp))
+	}
+	out := truncate(resp, 0)
+	if len(out) > 512 {
+		t.Fatalf("len(out) = %d, want <= 512", len(out))
+	}
+	if out[2]&0x02 == 0 {
+		t.Fatalf("TC bit not set on truncated response")
+	}
+	if got := binary.BigEndian.Uint16(out[6:8]); got != 30 {
+		t.Fatalf("ANCOUNT = %d, want 30 (whole RRs that fit in 512)", got)
+	}
+	if got := binary.BigEndian.Uint16(out[8:10]); got != 0 {
+		t.Fatalf("NSCOUNT = %d, want 0", got)
+	}
+	if got := binary.BigEndian.Uint16(out[10:12]); got != 0 {
+		t.Fatalf("ARCOUNT = %d, want 0", got)
+	}
+	// The question section is untouched.
+	qEnd, _, _, err := parseQuestions(out)
+	if err != nil {
+		t.Fatalf("parseQuestions(truncated): %v (truncated message is not parseable)", err)
+	}
+	if !bytes.Equal(out[12:qEnd], resp[12:qEnd]) {
+		t.Fatalf("truncated question section differs from the original")
+	}
+	// Walking the kept RRs must end exactly at the end of the
+	// message: no partial RR survives.
+	off := qEnd
+	for i := 0; i < 30; i++ {
+		var err error
+		off, err = skipRR(out, off)
+		if err != nil {
+			t.Fatalf("skipRR %d: %v (kept RR %d is truncated)", i, err, i)
+		}
+	}
+	if off != len(out) {
+		t.Fatalf("RR walk ended at %d, want %d (message end)", off, len(out))
+	}
+}
+
+func TestTruncateRespectsEDNSLimit(t *testing.T) {
+	// A client advertising 600 bytes gets 35 whole RRs (29 + 35*16
+	// = 589), and a client advertising 4096 gets the whole answer.
+	q := buildQuery(t, 0x1234, "example.com")
+	resp := buildLongResponse(q, 40)
+	out := truncate(resp, 600)
+	if len(out) != 589 {
+		t.Fatalf("len(out) = %d, want 589 (29 + 35*16)", len(out))
+	}
+	if got := binary.BigEndian.Uint16(out[6:8]); got != 35 {
+		t.Fatalf("ANCOUNT = %d, want 35", got)
+	}
+	if out[2]&0x02 == 0 {
+		t.Fatalf("TC bit not set on truncated response")
+	}
+	if whole := truncate(resp, 4096); !bytes.Equal(whole, resp) {
+		t.Fatalf("EDNS 4096 response was truncated, want the whole answer")
+	}
+}
+
+func TestTruncateQuestionTooLongFallback(t *testing.T) {
+	// A question section larger than the limit cannot be trimmed by
+	// dropping RRs: the fallback is header + question with TC=1 and
+	// all counts zeroed — still a well-formed reply the client can
+	// retry over TCP. Two questions with 63-byte labels give qEnd =
+	// 534 > 512.
+	q := buildTwoLongQuestions(t, 0x1234)
+	resp := make([]byte, len(q))
+	copy(resp, q)
+	resp[2] = 0x81
+	resp[3] = 0x80
+	resp[6], resp[7] = 0x00, 0x01 // ANCOUNT=1
+	resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93, 184, 216, 34)
+	out := truncate(resp, 0)
+	if len(out) != 534 {
+		t.Fatalf("len(out) = %d, want 534 (header + question only)", len(out))
+	}
+	if out[2]&0x02 == 0 {
+		t.Fatalf("TC bit not set on question-too-long fallback")
+	}
+	for i, name := range []string{"ANCOUNT", "NSCOUNT", "ARCOUNT"} {
+		if got := binary.BigEndian.Uint16(out[6+i*2 : 8+i*2]); got != 0 {
+			t.Fatalf("%s = %d, want 0", name, got)
+		}
+	}
+	want := make([]byte, 534)
+	copy(want, resp[:534])
+	want[2] |= 0x02
+	want[6], want[7] = 0, 0
+	want[8], want[9] = 0, 0
+	want[10], want[11] = 0, 0
+	if !bytes.Equal(out, want) {
+		t.Fatalf("fallback is not header + question verbatim")
+	}
+}
+
+// buildLongResponse builds an A answer with n identical records
+// (93.184.216.34, TTL 60) for q. Each record is 16 bytes on the wire
+// (compression pointer + type/class/TTL/rdlen + 4-byte rdata).
+func buildLongResponse(q []byte, n int) []byte {
+	resp := buildResponse(q) // 1 RR, ANCOUNT=1
+	rr := resp[len(q):]
+	for i := 1; i < n; i++ {
+		resp = append(resp, rr...)
+	}
+	resp[6], resp[7] = byte(n>>8), byte(n)
+	return resp
+}
+
+// buildTwoLongQuestions builds a query with QDCOUNT=2 whose question
+// section is 534 bytes: two questions, each with four 63-byte labels
+// (257-byte name + 4-byte type/class = 261 bytes per question).
+func buildTwoLongQuestions(t *testing.T, id uint16) []byte {
+	t.Helper()
+	var pkt []byte
+	pkt = append(pkt, byte(id>>8), byte(id))
+	pkt = append(pkt, 0x01, 0x00) // RD
+	pkt = append(pkt, 0x00, 0x02) // QDCOUNT=2
+	pkt = append(pkt, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+	for qi := 0; qi < 2; qi++ {
+		for li := 0; li < 4; li++ {
+			pkt = append(pkt, 63)
+			for i := 0; i < 63; i++ {
+				pkt = append(pkt, 'a'+byte(qi))
+			}
+		}
+		pkt = append(pkt, 0x00)
+		pkt = append(pkt, 0x00, 0x01, 0x00, 0x01) // A IN
+	}
+	return pkt
+}
+
+func TestTCPQuery(t *testing.T) {
+	// TCP/53 on dns.listen: a query over TCP gets the full answer
+	// (40 RRs, 669 bytes) with TC clear — no UDP truncation on the
+	// TCP path — and a second query on the same connection works.
+	// The same server still truncates over UDP (TC=1, <= 512).
+	up := &fakeUpstream{handler: func(q []byte) []byte { return buildLongResponse(q, 40) }}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer s.Stop()
+
+	conn, err := net.Dial("tcp", s.tcpListener.Addr().String())
+	if err != nil {
+		t.Fatalf("TCP dial to dns.listen: %v (no TCP/53 listener?)", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetDeadline: %v", err)
+	}
+	queryTCP := func(id uint16, name string) []byte {
+		t.Helper()
+		q := buildQuery(t, id, name)
+		var hdr [2]byte
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(q)))
+		if _, err := conn.Write(hdr[:]); err != nil {
+			t.Fatalf("TCP write length: %v", err)
+		}
+		if _, err := conn.Write(q); err != nil {
+			t.Fatalf("TCP write query: %v", err)
+		}
+		// The response is framed the same way: 2-byte length
+		// prefix, then the message.
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			t.Fatalf("TCP read length: %v", err)
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		resp := make([]byte, n)
+		if _, err := io.ReadFull(conn, resp); err != nil {
+			t.Fatalf("TCP read response: %v", err)
+		}
+		return resp
+	}
+	resp := queryTCP(0x4321, "example.com")
+	if len(resp) != len(buildLongResponse(buildQuery(t, 0x4321, "example.com"), 40)) {
+		t.Fatalf("TCP response len = %d, want the full 669-byte answer (no UDP truncation)", len(resp))
+	}
+	if resp[2]&0x02 != 0 {
+		t.Fatalf("TC bit set on TCP response, want it clear")
+	}
+	if rcode(resp) != 0 {
+		t.Fatalf("TCP rcode = %d, want 0", rcode(resp))
+	}
+	if got := binary.BigEndian.Uint16(resp[0:2]); got != 0x4321 {
+		t.Fatalf("TCP TXID = 0x%04X, want 0x4321", got)
+	}
+	if got := binary.BigEndian.Uint16(resp[6:8]); got != 40 {
+		t.Fatalf("TCP ANCOUNT = %d, want 40 (whole answer)", got)
+	}
+	// A second query on the same connection: TCP is not one-shot.
+	resp2 := queryTCP(0x4322, "example.org")
+	if rcode(resp2) != 0 {
+		t.Fatalf("second TCP query: rcode = %d, want 0", rcode(resp2))
+	}
+	if got := binary.BigEndian.Uint16(resp2[0:2]); got != 0x4322 {
+		t.Fatalf("second TCP query: TXID = 0x%04X, want 0x4322", got)
+	}
+
+	// UDP on the same server still truncates the same answer. This
+	// is checked through handle directly (the exact bytes loop()
+	// would WriteToUDP): a UDP socket round-trip cannot run in this
+	// sandbox — loopback UDP replies are dropped by the environment
+	// (verified with a raw ListenPacket/Dial program, and the same
+	// failure reproduces on the pristine base commit), while TCP
+	// loopback above works.
+	q := buildQuery(t, 0x5555, "example.com")
+	uresp := s.handle(q)
+	if len(uresp) > 512 {
+		t.Fatalf("UDP response len = %d, want <= 512", len(uresp))
+	}
+	if uresp[2]&0x02 == 0 {
+		t.Fatalf("TC bit not set on truncated UDP response")
+	}
+	if got := binary.BigEndian.Uint16(uresp[6:8]); got != 30 {
+		t.Fatalf("UDP ANCOUNT = %d, want 30 (whole RRs that fit in 512)", got)
+	}
+}
+
+func TestLRUEviction(t *testing.T) {
+	// container/list LRU: touching an entry makes it most recently
+	// used, so the next eviction takes the least recently used key
+	// — not the oldest inserted (FIFO would evict k0 here).
+	s := newTestServer(nil, nil)
+	s.CacheSize = 3
+	keys := make([]string, 5)
+	for i := 0; i < 5; i++ {
+		q := buildQuery(t, 0x1234, fmt.Sprintf("lru%d.example.com", i))
+		_, key, _, err := parseQuestions(q)
+		if err != nil {
+			t.Fatalf("parseQuestions: %v", err)
+		}
+		keys[i] = key
+	}
+	for i := 0; i < 3; i++ {
+		s.cachePut(keys[i], []byte{byte(i)}, time.Minute)
+	}
+	// Touch k0: it becomes most recently used.
+	if _, ok := s.cacheGet(keys[0]); !ok {
+		t.Fatalf("k0 missing after put")
+	}
+	// Adding k3 must evict k1 (least recently used), not k0.
+	s.cachePut(keys[3], []byte{3}, time.Minute)
+	if _, ok := s.cacheGet(keys[1]); ok {
+		t.Fatalf("k1 still cached, want it evicted as least recently used")
+	}
+	for _, i := range []int{0, 2, 3} {
+		if _, ok := s.cacheGet(keys[i]); !ok {
+			t.Fatalf("k%d evicted, want it retained", i)
+		}
+	}
+	// Refreshing k2 in place moves it to the back: the next
+	// eviction must take k0, not k2.
+	s.cachePut(keys[2], []byte{22}, time.Minute)
+	s.cachePut(keys[4], []byte{4}, time.Minute)
+	if _, ok := s.cacheGet(keys[0]); ok {
+		t.Fatalf("k0 still cached, want it evicted as least recently used after k2 refresh")
+	}
+	if _, ok := s.cacheGet(keys[2]); !ok {
+		t.Fatalf("k2 evicted, want it retained after refresh")
+	}
+	if _, ok := s.cacheGet(keys[4]); !ok {
+		t.Fatalf("k4 missing after put")
+	}
+}
+
+func TestExpiredCacheDeleteDoesNotDropFreshEntry(t *testing.T) {
+	// Grok 10: cacheGet's expired-entry cleanup deleted by key
+	// without checking the map still held that entry. If a cachePut
+	// refreshed the key in between, the fresh entry was deleted
+	// (and the eviction order lost the key, so a later put that saw
+	// "exists" never re-queued it). Race the two paths and require
+	// the fresh entry to survive every iteration.
+	s := newTestServer(nil, nil)
+	s.CacheSize = 16
+	q := buildQuery(t, 0x1234, "race.example.com")
+	_, key, _, err := parseQuestions(q)
+	if err != nil {
+		t.Fatalf("parseQuestions: %v", err)
+	}
+	for i := 0; i < 500; i++ {
+		s.cachePut(key, []byte{1}, time.Millisecond)
+		time.Sleep(2 * time.Millisecond) // let it expire
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			s.cacheGet(key) // expired-entry cleanup path
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			s.cachePut(key, []byte{2}, time.Minute) // fresh entry
+		}()
+		close(start)
+		wg.Wait()
+		if _, ok := s.cacheGet(key); !ok {
+			t.Fatalf("iteration %d: fresh entry deleted by expired-entry cleanup", i)
+		}
+	}
+}
+
 func TestGenuineUpstreamTimeoutRestsResolver(t *testing.T) {
 	// A genuine upstream timeout — connection established, resolver
 	// never answers — must still rest the upstream after

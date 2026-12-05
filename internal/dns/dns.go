@@ -5,6 +5,7 @@
 package dns
 
 import (
+	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -121,10 +122,21 @@ type Server struct {
 
 	mu    sync.RWMutex
 	cache map[string]*entry
-	order []string // FIFO eviction order
-	conn  *net.UDPConn
-	done  chan struct{}
-	wg    sync.WaitGroup
+	// lru is the eviction order for cache, front = least recently
+	// used. Each entry carries its own list element (entry.elem) so
+	// eviction and expiry removal are O(1). The list holds cache
+	// keys; it is only touched under mu.
+	lru  *list.List
+	conn *net.UDPConn
+	// tcpListener is the TCP/53 listener on the same address as the
+	// UDP listener: a client that receives TC=1 must be able to
+	// retry over TCP. tcpConns tracks live accepted connections so
+	// Stop can close them and wait for their handlers to exit.
+	tcpListener net.Listener
+	tcpMu       sync.Mutex
+	tcpConns    map[net.Conn]struct{}
+	done        chan struct{}
+	wg          sync.WaitGroup
 
 	pendingMu sync.Mutex
 	pending   map[string]*pendingQuery
@@ -167,9 +179,10 @@ func (s *Server) count(f func(*Stats)) {
 type entry struct {
 	resp    []byte
 	expires time.Time
+	elem    *list.Element // position in s.lru (nil until cached)
 }
 
-// Start begins listening for UDP DNS queries.
+// Start begins listening for UDP and TCP DNS queries.
 func (s *Server) Start() error {
 	ua, err := net.ResolveUDPAddr("udp", s.Addr)
 	if err != nil {
@@ -179,13 +192,27 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
+	// TCP/53 on the same address: without it, a client that honors
+	// TC=1 has nowhere to retry. The listener shares s.handle with
+	// UDP (see serveTCPConn); only the framing differs (2-byte
+	// length prefix) and the TCP path never applies UDP truncation.
+	tl, err := net.Listen("tcp", s.Addr)
+	if err != nil {
+		c.Close()
+		return err
+	}
 	s.conn = c
+	s.tcpListener = tl
+	s.tcpConns = make(map[net.Conn]struct{})
 	s.cache = make(map[string]*entry)
+	s.lru = list.New()
 	s.pending = make(map[string]*pendingQuery)
 	s.resolvers = make(map[string]*resolverState)
 	s.done = make(chan struct{})
 	s.wg.Add(1)
 	go s.loop()
+	s.wg.Add(1)
+	go s.tcpLoop()
 	s.Log.Info("DNS listening", "addr", s.Addr, "upstreams", s.Upstreams)
 	return nil
 }
@@ -199,17 +226,92 @@ func (s *Server) ResolvePacket(pkt []byte) []byte {
 	return s.handle(pkt)
 }
 
-// Stop closes the listener and waits for in-flight queries to finish.
+// Stop closes the listeners and waits for in-flight queries to finish.
 func (s *Server) Stop() {
 	close(s.done)
 	if s.conn != nil {
 		s.conn.Close()
 	}
+	if s.tcpListener != nil {
+		s.tcpListener.Close()
+	}
+	// Close live TCP connections so their handlers exit instead of
+	// holding Stop (and wg.Wait) open on an idle client.
+	s.tcpMu.Lock()
+	for c := range s.tcpConns {
+		c.Close()
+	}
+	s.tcpMu.Unlock()
 	s.wg.Wait()
 	st := s.Stats()
 	s.Log.Info("DNS stopped", "queries", st.Queries, "cache_hits", st.CacheHits,
 		"upstream_failures", st.UpstreamFailures, "overloads", st.Overloads,
 		"timeouts", st.Timeouts, "servfail", st.ServFail, "cancelled", st.Cancelled)
+}
+
+// tcpLoop accepts TCP DNS connections. One connection serves many
+// queries in sequence (RFC 7766): each message is framed by a 2-byte
+// big-endian length prefix, and the response is written back with
+// the same framing.
+func (s *Server) tcpLoop() {
+	defer s.wg.Done()
+	for {
+		c, err := s.tcpListener.Accept()
+		if err != nil {
+			select {
+			case <-s.done:
+				return
+			default:
+				s.Log.Debug("DNS TCP accept error", "err", err)
+				continue
+			}
+		}
+		s.tcpMu.Lock()
+		s.tcpConns[c] = struct{}{}
+		s.tcpMu.Unlock()
+		s.wg.Add(1)
+		go s.serveTCPConn(c)
+	}
+}
+
+func (s *Server) serveTCPConn(c net.Conn) {
+	defer s.wg.Done()
+	defer func() {
+		s.tcpMu.Lock()
+		delete(s.tcpConns, c)
+		s.tcpMu.Unlock()
+		c.Close()
+	}()
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n < 12 || n > 65535 {
+			// Not a DNS message (shorter than the header, or over
+			// the length-prefix maximum): drop the connection
+			// rather than guessing at framing.
+			return
+		}
+		pkt := make([]byte, n)
+		if _, err := io.ReadFull(c, pkt); err != nil {
+			return
+		}
+		// TCP never applies UDP truncation: the whole answer goes
+		// back, however long, with TC clear.
+		resp := s.handlePacket(pkt, true)
+		if resp == nil {
+			continue
+		}
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(resp)))
+		if _, err := c.Write(hdr[:]); err != nil {
+			return
+		}
+		if _, err := c.Write(resp); err != nil {
+			return
+		}
+	}
 }
 
 func (s *Server) loop() {
@@ -240,6 +342,17 @@ func (s *Server) loop() {
 }
 
 func (s *Server) handle(pkt []byte) []byte {
+	return s.handlePacket(pkt, false)
+}
+
+// handlePacket resolves one query (cache + upstream over TCP) and
+// returns the raw response packet, or nil. overTCP selects the TCP
+// path: the response is returned whole, never UDP-truncated — the
+// 512-byte limit and the TC bit are UDP concepts (RFC 7766), and a
+// TCP client that just fell back after TC=1 must get the full
+// answer. The UDP path (loop, ResolvePacket) truncates to the
+// client's advertised size.
+func (s *Server) handlePacket(pkt []byte, overTCP bool) []byte {
 	if len(pkt) < 12 {
 		return nil
 	}
@@ -258,7 +371,7 @@ func (s *Server) handle(pkt []byte) []byte {
 		out[1] = pkt[1]
 		restoreQuestionCase(out, pkt, qEnd)
 		s.Log.Debug("DNS cache hit", "q", questionSummary(pkt))
-		return truncate(out, ednsSize)
+		return s.maybeTruncate(out, ednsSize, overTCP)
 	}
 	s.count(func(st *Stats) { st.Queries++ })
 	// One deadline per query, covering queueing, coalescing and all
@@ -315,6 +428,15 @@ func (s *Server) handle(pkt []byte) []byte {
 	restoreQuestionCase(out, pkt, qEnd)
 	if ttl := minTTL(out); ttl > 0 {
 		s.cachePut(key, resp, ttl)
+	}
+	return s.maybeTruncate(out, ednsSize, overTCP)
+}
+
+// maybeTruncate applies the UDP size limit, except on the TCP path
+// where the full response is returned untouched.
+func (s *Server) maybeTruncate(out []byte, ednsSize int, overTCP bool) []byte {
+	if overTCP {
+		return out
 	}
 	return truncate(out, ednsSize)
 }
@@ -755,13 +877,39 @@ func (s *Server) cacheGet(key string) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	if time.Now().After(e.expires) {
-		s.mu.Lock()
-		delete(s.cache, key)
-		s.order = removeFromOrder(s.order, key)
-		s.mu.Unlock()
+	// From here on, never touch e without holding the write lock
+	// and re-validating that the map still holds it: a concurrent
+	// cachePut refreshes an entry in place (same pointer, new
+	// expiry and response), so reading e.expires or e.resp
+	// unlocked would race that write.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.cache[key]
+	if !ok {
 		return nil, false
 	}
+	if cur != e {
+		// Replaced since the read above (evicted and re-put):
+		// serve the current entry if it is still fresh. A stale
+		// current entry is left for the next lookup to clean up.
+		if time.Now().After(cur.expires) {
+			return nil, false
+		}
+		s.lru.MoveToBack(cur.elem)
+		return cur.resp, true
+	}
+	if time.Now().After(e.expires) {
+		// Expired, and the map still holds this exact entry
+		// (Grok 10): only now is it safe to delete. A cachePut
+		// that refreshed the key in between either refreshed
+		// this entry in place — in which case the expiry check
+		// above already sees the fresh deadline — or replaced
+		// it, in which case cur != e above.
+		delete(s.cache, key)
+		s.lruRemove(e)
+		return nil, false
+	}
+	s.lru.MoveToBack(e.elem)
 	return e.resp, true
 }
 
@@ -773,24 +921,48 @@ func (s *Server) cachePut(key string, resp []byte, ttl time.Duration) {
 	copy(cp, resp)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.cache[key]; !exists {
-		for len(s.cache) >= s.CacheSize {
-			oldest := s.order[0]
-			s.order = s.order[1:]
-			delete(s.cache, oldest)
-		}
-		s.order = append(s.order, key)
+	s.lruInitLocked()
+	if e, exists := s.cache[key]; exists {
+		// Refresh in place: same entry, same list element, moved
+		// to the back as most recently used.
+		e.resp = cp
+		e.expires = time.Now().Add(ttl)
+		s.lru.MoveToBack(e.elem)
+		return
 	}
-	s.cache[key] = &entry{resp: cp, expires: time.Now().Add(ttl)}
+	// Evict least recently used entries from the front until there
+	// is room. Each eviction is O(1): the front element carries
+	// its key.
+	for len(s.cache) >= s.CacheSize {
+		front := s.lru.Front()
+		if front == nil {
+			break // defensive: map and list out of sync
+		}
+		s.lru.Remove(front)
+		delete(s.cache, front.Value.(string))
+	}
+	e := &entry{resp: cp, expires: time.Now().Add(ttl)}
+	e.elem = s.lru.PushBack(key)
+	s.cache[key] = e
 }
 
-func removeFromOrder(order []string, key string) []string {
-	for i, k := range order {
-		if k == key {
-			return append(order[:i], order[i+1:]...)
-		}
+// lruInitLocked creates the eviction list on first use. Servers built
+// by Start get one there; servers built directly (tests, TUN mode
+// stubs) get one lazily so cachePut/cacheGet never touch a nil list.
+func (s *Server) lruInitLocked() {
+	if s.lru == nil {
+		s.lru = list.New()
 	}
-	return order
+}
+
+// lruRemove drops e's element from the eviction list, if present.
+// Callers hold s.mu and have already verified e is the cached entry.
+func (s *Server) lruRemove(e *entry) {
+	s.lruInitLocked()
+	if e.elem != nil {
+		s.lru.Remove(e.elem)
+		e.elem = nil
+	}
 }
 
 // restoreQuestionCase overwrites the question section of resp with
@@ -806,7 +978,17 @@ func restoreQuestionCase(resp, pkt []byte, qEnd int) {
 }
 
 // truncate limits a response to the client's advertised UDP size,
-// setting the TC bit when truncation happens.
+// cutting only on RR boundaries so the result stays a parseable DNS
+// message: header + question + whole RRs that fit, TC=1, and the
+// section counts rewritten to what was actually kept. The walk stops
+// at the first RR that would overflow the limit (or is malformed);
+// later RRs are dropped even if a smaller one would fit, matching
+// how truncating resolvers behave. If even the question section does
+// not fit the limit, the fallback is header + question with TC=1
+// and all counts zeroed — the client still gets a well-formed reply
+// it can retry over TCP. A message whose question section cannot be
+// walked at all is malformed; it falls back to a plain byte cut so
+// truncate never indexes past the buffer.
 func truncate(resp []byte, ednsSize int) []byte {
 	limit := 512
 	if ednsSize > 512 {
@@ -814,6 +996,69 @@ func truncate(resp []byte, ednsSize int) []byte {
 	}
 	if len(resp) <= limit {
 		return resp
+	}
+	if len(resp) < 12 {
+		return resp
+	}
+	// Find the end of the question section without trusting the rest
+	// of the message: only the header counts and the question walk
+	// are needed.
+	qd := int(binary.BigEndian.Uint16(resp[4:6]))
+	off := 12
+	for i := 0; i < qd; i++ {
+		var err error
+		off, err = skipName(resp, off)
+		if err != nil || off+4 > len(resp) {
+			return byteCut(resp, limit)
+		}
+		off += 4
+	}
+	qEnd := off
+	if qEnd > limit {
+		out := make([]byte, qEnd)
+		copy(out, resp[:qEnd])
+		out[2] |= 0x02 // TC bit
+		out[6], out[7] = 0, 0
+		out[8], out[9] = 0, 0
+		out[10], out[11] = 0, 0
+		return out
+	}
+	out := make([]byte, 0, limit)
+	out = append(out, resp[:qEnd]...)
+	off = qEnd
+	// Section counts, in header order: answer, authority,
+	// additional. counts[i] is rewritten below to what was kept.
+	counts := [3]int{
+		int(binary.BigEndian.Uint16(resp[6:8])),
+		int(binary.BigEndian.Uint16(resp[8:10])),
+		int(binary.BigEndian.Uint16(resp[10:12])),
+	}
+	kept := [3]int{}
+walk:
+	for i := 0; i < 3; i++ {
+		for j := 0; j < counts[i]; j++ {
+			end, err := skipRR(resp, off)
+			if err != nil || end > limit {
+				break walk
+			}
+			out = append(out, resp[off:end]...)
+			kept[i]++
+			off = end
+		}
+	}
+	for i := 0; i < 3; i++ {
+		binary.BigEndian.PutUint16(out[6+i*2:8+i*2], uint16(kept[i]))
+	}
+	out[2] |= 0x02 // TC bit
+	return out
+}
+
+// byteCut is truncate's fallback for a message too malformed to walk:
+// the first limit bytes with TC set. It can cut mid-RR, but there is
+// no RR boundary to cut on in a message that cannot be parsed.
+func byteCut(resp []byte, limit int) []byte {
+	if limit > len(resp) {
+		limit = len(resp)
 	}
 	out := make([]byte, limit)
 	copy(out, resp[:limit])
