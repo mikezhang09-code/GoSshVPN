@@ -99,7 +99,7 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	// 2. Clean up stale artefacts from a crashed run. The filter table
 	// is already armed, so restoring the normal default route here
 	// cannot leak.
-	tun.CleanupAll(cfg.Tun.Interface)
+	tun.CleanupAll(cfg.Tun.Interface, cfg.Profile)
 	// 3. Install routing, then re-arm with the final parameters.
 	if err := dev.Setup(cfg.Tun.Address, cfg.Tun.MTU, cfg.SSH.Host, router.CIDRs(), mgmt); err != nil {
 		// Fail closed: close the device (kernel deletes tun0 and its

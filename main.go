@@ -34,6 +34,7 @@ import (
 	"sshvpn/internal/killswitch"
 	"sshvpn/internal/log"
 	"sshvpn/internal/pool"
+	"sshvpn/internal/proc"
 	"sshvpn/internal/socks5"
 	"sshvpn/internal/split"
 	"sshvpn/internal/tun"
@@ -287,17 +288,24 @@ func cmdCleanup(args []string) {
 	// Never remove the nft table or restore routes under a live owner:
 	// the pidfile may be stale/missing while the process still runs.
 	// The state file records the owner pid for exactly this check.
-	if alive, ownerPID := tun.StateOwnerAlive(); alive {
+	if alive, ownerPID := tun.StateOwnerAlive(cfg.Profile); alive {
 		fmt.Fprintf(os.Stderr, "refusing cleanup: TUN run owned by live pid %d; stop sshvpn first\n", ownerPID)
 		os.Exit(1)
 	}
-	tun.CleanupAll(cfg.Tun.Interface)
+	tun.CleanupAll(cfg.Tun.Interface, cfg.Profile)
 	killswitch.Disarm()
 	_ = os.Remove(cfg.PIDFile)
 	fmt.Println("stale TUN/nft artefacts removed")
 }
 
-// readPID returns the pid from a pidfile and whether that process is alive.
+// readPID returns the pid from a pidfile and whether that process is
+// a live sshvpn instance. The pid is verified against
+// /proc/<pid>/cmdline (proc.IsSSHVPNProcess), so a pidfile left by a
+// crashed run cannot block `up` (or stop cleanup) once the pid has
+// been reused by an unrelated process — and a zombie sshvpn, whose
+// cmdline reads empty, does not count as alive either. The pid is
+// still returned when it is not alive, so callers can report which
+// pid the stale file named.
 func readPID(path string) (int, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -307,7 +315,10 @@ func readPID(path string) (int, bool) {
 	if err != nil || pid <= 0 {
 		return 0, false
 	}
-	return pid, syscall.Kill(pid, 0) == nil
+	if !proc.Alive(pid) || !proc.IsSSHVPNProcess(pid) {
+		return pid, false
+	}
+	return pid, true
 }
 
 func writePID(path string, pid int) error {
