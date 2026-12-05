@@ -26,15 +26,23 @@ import (
 
 // Mode is a running TUN mode instance.
 type Mode struct {
-	cfg         *config.Config
-	pool        *pool.Pool
-	dns         *dns.Server
-	router      *split.Router
-	log         *log.Logger
-	dev         *tun.Device
-	stack       *tcpip.Stack
-	relay       *udpgw.Client
-	writeMu     sync.Mutex
+	cfg     *config.Config
+	pool    *pool.Pool
+	dns     *dns.Server
+	router  *split.Router
+	log     *log.Logger
+	dev     *tun.Device
+	stack   *tcpip.Stack
+	relay   *udpgw.Client
+	writeMu sync.Mutex
+	// dnsSem bounds in-flight async DNS resolutions to the same cap
+	// the DNS server applies to outstanding questions
+	// (dns.MaxOutstanding). Beyond it a query is dropped instead of
+	// queueing unboundedly; the stub resolver retries.
+	dnsSem chan struct{}
+	// writeFn, when set, replaces the TUN device write (tests).
+	// Production code leaves it nil and writeTun uses m.dev.
+	writeFn     func([]byte)
 	stopCh      chan struct{}
 	watchCtx    context.Context
 	watchCancel context.CancelFunc
@@ -70,7 +78,7 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 		return nil, err
 	}
 	dev.SetOwner(os.Getpid(), cfg.Profile, cfg.Tun.KillSwitch)
-	m := &Mode{cfg: cfg, pool: p, dns: ds, router: router, log: logger, dev: dev, stopCh: make(chan struct{})}
+	m := &Mode{cfg: cfg, pool: p, dns: ds, router: router, log: logger, dev: dev, stopCh: make(chan struct{}), dnsSem: make(chan struct{}, dns.MaxOutstanding)}
 
 	// 1. Arm the kill switch before touching any route.
 	mgmt := killswitch.ManagementPeers()
@@ -219,6 +227,10 @@ func ips(list []net.IP) []string {
 func (m *Mode) writeTun(pkt []byte) {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+	if m.writeFn != nil {
+		m.writeFn(pkt)
+		return
+	}
 	_, _ = m.dev.Write(pkt)
 }
 
@@ -304,12 +316,27 @@ func (m *Mode) handleUDP(ip *tcpip.IPv4Header, dgram []byte) {
 		return
 	}
 	if uh.DstPort == 53 {
-		resp := m.dns.ResolvePacket(payload)
-		if resp == nil {
+		// Resolve off the read loop: ResolvePacket can block up to
+		// the 5s query deadline on a stalled upstream, and the
+		// single readLoop goroutine must keep dispatching TCP/ACKs
+		// meanwhile. Each resolution runs on a semaphore-guarded
+		// goroutine and writes its reply back via writeTun; replies
+		// are self-contained, so out-of-order completion across
+		// queries is fine. When the pool is full the query is
+		// dropped (the stub resolver retries) rather than stalling
+		// the loop or spawning unbounded goroutines.
+		select {
+		case m.dnsSem <- struct{}{}:
+		default:
+			m.log.Debug("TUN dropping DNS query (async resolution pool full)")
 			return
 		}
-		reply := tcpip.BuildUDP(ip.Dst, ip.Src, 53, uh.SrcPort, resp)
-		m.writeTun(tcpip.BuildIPv4(ip.Dst, ip.Src, 17, 0, reply))
+		// wg.Add here is safe against Stop's wg.Wait: only the
+		// readLoop goroutine spawns these workers, and its own Done
+		// is ordered after all its Adds, so the counter cannot
+		// reach zero while a spawn is still possible.
+		m.wg.Add(1)
+		go m.resolveDNS(ip, uh, payload)
 		return
 	}
 	if m.relay == nil {
@@ -324,6 +351,20 @@ func (m *Mode) handleUDP(ip *tcpip.IPv4Header, dgram []byte) {
 	if err := m.relay.Send(key, payload); err != nil {
 		m.log.Debug("udpgw send failed", "err", err)
 	}
+}
+
+// resolveDNS resolves one TUN DNS query off the read loop and writes
+// the reply back to the TUN device. ip/uh/payload reference the
+// per-read packet copy, which this goroutine retains until it returns.
+func (m *Mode) resolveDNS(ip *tcpip.IPv4Header, uh *tcpip.UDPHeader, payload []byte) {
+	defer m.wg.Done()
+	defer func() { <-m.dnsSem }()
+	resp := m.dns.ResolvePacket(payload)
+	if resp == nil {
+		return
+	}
+	reply := tcpip.BuildUDP(ip.Dst, ip.Src, 53, uh.SrcPort, resp)
+	m.writeTun(tcpip.BuildIPv4(ip.Dst, ip.Src, 17, 0, reply))
 }
 
 // onUDPResponse writes a relayed UDP response back to the TUN device.

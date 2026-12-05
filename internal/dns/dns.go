@@ -27,8 +27,12 @@ type DialFunc func(ctx context.Context, network, address string) (net.Conn, erro
 // forwarder so a flood or a dead upstream cannot wedge it: without
 // bounds, silent drops make clients retry from new source ports, and
 // each retry is a new upstream session.
+//
+// MaxOutstanding is exported because TUN mode's async DNS pool
+// (internal/tunmode) bounds its in-flight resolutions to the same
+// number: a query TUN mode accepts must have a slot here too.
 const (
-	maxOutstanding      = 256             // outstanding distinct questions
+	MaxOutstanding      = 256             // outstanding distinct questions
 	maxWaiters          = 32              // waiters coalesced onto one question
 	maxConnsPerResolver = 2               // reused TCP connections per upstream
 	maxTotalConns       = 6               // reused TCP connections in total
@@ -312,7 +316,7 @@ func (s *Server) forward(ctx context.Context, pkt []byte, key string) ([]byte, e
 			return nil, ctx.Err(), failCancelled
 		}
 	}
-	if len(s.pending) >= maxOutstanding {
+	if len(s.pending) >= MaxOutstanding {
 		s.pendingMu.Unlock()
 		return nil, fmt.Errorf("too many outstanding questions"), failOverloaded
 	}
