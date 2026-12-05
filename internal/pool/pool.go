@@ -41,6 +41,36 @@ const killGrace = 2 * time.Second
 // the same generation rule as checkOne's stale-probe ignore.
 var errRelaunchedDuringDial = errors.New("relaunched during dial")
 
+// sshSysProcAttr is the process setup for every ssh child:
+//
+//   - Setpgid puts the child in its own process group, so graceful
+//     stop can signal the whole group (signalChildGroup) instead of
+//     just the ssh process — any helper ssh spawns dies with it.
+//   - Pdeathsig SIGKILL makes the kernel kill the child the moment
+//     its parent (sshvpn) dies, even on SIGKILL/crash, so no
+//     orphaned ssh -D is left holding the SOCKS port.
+//
+// Go's forkExec applies Pdeathsig in the child after fork and before
+// exec, and self-signals if the parent already died in between, so
+// no LockOSThread launcher helper is needed for the fork→prctl race
+// (Go 1.25 syscall/exec_linux.go). The setting survives exec (ssh is
+// not setuid), and a plain `ssh -N -D` spawns no children of its
+// own, so the direct child is the one that needs it.
+func sshSysProcAttr() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+}
+
+// signalChildGroup signals the ssh child's process group. The child
+// is its own group leader (Setpgid in launch), so -pid reaches the
+// child and anything it spawned. A missing group (already gone)
+// fails harmlessly with ESRCH and is ignored.
+func signalChildGroup(cmd *exec.Cmd, sig syscall.Signal) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, sig)
+}
+
 // Pool is a set of supervised SSH tunnels to one host.
 type Pool struct {
 	cfg     config.SSHConfig
@@ -174,7 +204,10 @@ func (p *Pool) Stop() {
 	for _, t := range p.tunnels {
 		t.mu.Lock()
 		if t.cmd != nil && t.cmd.Process != nil {
-			_ = t.cmd.Process.Signal(syscall.SIGTERM)
+			// Group signal: the child is its own group leader
+			// (Setpgid in launch), so this also reaches any
+			// helper the ssh process spawned.
+			signalChildGroup(t.cmd, syscall.SIGTERM)
 		}
 		t.mu.Unlock()
 	}
@@ -189,7 +222,7 @@ func (p *Pool) Stop() {
 		for _, t := range p.tunnels {
 			t.mu.Lock()
 			if t.cmd != nil && t.cmd.Process != nil {
-				_ = t.cmd.Process.Kill()
+				signalChildGroup(t.cmd, syscall.SIGKILL)
 			}
 			t.mu.Unlock()
 		}
@@ -305,6 +338,9 @@ func (p *Pool) launch(t *tunnel) (chan error, error) {
 		fmt.Sprintf("%s@%s", p.cfg.User, p.cfg.Host),
 	}
 	cmd := exec.Command("ssh", args...)
+	// Own process group + parent-death SIGKILL (see sshSysProcAttr):
+	// a crash of sshvpn must not leave this ssh -D behind.
+	cmd.SysProcAttr = sshSysProcAttr()
 	t.mu.Lock()
 	t.stderr.Reset()
 	cmd.Stderr = &t.stderr
@@ -339,20 +375,22 @@ func (p *Pool) launch(t *tunnel) (chan error, error) {
 
 // killChild terminates a still-running ssh child and drains waitCh
 // so the process is reaped before the caller returns. SIGTERM
-// first, SIGKILL after a short grace. It never kills a child that
-// already exited: Signal/Kill on a finished process fail
-// harmlessly, and the buffered waitCh already holds its exit
-// error, so the drain returns at once. Callers must not use waitCh
-// afterwards — it has been consumed here.
+// first (to the whole process group: the child is its own group
+// leader, so helpers it spawned die too), SIGKILL after a short
+// grace. It never kills a child that already exited: group signals
+// on a finished process fail harmlessly with ESRCH, and the
+// buffered waitCh already holds its exit error, so the drain
+// returns at once. Callers must not use waitCh afterwards — it has
+// been consumed here.
 func killChild(cmd *exec.Cmd, waitCh chan error) {
 	if cmd.Process == nil {
 		return
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	signalChildGroup(cmd, syscall.SIGTERM)
 	select {
 	case <-waitCh:
 	case <-time.After(killGrace):
-		_ = cmd.Process.Kill()
+		signalChildGroup(cmd, syscall.SIGKILL)
 		<-waitCh
 	}
 }

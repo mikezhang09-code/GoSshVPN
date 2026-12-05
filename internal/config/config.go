@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 )
 
 // Config is the whole sshvpn configuration.
@@ -100,6 +101,44 @@ type UDPConfig struct {
 	UdpgwAddr string `json:"udpgw_addr"`
 }
 
+// SanitizeProfile maps a profile name to a safe filename fragment:
+// letters, digits, "-" and "_" pass through, anything else becomes
+// "-". The result is capped at 64 characters and never empty, so a
+// hostile or accidental profile ("../../etc") cannot escape the
+// intended filename.
+func SanitizeProfile(profile string) string {
+	var b strings.Builder
+	for _, r := range profile {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if s == "" {
+		return "default"
+	}
+	return s
+}
+
+// DefaultPIDFile returns the pidfile name for a profile when the
+// config does not set pid_file explicitly: the default profile
+// keeps the historical "sshvpn.pid", any other profile gets its own
+// file so two instances cannot mistake each other's pidfile (or
+// kill each other's process on `down`). An explicitly configured
+// pid_file is always honoured as-is.
+func DefaultPIDFile(profile string) string {
+	if profile == "" {
+		return "sshvpn.pid"
+	}
+	return "sshvpn-" + SanitizeProfile(profile) + ".pid"
+}
+
 // Load reads and validates a JSON config file, applying defaults.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
@@ -169,7 +208,7 @@ func Load(path string) (*Config, error) {
 		c.LogLevel = "info"
 	}
 	if c.PIDFile == "" {
-		c.PIDFile = "sshvpn.pid"
+		c.PIDFile = DefaultPIDFile(c.Profile)
 	}
 	if c.SSH.Host == "" {
 		return nil, fmt.Errorf("ssh.host is required")

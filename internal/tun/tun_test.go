@@ -1,10 +1,13 @@
 package tun
 
 import (
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"sshvpn/internal/log"
 )
@@ -344,5 +347,121 @@ func TestShouldFire(t *testing.T) {
 				t.Fatalf("shouldFire = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestGatewayStateFileForProfile(t *testing.T) {
+	cases := []struct {
+		profile string
+		want    string
+	}{
+		{"", "/run/sshvpn-tun-gateway"},
+		{"seoul", "/run/sshvpn-seoul-tun-gateway"},
+		{"seoul-tun", "/run/sshvpn-seoul-tun-tun-gateway"},
+		{"a/b", "/run/sshvpn-a-b-tun-gateway"},
+		{"../etc", "/run/sshvpn-etc-tun-gateway"},
+	}
+	for _, tc := range cases {
+		if got := GatewayStateFile(tc.profile); got != tc.want {
+			t.Errorf("GatewayStateFile(%q) = %q, want %q", tc.profile, got, tc.want)
+		}
+	}
+}
+
+func TestSetOwnerStateFile(t *testing.T) {
+	d := &Device{}
+	d.SetOwner(1234, "seoul", true)
+	if d.stateFile != "/run/sshvpn-seoul-tun-gateway" {
+		t.Fatalf("stateFile = %q, want /run/sshvpn-seoul-tun-gateway", d.stateFile)
+	}
+	if d.stateFileOrDefault() != "/run/sshvpn-seoul-tun-gateway" {
+		t.Fatalf("stateFileOrDefault = %q", d.stateFileOrDefault())
+	}
+	// Empty profile keeps the historical path.
+	d2 := &Device{}
+	d2.SetOwner(1234, "", true)
+	if d2.stateFile != "/run/sshvpn-tun-gateway" {
+		t.Fatalf("stateFile = %q, want /run/sshvpn-tun-gateway", d2.stateFile)
+	}
+	// No SetOwner at all: the fallback is the historical path.
+	d3 := &Device{}
+	if d3.stateFileOrDefault() != "/run/sshvpn-tun-gateway" {
+		t.Fatalf("stateFileOrDefault = %q", d3.stateFileOrDefault())
+	}
+}
+
+// writeOwnerState writes a minimal state file naming ownerPID.
+func writeOwnerState(t *testing.T, pid int) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "state")
+	content := fmt.Sprintf("192.168.1.1\n# owner_pid=%d\n# profile=test\n", pid)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestStateOwnerAliveAt(t *testing.T) {
+	// Missing file: no owner.
+	if alive, pid := stateOwnerAliveAt(filepath.Join(t.TempDir(), "missing")); alive || pid != 0 {
+		t.Fatalf("stateOwnerAliveAt(missing) = (%v, %d), want (false, 0)", alive, pid)
+	}
+
+	// State file with no owner pid: no owner.
+	path := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(path, []byte("192.168.1.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if alive, pid := stateOwnerAliveAt(path); alive || pid != 0 {
+		t.Fatalf("stateOwnerAliveAt(no owner) = (%v, %d), want (false, 0)", alive, pid)
+	}
+
+	// Owner pid is a live but unrelated process (sleep): the pid
+	// alone must not count — this is the PID-reuse guard. Without
+	// the cmdline check this case returns true.
+	sleep := exec.Command("sleep", "60")
+	if err := sleep.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() { _ = sleep.Process.Kill() }()
+	path = writeOwnerState(t, sleep.Process.Pid)
+	if alive, pid := stateOwnerAliveAt(path); alive {
+		t.Fatalf("stateOwnerAliveAt(sleep owner %d) = true, want false", pid)
+	}
+
+	// Owner pid is dead: not alive.
+	done := exec.Command("true")
+	if err := done.Run(); err != nil {
+		t.Fatalf("run true: %v", err)
+	}
+	path = writeOwnerState(t, done.Process.Pid)
+	if alive, pid := stateOwnerAliveAt(path); alive {
+		t.Fatalf("stateOwnerAliveAt(dead owner %d) = true, want false", pid)
+	}
+
+	// Owner pid really is an sshvpn process: alive. bash exec -a
+	// runs sleep with argv[0] "sshvpn".
+	svpn := exec.Command("bash", "-c", "exec -a sshvpn sleep 300")
+	if err := svpn.Start(); err != nil {
+		t.Fatalf("start sshvpn sleeper: %v", err)
+	}
+	defer func() { _ = svpn.Process.Kill() }()
+	// Wait until the exec has happened: bash starts with its own
+	// cmdline ("bash -c ...") and only becomes "sshvpn" once it
+	// execs into sleep, so a merely non-empty cmdline is not
+	// enough.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", svpn.Process.Pid)); err == nil && len(b) > 7 && string(b[:7]) == "sshvpn\x00" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sshvpn sleeper pid %d never got a cmdline", svpn.Process.Pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	path = writeOwnerState(t, svpn.Process.Pid)
+	if alive, pid := stateOwnerAliveAt(path); !alive || pid != svpn.Process.Pid {
+		t.Fatalf("stateOwnerAliveAt(sshvpn owner) = (%v, %d), want (true, %d)", alive, pid, svpn.Process.Pid)
 	}
 }

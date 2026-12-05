@@ -34,7 +34,9 @@ import (
 	"time"
 	"unsafe"
 
+	"sshvpn/internal/config"
 	"sshvpn/internal/log"
+	"sshvpn/internal/proc"
 )
 
 const (
@@ -45,7 +47,23 @@ const (
 
 // gatewayStateFile records the pre-TUN default gateway so a crashed run
 // can restore it. Written on Setup, removed on clean Teardown.
+//
+// The path is per profile (GatewayStateFile): the default profile
+// keeps the historical /run/sshvpn-tun-gateway, any other profile
+// gets /run/sshvpn-<profile>-tun-gateway, so two instances (or two
+// netns runs) cannot overwrite or restore each other's gateway.
 const gatewayStateFile = "/run/sshvpn-tun-gateway"
+
+// GatewayStateFile returns the gateway state file path for profile.
+// An empty profile keeps the historical unparameterized path, so
+// profile-less configs keep reading state files written by older
+// versions.
+func GatewayStateFile(profile string) string {
+	if profile == "" {
+		return gatewayStateFile
+	}
+	return "/run/sshvpn-" + config.SanitizeProfile(profile) + "-tun-gateway"
+}
 
 // errDeviceClosed is returned by Read after Close.
 var errDeviceClosed = errors.New("tun device closed")
@@ -78,6 +96,11 @@ type Device struct {
 	ownerPID     int
 	ownerProfile string
 	ownerKill    bool
+	// stateFile is the per-profile gateway state file path, derived
+	// from the profile in SetOwner. Empty until SetOwner runs, in
+	// which case stateFileOrDefault falls back to the historical
+	// unparameterized path.
+	stateFile string
 }
 
 // SetOwner records who owns this TUN run (process id, profile name, and
@@ -87,6 +110,17 @@ func (d *Device) SetOwner(pid int, profile string, killSwitch bool) {
 	d.ownerPID = pid
 	d.ownerProfile = profile
 	d.ownerKill = killSwitch
+	d.stateFile = GatewayStateFile(profile)
+}
+
+// stateFileOrDefault returns the state file path for this device,
+// falling back to the historical unparameterized path when SetOwner
+// was never called.
+func (d *Device) stateFileOrDefault() string {
+	if d.stateFile != "" {
+		return d.stateFile
+	}
+	return gatewayStateFile
 }
 
 // State describes a previous TUN run as recorded in the state file.
@@ -100,13 +134,13 @@ type State struct {
 	Started    string
 }
 
-// ReadState parses the gateway state file. ok is false when the file
-// does not exist, is unreadable, or has no gateway line. A gateway
+// ReadState parses the gateway state file for profile. ok is false when
+// the file does not exist, is unreadable, or has no gateway line. A gateway
 // line of "none" means the pre-TUN default route had no gateway
 // (point-to-point/interface route); Gateway is then nil but ok is
 // still true, and the interface is in State.Iface.
-func ReadState() (State, bool) {
-	return readStateFile(gatewayStateFile)
+func ReadState(profile string) (State, bool) {
+	return readStateFile(GatewayStateFile(profile))
 }
 
 // readStateFile parses a gateway state file at path. Split out from
@@ -165,29 +199,40 @@ func readStateFile(path string) (State, bool) {
 	return st, true
 }
 
-// StateOwnerAlive reports whether the state file names an owner process
-// that is still running. A live owner means the nft table and routes
-// belong to a running instance and must not be removed by cleanup.
-func StateOwnerAlive() (bool, int) {
-	st, ok := ReadState()
+// StateOwnerAlive reports whether the state file for profile names an
+// owner process that is still running. A live owner means the nft
+// table and routes belong to a running instance and must not be
+// removed by cleanup. The owner pid is verified against
+// /proc/<pid>/cmdline (proc.IsSSHVPNProcess), so a pid reused by an
+// unrelated process after a crash/reboot cannot block cleanup — and
+// a zombie owner, whose cmdline reads empty, does not count as alive.
+func StateOwnerAlive(profile string) (bool, int) {
+	return stateOwnerAliveAt(GatewayStateFile(profile))
+}
+
+// stateOwnerAliveAt is StateOwnerAlive over an explicit path, split
+// out for unit testing.
+func stateOwnerAliveAt(path string) (bool, int) {
+	st, ok := readStateFile(path)
 	if !ok || st.OwnerPID <= 0 {
 		return false, 0
 	}
-	if err := syscall.Kill(st.OwnerPID, 0); err != nil {
+	if !proc.Alive(st.OwnerPID) || !proc.IsSSHVPNProcess(st.OwnerPID) {
 		return false, st.OwnerPID
 	}
 	return true, st.OwnerPID
 }
 
-// writeState writes the gateway state file. Format: first line is the
-// gateway ("none" when the pre-TUN default route had no gateway),
-// then `# key=value` comment lines (including `# iface=` when the
-// physical interface is known), then one exception CIDR per line.
-// Comment lines are skipped when the file is parsed, and line 1 stays
-// the gateway for backward compatibility with older readers (and
-// older state files without comments still parse).
+// writeState writes the gateway state file for this device's profile.
+// Format: first line is the gateway ("none" when the pre-TUN default
+// route had no gateway), then `# key=value` comment lines (including
+// `# iface=` when the physical interface is known), then one
+// exception CIDR per line. Comment lines are skipped when the file
+// is parsed, and line 1 stays the gateway for backward compatibility
+// with older readers (and older state files without comments still
+// parse).
 func (d *Device) writeState() {
-	d.writeStateTo(gatewayStateFile)
+	d.writeStateTo(d.stateFileOrDefault())
 }
 
 // writeStateTo writes the gateway state file to path. Split out from
@@ -525,18 +570,22 @@ func (d *Device) Teardown() {
 	d.exceptions = nil
 	runOK("ip", "link", "set", "dev", d.Name, "down")
 	runOK("ip", "addr", "flush", "dev", d.Name)
-	_ = os.Remove(gatewayStateFile)
+	_ = os.Remove(d.stateFileOrDefault())
 }
 
 // CleanupAll removes TUN routing artefacts for a given interface without
 // needing an open device, and restores the default route from the gateway
-// state file when available. It also removes the exception routes recorded
+// state file for profile when available. It also removes the exception routes recorded
 // in the state file. Used on startup (stale artefacts from a crashed run)
 // and by the `cleanup` command. If the state file is missing the default
 // route cannot be restored automatically; the caller should re-add it by
 // hand.
-func CleanupAll(iface string) {
-	st, ok := ReadState()
+//
+// Only this profile's state file is read or removed: another
+// profile's crashed run keeps its own gateway record, so its
+// cleanup can still restore its own default route.
+func CleanupAll(iface, profile string) {
+	st, ok := ReadState(profile)
 	var exceptions []string
 	if ok {
 		exceptions = st.Exceptions
@@ -550,7 +599,7 @@ func CleanupAll(iface string) {
 			}
 		}
 		runOK("ip", append([]string{"route", "add", "default"}, spec...)...)
-		_ = os.Remove(gatewayStateFile)
+		_ = os.Remove(GatewayStateFile(profile))
 	}
 	runOK("ip", "link", "set", "dev", iface, "down")
 	runOK("ip", "addr", "flush", "dev", iface)
