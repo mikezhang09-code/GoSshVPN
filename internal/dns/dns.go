@@ -101,6 +101,13 @@ type pooledConn struct {
 	inUse    bool
 	closed   bool
 	lastUsed time.Time // last time a query completed on this connection
+	// placeholder reserves a per-resolver slot for a dial in flight:
+	// conn is nil until the dial completes. It counts in
+	// len(rs.conns) for the per-resolver cap (Grok 9), is never
+	// handed out (inUse is set), and is only ever removed by the
+	// getConn that created it — or turned into a live connection
+	// by it when the dial succeeds.
+	placeholder bool
 }
 
 // resolverState is the per-upstream connection pool + health.
@@ -606,6 +613,18 @@ func classifyDialErr(ctx context.Context, err error) failClass {
 // Idle connections past pooledConnIdleTimeout are closed and dropped
 // instead of handed out — a connection that sat unused that long on
 // a lossy path is likely already dead at the far end.
+//
+// Slot accounting (Grok 9): a dial reserves its per-resolver slot
+// BEFORE dialing, as a placeholder in rs.conns under rs.mu, so N
+// concurrent dials cannot all see room and all pile onto one
+// upstream while another starves for the whole deadline. The
+// placeholder counts in len(rs.conns) for the cap check and is
+// never handed out. On dial success it becomes the live
+// connection; on dial failure or deadline it is removed and its
+// global slot released. With fresh=true and the resolver at its
+// cap, an idle connection is evicted to make room instead of
+// refusing the dial: the stale retry must not fail for lack of a
+// slot while an idle connection sits in the pool.
 func (s *Server) getConn(ctx context.Context, upstream string, fresh bool) (*pooledConn, error, failClass) {
 	rs := s.resolverState(upstream)
 	rs.mu.Lock()
@@ -629,9 +648,7 @@ func (s *Server) getConn(ctx context.Context, upstream string, fresh bool) (*poo
 		for _, dead := range stale {
 			s.removeConnLocked(rs, dead)
 			_ = dead.conn.Close()
-			s.resolversMu.Lock()
-			s.totalConns--
-			s.resolversMu.Unlock()
+			s.releaseGlobal()
 		}
 		if reuse != nil {
 			reuse.inUse = true
@@ -640,27 +657,61 @@ func (s *Server) getConn(ctx context.Context, upstream string, fresh bool) (*poo
 		}
 	}
 	if len(rs.conns) >= maxConnsPerResolver {
-		rs.mu.Unlock()
-		return nil, fmt.Errorf("no worker connection for %s", upstream), failNoWorker
+		if !fresh {
+			rs.mu.Unlock()
+			return nil, fmt.Errorf("no worker connection for %s", upstream), failNoWorker
+		}
+		// fresh=true: evict one idle connection to make room for
+		// the retry dial instead of refusing it. Only an idle
+		// connection may be evicted — one in use belongs to a
+		// query still running, and a placeholder belongs to a
+		// dial still running (and has no conn to close).
+		var evict *pooledConn
+		for _, pc := range rs.conns {
+			if pc.inUse || pc.closed || pc.placeholder {
+				continue
+			}
+			evict = pc
+			break
+		}
+		if evict == nil {
+			rs.mu.Unlock()
+			return nil, fmt.Errorf("no worker connection for %s", upstream), failNoWorker
+		}
+		s.removeConnLocked(rs, evict)
+		_ = evict.conn.Close()
+		s.releaseGlobal()
 	}
+	// Reserve the per-resolver slot before dialing (see above).
+	ph := &pooledConn{inUse: true, placeholder: true}
+	rs.conns = append(rs.conns, ph)
 	rs.mu.Unlock()
 
 	// Reserve a slot in the global pool before dialing.
-	s.resolversMu.Lock()
-	if s.totalConns >= maxTotalConns {
-		s.resolversMu.Unlock()
+	if !s.reserveGlobal() {
+		// The dial never started: give the per-resolver slot back.
+		// (No global slot was reserved, so only the placeholder
+		// goes back — discardSlot would release one too many.)
+		s.discardPlaceholder(rs, ph)
 		return nil, fmt.Errorf("connection pool exhausted"), failNoWorker
 	}
-	s.totalConns++
-	s.resolversMu.Unlock()
 
 	// Dial with the query deadline enforced: pool.DialContext only
 	// applies the context to the local TCP dial, while the SOCKS
 	// handshake that follows has its own (longer) deadline — without
 	// this wrapper a blackholed upstream could keep a query waiting
-	// ~10s, past the 5s deadline the client was promised. A dial
-	// that finishes after the deadline has its connection closed by
-	// the dial goroutine; nothing leaks past the handshake.
+	// ~10s, past the 5s deadline the client was promised.
+	//
+	// The dial goroutine always sends its result, even when the
+	// context is already done: if the dial finishes at the same
+	// moment the deadline fires, the select below may still take
+	// the ctx.Done branch, and the connection would otherwise sit
+	// in the buffered channel with its slots already released and
+	// nothing closing it — a leaked fd on every such timeout
+	// (Grok 8). The old comment here claimed the dial goroutine
+	// closed a connection that finished after the deadline; that
+	// was only true when ctx.Err() was already set at the instant
+	// the dial returned, not when the two events raced.
 	type dialResult struct {
 		c   net.Conn
 		err error
@@ -668,38 +719,87 @@ func (s *Server) getConn(ctx context.Context, upstream string, fresh bool) (*poo
 	ch := make(chan dialResult, 1)
 	go func() {
 		c, err := s.Dial(ctx, "tcp", upstream)
-		if err == nil && ctx.Err() != nil {
-			c.Close()
-			return
-		}
 		ch <- dialResult{c, err}
 	}()
 	var c net.Conn
 	select {
 	case r := <-ch:
 		if r.err != nil {
-			s.resolversMu.Lock()
-			s.totalConns--
-			s.resolversMu.Unlock()
+			s.discardSlot(rs, ph)
 			return nil, r.err, classifyDialErr(ctx, r.err)
 		}
 		c = r.c
 	case <-ctx.Done():
-		s.resolversMu.Lock()
-		s.totalConns--
-		s.resolversMu.Unlock()
+		// Give both slots back now; a goroutine reaps the dial
+		// result and closes the connection if the dial still
+		// succeeds, so the fd never leaks. Waiting here for the
+		// dial would stall the query past its deadline: the
+		// handshake has its own (longer) deadline, and a dial
+		// that ignores the context could block indefinitely.
+		s.discardSlot(rs, ph)
+		go func() {
+			if r := <-ch; r.err == nil {
+				_ = r.c.Close()
+			}
+		}()
 		// Dial-phase timeout: the query deadline fired while
-		// dialing, so no connection to the upstream was ever
-		// established. This is not an upstream timeout
-		// (failTimedOut) — a slow tunnel, not a slow resolver —
-		// and queryOne never counts it against resolver health.
+		// dialing, so this query never got a usable connection to
+		// the upstream — a dial that still lands is closed by
+		// the reaper above, not handed out. This is not an
+		// upstream timeout (failTimedOut) — a slow tunnel, not a
+		// slow resolver — and queryOne never counts it against
+		// resolver health.
 		return nil, ctx.Err(), failDialTimedOut
 	}
-	pc := &pooledConn{conn: c, inUse: true, lastUsed: time.Now()}
+	// Turn the placeholder into the live connection, under rs.mu:
+	// only this getConn ever removes its own placeholder, so it is
+	// still in rs.conns.
 	rs.mu.Lock()
-	rs.conns = append(rs.conns, pc)
+	ph.conn = c
+	ph.placeholder = false
+	ph.lastUsed = time.Now()
 	rs.mu.Unlock()
-	return pc, nil, ""
+	return ph, nil, ""
+}
+
+// reserveGlobal reserves one slot in the global connection pool;
+// false means the pool is full (maxTotalConns). The caller must not
+// hold resolversMu.
+func (s *Server) reserveGlobal() bool {
+	s.resolversMu.Lock()
+	defer s.resolversMu.Unlock()
+	if s.totalConns >= maxTotalConns {
+		return false
+	}
+	s.totalConns++
+	return true
+}
+
+// releaseGlobal releases one slot in the global connection pool.
+// It takes resolversMu, so a caller holding rs.mu keeps the
+// established lock order (rs.mu, then resolversMu).
+func (s *Server) releaseGlobal() {
+	s.resolversMu.Lock()
+	s.totalConns--
+	s.resolversMu.Unlock()
+}
+
+// discardPlaceholder removes a placeholder dial slot from its
+// resolver. The caller must not hold rs.mu.
+func (s *Server) discardPlaceholder(rs *resolverState, ph *pooledConn) {
+	rs.mu.Lock()
+	s.removeConnLocked(rs, ph)
+	rs.mu.Unlock()
+}
+
+// discardSlot removes a placeholder dial slot from its resolver and
+// releases its global pool slot. Called when the dial fails or the
+// query deadline fires before the dial completes; the global slot
+// was already reserved, so both go back. The caller must not hold
+// rs.mu or resolversMu.
+func (s *Server) discardSlot(rs *resolverState, ph *pooledConn) {
+	s.discardPlaceholder(rs, ph)
+	s.releaseGlobal()
 }
 
 // releaseConn returns a connection to the pool after a successful

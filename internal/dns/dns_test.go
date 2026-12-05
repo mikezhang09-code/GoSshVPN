@@ -1011,3 +1011,395 @@ func TestGenuineUpstreamTimeoutRestsResolver(t *testing.T) {
 		t.Fatalf("dials after rest = %d, want %d (no new dial)", got, dialsBefore)
 	}
 }
+
+// --- Grok 8 / Grok 9 (Sprint C, C3): DNS connection-pool slot fixes ---
+
+// trackConn is a net.Conn wrapper that records Close, so tests can
+// tell whether a dialed connection was closed (fd reclaimed) or
+// leaked.
+type trackConn struct {
+	net.Conn
+	closed  atomic.Bool
+	onClose func()
+}
+
+func (c *trackConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) && c.onClose != nil {
+		c.onClose()
+	}
+	return c.Conn.Close()
+}
+
+// connTracker counts dialed and live (dialed, not yet closed)
+// connections per upstream address and records the peak live count,
+// so tests can assert the per-resolver cap was never exceeded.
+type connTracker struct {
+	mu     sync.Mutex
+	dialed map[string]int
+	live   map[string]int
+	peak   map[string]int
+}
+
+func newConnTracker() *connTracker {
+	return &connTracker{
+		dialed: make(map[string]int),
+		live:   make(map[string]int),
+		peak:   make(map[string]int),
+	}
+}
+
+func (t *connTracker) dial(address string) net.Conn {
+	client, server := net.Pipe()
+	server.Close() // the test never does I/O; only Close is observed
+	t.mu.Lock()
+	t.dialed[address]++
+	t.live[address]++
+	if t.live[address] > t.peak[address] {
+		t.peak[address] = t.live[address]
+	}
+	t.mu.Unlock()
+	return &trackConn{Conn: client, onClose: func() {
+		t.mu.Lock()
+		t.live[address]--
+		t.mu.Unlock()
+	}}
+}
+
+func (t *connTracker) dialedCount(address string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.dialed[address]
+}
+
+func (t *connTracker) liveCount(address string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.live[address]
+}
+
+func (t *connTracker) peakCount(address string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.peak[address]
+}
+
+// totalLiveConns returns the server's global connection count.
+func totalLiveConns(s *Server) int {
+	s.resolversMu.Lock()
+	defer s.resolversMu.Unlock()
+	return s.totalConns
+}
+
+// waitUntil polls cond until it is true or timeout elapses.
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestGetConnDialTimeoutClosesLateConn(t *testing.T) {
+	// Grok 8: a dial that completes AFTER the query deadline must
+	// still have its connection closed. The old code only closed it
+	// when ctx.Err() was already set at the instant the dial
+	// returned; here the dial is still in flight when the deadline
+	// fires, so the reaper on the ctx.Done path must close it once
+	// the dial lands.
+	tr := newConnTracker()
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		// Ignores ctx on purpose: a slow SOCKS handshake keeps
+		// going after the query deadline.
+		time.Sleep(100 * time.Millisecond)
+		return tr.dial(address), nil
+	}
+	s := newTestServer([]string{"1.1.1.1:53"}, dial)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err, class := s.getConn(ctx, "1.1.1.1:53", false)
+	if err == nil {
+		t.Fatalf("getConn: unexpected success, want dial-phase timeout")
+	}
+	if class != failDialTimedOut {
+		t.Fatalf("getConn: class = %q, want %q", class, failDialTimedOut)
+	}
+	// The slot accounting is released synchronously.
+	if got := totalLiveConns(s); got != 0 {
+		t.Fatalf("totalConns = %d after timeout, want 0", got)
+	}
+	if rs := s.resolverState("1.1.1.1:53"); len(rs.conns) != 0 {
+		t.Fatalf("pooled conns = %d after timeout, want 0", len(rs.conns))
+	}
+	// The late connection must be closed once the dial lands.
+	waitUntil(t, 2*time.Second, func() bool { return tr.dialedCount("1.1.1.1:53") == 1 }, "the late dial to land")
+	waitUntil(t, 2*time.Second, func() bool { return tr.liveCount("1.1.1.1:53") == 0 }, "the late dialed connection to be closed")
+}
+
+func TestGetConnTimeoutRaceDoesNotLeakConn(t *testing.T) {
+	// Grok 8, the race itself: the dial finishes at the same moment
+	// the query deadline fires, so the dial goroutine's ctx.Err()
+	// check may run before the deadline is visible, the result is
+	// sent to the buffered channel, and the select may still take
+	// ctx.Done. Before the fix that connection sat in the channel
+	// unclosed (totalConns already released).
+	//
+	// The race is forced, not left to timer jitter: a spinner
+	// goroutine busy-waits on a flag the dial sets just before
+	// returning, and cancels the context the instant it sees the
+	// flag. A scheduler wakeup (~µs) is too slow — the main
+	// goroutine is woken last by the channel send but runs first
+	// (runnext) and always takes the result branch — but the
+	// spinner reacts in ~100ns, so the cancel lands between the
+	// goroutine's ctx.Err() check (which then sees nil and sends
+	// the result) and the select evaluation, and a fair share of
+	// iterations take ctx.Done with a live connection in the
+	// channel. With the fix every dialed connection is closed
+	// either by the caller (the result branch wins, and the test
+	// drops it) or by the reaper (the ctx.Done branch wins).
+	// Reverse-checked: on the unfixed code this test fails with
+	// 30+ leaked connections out of 100 iterations.
+	tr := newConnTracker()
+	var curFlag atomic.Value // *atomic.Int32, set per iteration
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		// Capture this iteration's flag at dial entry: the dial
+		// may still be in flight when getConn returns on the
+		// ctx.Done branch, and the next iteration replaces
+		// curFlag — the flag must belong to this iteration's
+		// spinner, never the next one's.
+		flag, _ := curFlag.Load().(*atomic.Int32)
+		time.Sleep(5 * time.Millisecond)
+		// Build the connection first, then set the flag last: the
+		// flag must be the final act before returning, so the
+		// dial goroutine's ctx.Err() check runs nanoseconds
+		// later — before the spinner reacts — and the result is
+		// always sent.
+		c := tr.dial(address)
+		if flag != nil {
+			flag.Store(1)
+		}
+		return c, nil
+	}
+	s := newTestServer([]string{"1.1.1.1:53"}, dial)
+	const n = 100
+	for i := 0; i < n; i++ {
+		flag := &atomic.Int32{}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(4 * time.Millisecond)
+			for flag.Load() == 0 {
+			}
+			cancel()
+		}()
+		curFlag.Store(flag)
+		pc, err, class := s.getConn(ctx, "1.1.1.1:53", false)
+		cancel()
+		if err == nil {
+			// The result branch won: the caller owns the
+			// connection and must drop it.
+			s.dropConn("1.1.1.1:53", pc)
+			continue
+		}
+		if class != failDialTimedOut {
+			t.Fatalf("iteration %d: class = %q, want %q", i, class, failDialTimedOut)
+		}
+	}
+	// Every dial has landed by now (each took 5ms); any connection
+	// the reaper missed would still be live.
+	waitUntil(t, 2*time.Second, func() bool { return tr.dialedCount("1.1.1.1:53") == n }, "all dials to land")
+	waitUntil(t, 2*time.Second, func() bool { return tr.liveCount("1.1.1.1:53") == 0 }, "all dialed connections to be closed")
+	if got := totalLiveConns(s); got != 0 {
+		t.Fatalf("totalConns = %d after %d raced timeouts, want 0", got, n)
+	}
+	if rs := s.resolverState("1.1.1.1:53"); len(rs.conns) != 0 {
+		t.Fatalf("pooled conns = %d, want 0", len(rs.conns))
+	}
+}
+
+func TestGetConnPerResolverSlotsReservedBeforeDial(t *testing.T) {
+	// Grok 9: concurrent dials must not all pile onto one upstream.
+	// Six callers race getConn on up1 while two race it on up2,
+	// with up1's dial slow (300ms). Before the fix every up1 caller
+	// saw an empty pool (connections are only appended after the
+	// dial) and all six reserved global slots, so up2 got
+	// failNoWorker for the whole deadline. With the placeholder
+	// reserved under rs.mu before dialing, at most
+	// maxConnsPerResolver dials to up1 are ever in flight and up2
+	// keeps its slots.
+	tr := newConnTracker()
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address == "1.1.1.1:53" {
+			time.Sleep(300 * time.Millisecond)
+		}
+		return tr.dial(address), nil
+	}
+	s := newTestServer([]string{"1.1.1.1:53", "8.8.8.8:53"}, dial)
+	const up1 = "1.1.1.1:53"
+	const up2 = "8.8.8.8:53"
+	type outcome struct {
+		pc    *pooledConn
+		err   error
+		class failClass
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	res1 := make([]outcome, 6)
+	res2 := make([]outcome, 2)
+	for i := range res1 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			pc, err, class := s.getConn(ctx, up1, false)
+			res1[i] = outcome{pc, err, class}
+		}(i)
+	}
+	for i := range res2 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			pc, err, class := s.getConn(ctx, up2, false)
+			res2[i] = outcome{pc, err, class}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := tr.peakCount(up1); got > maxConnsPerResolver {
+		t.Fatalf("peak live conns on %s = %d, want <= %d (per-resolver cap)", up1, got, maxConnsPerResolver)
+	}
+	ok1 := 0
+	for i, r := range res1 {
+		if r.err == nil {
+			ok1++
+			continue
+		}
+		if r.class != failNoWorker {
+			t.Fatalf("up1 call %d: class = %q, want %q (excess dials refused, not failed)", i, r.class, failNoWorker)
+		}
+	}
+	if ok1 != maxConnsPerResolver {
+		t.Fatalf("up1 successes = %d, want %d (cap, the rest refused)", ok1, maxConnsPerResolver)
+	}
+	for i, r := range res2 {
+		if r.err != nil {
+			t.Fatalf("up2 call %d: err = %v (class %q), want success (up1 must not starve up2)", i, r.err, r.class)
+		}
+	}
+	if got := totalLiveConns(s); got != maxConnsPerResolver+2 {
+		t.Fatalf("totalConns = %d, want %d (2 up1 + 2 up2 live)", got, maxConnsPerResolver+2)
+	}
+	// Cleanup: drop every connection handed out, then the pool must
+	// be empty and the global count back to zero.
+	for _, r := range res1 {
+		if r.pc != nil {
+			s.dropConn(up1, r.pc)
+		}
+	}
+	for _, r := range res2 {
+		if r.pc != nil {
+			s.dropConn(up2, r.pc)
+		}
+	}
+	if got := totalLiveConns(s); got != 0 {
+		t.Fatalf("totalConns after cleanup = %d, want 0", got)
+	}
+}
+
+func TestGetConnFreshEvictsIdleConn(t *testing.T) {
+	// Grok 9: with fresh=true and the resolver at its cap, an idle
+	// connection must be evicted to make room for the retry dial
+	// instead of refusing it. Before the fix the stale retry got
+	// failNoWorker while an idle connection sat in the pool.
+	tr := newConnTracker()
+	s := newTestServer([]string{"1.1.1.1:53"}, func(ctx context.Context, network, address string) (net.Conn, error) {
+		return tr.dial(address), nil
+	})
+	const up = "1.1.1.1:53"
+	ctx := context.Background()
+	pcA, err, _ := s.getConn(ctx, up, false)
+	if err != nil {
+		t.Fatalf("first getConn: err = %v", err)
+	}
+	s.releaseConn(up, pcA) // A sits idle in the pool.
+	pcB, err, _ := s.getConn(ctx, up, true)
+	if err != nil {
+		t.Fatalf("second getConn (fresh): err = %v", err)
+	}
+	s.releaseConn(up, pcB) // A and B both idle; pool is at its cap.
+	if rs := s.resolverState(up); len(rs.conns) != maxConnsPerResolver {
+		t.Fatalf("pooled conns = %d, want %d (setup: pool at cap)", len(rs.conns), maxConnsPerResolver)
+	}
+	pcC, err, class := s.getConn(ctx, up, true)
+	if err != nil {
+		t.Fatalf("third getConn (fresh, pool at cap): err = %v (class %q), want success via idle eviction", err, class)
+	}
+	// Exactly one of A/B was evicted (closed) to make room for C.
+	evicted := 0
+	for _, pc := range []*pooledConn{pcA, pcB} {
+		if pc.conn.(*trackConn).closed.Load() {
+			evicted++
+		}
+	}
+	if evicted != 1 {
+		t.Fatalf("evicted idle conns = %d, want 1", evicted)
+	}
+	if got := totalLiveConns(s); got != maxConnsPerResolver {
+		t.Fatalf("totalConns = %d, want %d (eviction frees one slot, the dial takes it)", got, maxConnsPerResolver)
+	}
+	if rs := s.resolverState(up); len(rs.conns) != maxConnsPerResolver {
+		t.Fatalf("pooled conns = %d, want %d", len(rs.conns), maxConnsPerResolver)
+	}
+	s.dropConn(up, pcA)
+	s.dropConn(up, pcB)
+	s.dropConn(up, pcC)
+	if got := totalLiveConns(s); got != 0 {
+		t.Fatalf("totalConns after cleanup = %d, want 0", got)
+	}
+}
+
+func TestGetConnFreshRefusesWhenAllInUse(t *testing.T) {
+	// The eviction in the fresh path must only take idle
+	// connections: with both pooled connections in use by other
+	// queries, a fresh dial still gets failNoWorker — an in-use
+	// connection belongs to a running query and must never be
+	// closed out from under it.
+	tr := newConnTracker()
+	s := newTestServer([]string{"1.1.1.1:53"}, func(ctx context.Context, network, address string) (net.Conn, error) {
+		return tr.dial(address), nil
+	})
+	const up = "1.1.1.1:53"
+	ctx := context.Background()
+	pcA, err, _ := s.getConn(ctx, up, false)
+	if err != nil {
+		t.Fatalf("first getConn: err = %v", err)
+	}
+	pcB, err, _ := s.getConn(ctx, up, true)
+	if err != nil {
+		t.Fatalf("second getConn (fresh): err = %v", err)
+	}
+	// Both A and B are in use (held by this test); nothing idle.
+	_, err, class := s.getConn(ctx, up, true)
+	if err == nil {
+		t.Fatalf("third getConn (fresh, all in use): unexpected success, want failNoWorker")
+	}
+	if class != failNoWorker {
+		t.Fatalf("third getConn: class = %q, want %q", class, failNoWorker)
+	}
+	if got := tr.dialedCount(up); got != 2 {
+		t.Fatalf("dials = %d, want 2 (no third dial)", got)
+	}
+	s.dropConn(up, pcA)
+	s.dropConn(up, pcB)
+	if got := totalLiveConns(s); got != 0 {
+		t.Fatalf("totalConns after cleanup = %d, want 0", got)
+	}
+}
