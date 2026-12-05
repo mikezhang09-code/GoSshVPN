@@ -1,4 +1,4 @@
-# sshvpn — Linux SSH VPN (Phase 3)
+# sshvpn — Linux SSH VPN (Phase 4)
 
 A Linux SSH VPN client in Go. It keeps a pool of OpenSSH `-D` (dynamic
 SOCKS5) tunnels to a remote host and serves three local services on top
@@ -112,6 +112,27 @@ Phase 3 (SwiftSshVPN Sprint 5 N2 + Sprint 6 N4 ports) adds:
   every 2s for 20s instead of backing off to 30s (see
   `internal/pool` above). In proxy-only mode the watcher only nudges
   the pool.
+
+Phase 4 (DNS hardening, from the Tencent Phase 3 test) adds:
+
+- **TXID rewrite for coalesced waiters**: every caller gets its own
+  Transaction ID back — previously a waiter received the leader's
+  response slice verbatim and its stub resolver dropped the reply
+  (verified live on Tencent: waiter 0xBBBB got leader 0xAAAA's
+  response). The cache-hit path already rewrote the ID; the
+  forward path now does too, on a per-caller copy.
+- **Stale pooled-connection retry**: an EOF/reset on a reused
+  connection is retried exactly once on a freshly dialed connection
+  inside the same 5s per-query deadline, and does not count against
+  resolver health. Rationale: on Tencent's lossy China–Seoul link
+  (232ms, ~2/3 packet loss) connections idle 30s+ go stale and the
+  first query after the gap got EOF → SERVFAIL. Pooled connections
+  idle past 15s are now closed at hand-out instead of reused.
+  EOF on a fresh connection still counts as a failure, as before.
+- **Case-insensitive cache key**: QNAME labels are lowercased when
+  building the cache/coalescing key, so `Example.COM` and
+  `example.com` share entries. Only the key is normalised; the
+  response itself is untouched.
 
 ## Build
 

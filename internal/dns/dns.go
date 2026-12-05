@@ -7,12 +7,14 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"sshvpn/internal/log"
@@ -34,6 +36,14 @@ const (
 	queryTimeout        = 5 * time.Second // ONE deadline per query, covering queueing + all upstream attempts
 	resolverFailStreak  = 3               // consecutive timeout/conn failures before an upstream is rested
 	resolverRestFor     = 30 * time.Second
+	// pooledConnIdleTimeout is how long a reused TCP connection may sit
+	// idle in the pool before it is closed instead of handed out again.
+	// Tencent (Dec 2026) showed connections idle 30s+ on the lossy
+	// China–Seoul link go stale — the first query after the idle gap
+	// gets EOF → SERVFAIL — so the timeout is set to half the observed
+	// stale age. Idle eviction is lazy (checked at hand-out time);
+	// a connection that is never handed out again costs one idle fd.
+	pooledConnIdleTimeout = 15 * time.Second
 )
 
 // failClass classifies why a DNS query failed. Only timedOut and
@@ -77,10 +87,11 @@ type pendingQuery struct {
 
 // pooledConn is one reused TCP connection to an upstream resolver.
 type pooledConn struct {
-	conn   net.Conn
-	used   int // queries served on this connection
-	inUse  bool
-	closed bool
+	conn     net.Conn
+	used     int // queries served on this connection
+	inUse    bool
+	closed   bool
+	lastUsed time.Time // last time a query completed on this connection
 }
 
 // resolverState is the per-upstream connection pool + health.
@@ -401,52 +412,114 @@ func (s *Server) resolverOK(up string) {
 	rs.unhealthyUntil = time.Time{}
 }
 
+// errBadResponseLength is returned by exchange when the upstream
+// sends a length prefix outside 1..65535. It is a malformed reply,
+// not a failed connection, so it never counts against resolver health.
+var errBadResponseLength = errors.New("bad response length")
+
 // queryOne sends one query over a reused TCP connection to an upstream.
 // It returns the response, or an error with its failure class and
 // whether the failure counts against the resolver's health.
+//
+// A stale pooled connection gets exactly one retry: if the exchange
+// fails with EOF/reset on a connection that already served queries,
+// the dead connection is dropped and the query is sent again on a
+// freshly dialed connection, inside the same per-query deadline.
+// The stale failure itself never counts against resolver health —
+// only the retry's outcome does (a fresh connection failing is a
+// genuine upstream failure). A fresh connection's EOF still counts,
+// exactly as before.
 func (s *Server) queryOne(ctx context.Context, upstream string, query []byte) ([]byte, error, failClass, bool) {
-	pc, err, class := s.getConn(ctx, upstream)
+	pc, err, class := s.getConn(ctx, upstream, false)
 	if err != nil {
 		// A failed dial is a failed connection and counts against
 		// health; only cancellation and pool exhaustion do not.
 		health := class != failCancelled && class != failNoWorker
 		return nil, err, class, health
 	}
+	resp, err := s.exchange(ctx, pc, query)
+	if err == nil {
+		s.releaseConn(upstream, pc)
+		return resp, nil, "", false
+	}
+	if errors.Is(err, errBadResponseLength) {
+		// A malformed reply is an upstream failure, but it does not
+		// count against health: the connection itself worked.
+		s.dropConn(upstream, pc)
+		return nil, err, failUpstream, false
+	}
+	if pc.used > 0 && isStaleConnErr(err) && ctx.Err() == nil {
+		s.dropConn(upstream, pc)
+		pc2, err2, class2 := s.getConn(ctx, upstream, true)
+		if err2 != nil {
+			health := class2 != failCancelled && class2 != failNoWorker
+			return nil, err2, class2, health
+		}
+		resp2, err2 := s.exchange(ctx, pc2, query)
+		if err2 == nil {
+			s.releaseConn(upstream, pc2)
+			return resp2, nil, "", false
+		}
+		s.dropConn(upstream, pc2)
+		if errors.Is(err2, errBadResponseLength) {
+			return nil, err2, failUpstream, false
+		}
+		return nil, err2, classifyConnErr(ctx, err2), true
+	}
+	s.dropConn(upstream, pc)
+	return nil, err, classifyConnErr(ctx, err), true
+}
+
+// exchange sends one query over pc and reads the response. It neither
+// releases nor drops the connection; the caller decides based on the
+// outcome (release on success, drop + maybe retry on failure).
+func (s *Server) exchange(ctx context.Context, pc *pooledConn, query []byte) ([]byte, error) {
 	c := pc.conn
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(dl)
 	} else {
 		_ = c.SetDeadline(time.Now().Add(queryTimeout))
 	}
-	fail := func(err error, class failClass, health bool) ([]byte, error, failClass, bool) {
-		s.dropConn(upstream, pc)
-		return nil, err, class, health
-	}
 	var hdr [2]byte
 	binary.BigEndian.PutUint16(hdr[:], uint16(len(query)))
 	if _, err := c.Write(hdr[:]); err != nil {
-		return fail(err, classifyConnErr(ctx, err), true)
+		return nil, err
 	}
 	if _, err := c.Write(query); err != nil {
-		return fail(err, classifyConnErr(ctx, err), true)
+		return nil, err
 	}
 	if _, err := io.ReadFull(c, hdr[:]); err != nil {
-		return fail(err, classifyConnErr(ctx, err), true)
+		return nil, err
 	}
 	n := int(binary.BigEndian.Uint16(hdr[:]))
 	if n <= 0 || n > 65535 {
-		// A malformed reply is an upstream failure, but it does not
-		// count against health: the connection itself worked.
-		s.dropConn(upstream, pc)
-		return nil, fmt.Errorf("bad response length %d", n), failUpstream, false
+		return nil, fmt.Errorf("%w: %d", errBadResponseLength, n)
 	}
 	resp := make([]byte, n)
 	if _, err := io.ReadFull(c, resp); err != nil {
-		return fail(err, classifyConnErr(ctx, err), true)
+		return nil, err
 	}
 	_ = c.SetDeadline(time.Time{})
-	s.releaseConn(upstream, pc)
-	return resp, nil, "", false
+	return resp, nil
+}
+
+// isStaleConnErr reports whether err looks like a dead idle
+// connection: the peer (or a middlebox on the path) closed it while
+// it sat unused. Timeouts are deliberately excluded — a read that
+// blocks until the deadline is a slow/blackholed upstream, not a
+// stale connection, and must not trigger a retry.
+func isStaleConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "broken pipe")
 }
 
 // classifyConnErr maps a connection error to a failure class: a
@@ -465,15 +538,44 @@ func classifyConnErr(ctx context.Context, err error) failClass {
 // getConn returns a reusable connection to an upstream, dialing a new
 // one when the pool has room (maxConnsPerResolver per resolver,
 // maxTotalConns overall). The returned connection is marked in-use
-// until releaseConn or dropConn.
-func (s *Server) getConn(ctx context.Context, upstream string) (*pooledConn, error, failClass) {
+// until releaseConn or dropConn. With fresh=true the reuse scan is
+// skipped and a new connection is always dialed (used for the retry
+// after a stale pooled connection: handing out another idle pooled
+// connection could hit the same dead link again).
+// Idle connections past pooledConnIdleTimeout are closed and dropped
+// instead of handed out — a connection that sat unused that long on
+// a lossy path is likely already dead at the far end.
+func (s *Server) getConn(ctx context.Context, upstream string, fresh bool) (*pooledConn, error, failClass) {
 	rs := s.resolverState(upstream)
 	rs.mu.Lock()
-	for _, pc := range rs.conns {
-		if !pc.inUse && !pc.closed && pc.used < maxQueriesPerConn {
-			pc.inUse = true
+	if !fresh {
+		var reuse *pooledConn
+		var stale []*pooledConn
+		for _, pc := range rs.conns {
+			if pc.inUse || pc.closed {
+				continue
+			}
+			if !pc.lastUsed.IsZero() && time.Since(pc.lastUsed) > pooledConnIdleTimeout {
+				stale = append(stale, pc)
+				continue
+			}
+			if pc.used < maxQueriesPerConn && reuse == nil {
+				reuse = pc
+			}
+		}
+		// Drop the stale ones while still holding the lock, so no
+		// other goroutine can pick one up in between.
+		for _, dead := range stale {
+			s.removeConnLocked(rs, dead)
+			_ = dead.conn.Close()
+			s.resolversMu.Lock()
+			s.totalConns--
+			s.resolversMu.Unlock()
+		}
+		if reuse != nil {
+			reuse.inUse = true
 			rs.mu.Unlock()
-			return pc, nil, ""
+			return reuse, nil, ""
 		}
 	}
 	if len(rs.conns) >= maxConnsPerResolver {
@@ -527,7 +629,7 @@ func (s *Server) getConn(ctx context.Context, upstream string) (*pooledConn, err
 		s.resolversMu.Unlock()
 		return nil, ctx.Err(), failTimedOut
 	}
-	pc := &pooledConn{conn: c, inUse: true}
+	pc := &pooledConn{conn: c, inUse: true, lastUsed: time.Now()}
 	rs.mu.Lock()
 	rs.conns = append(rs.conns, pc)
 	rs.mu.Unlock()
@@ -536,12 +638,15 @@ func (s *Server) getConn(ctx context.Context, upstream string) (*pooledConn, err
 
 // releaseConn returns a connection to the pool after a successful
 // query. Connections that served maxQueriesPerConn are closed and
-// rotated out.
+// rotated out. used and lastUsed are updated under the resolver lock:
+// getConn reads both under the same lock when deciding reuse and
+// staleness (the old code incremented used before taking the lock).
 func (s *Server) releaseConn(upstream string, pc *pooledConn) {
-	pc.used++
 	rs := s.resolverState(upstream)
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	pc.used++
+	pc.lastUsed = time.Now()
 	pc.inUse = false
 	if pc.used >= maxQueriesPerConn || pc.closed {
 		s.removeConnLocked(rs, pc)

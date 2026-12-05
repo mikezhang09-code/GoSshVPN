@@ -244,6 +244,149 @@ func TestCacheKeyCaseInsensitive(t *testing.T) {
 // killableUpstream is a fake upstream whose server-side connections
 // the test can close, simulating a middlebox killing idle pooled
 // TCP connections on a lossy path.
+type killableUpstream struct {
+	mu       sync.Mutex
+	servers  []net.Conn
+	dials    atomic.Int32
+	requests atomic.Int32
+}
+
+func (f *killableUpstream) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	f.dials.Add(1)
+	client, server := net.Pipe()
+	f.mu.Lock()
+	f.servers = append(f.servers, server)
+	f.mu.Unlock()
+	go f.serve(server)
+	return client, nil
+}
+
+func (f *killableUpstream) serve(c net.Conn) {
+	defer c.Close()
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n <= 0 || n > 65535 {
+			return
+		}
+		q := make([]byte, n)
+		if _, err := io.ReadFull(c, q); err != nil {
+			return
+		}
+		f.requests.Add(1)
+		resp := buildResponse(q)
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(resp)))
+		if _, err := c.Write(hdr[:]); err != nil {
+			return
+		}
+		if _, err := c.Write(resp); err != nil {
+			return
+		}
+	}
+}
+
+func (f *killableUpstream) killAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.servers {
+		c.Close()
+	}
+	f.servers = nil
+}
+
+func TestStalePooledConnRetriesOnce(t *testing.T) {
+	// Query 1 succeeds on a pooled connection; the test then kills
+	// that connection server-side (idle-kill on a lossy path).
+	// Query 2 must succeed via exactly one retry on a fresh
+	// connection — no SERVFAIL, no rest recorded for the upstream.
+	up := &killableUpstream{}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	if r := s.handle(buildQuery(t, 0x0001, "stale1.example.com")); rcode(r) != 0 {
+		t.Fatalf("query 1: rcode = %d, want 0", rcode(r))
+	}
+	up.killAll()
+	start := time.Now()
+	r := s.handle(buildQuery(t, 0x0002, "stale2.example.com"))
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("query 2 took %v, want < 2s (one fast retry, not a 5s deadline)", elapsed)
+	}
+	if rcode(r) != 0 {
+		t.Fatalf("query 2: rcode = %d, want 0 (retry on fresh connection)", rcode(r))
+	}
+	if got := up.dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2 (original + one retry dial)", got)
+	}
+	if got := up.requests.Load(); got != 2 {
+		t.Fatalf("upstream requests = %d, want 2 (query 1 + retried query 2)", got)
+	}
+	st := s.Stats()
+	if st.UpstreamFailures != 0 {
+		t.Fatalf("UpstreamFailures = %d, want 0 (stale EOF must not count against health)", st.UpstreamFailures)
+	}
+	if st.ServFail != 0 {
+		t.Fatalf("ServFail = %d, want 0", st.ServFail)
+	}
+}
+
+func TestIdlePooledConnNotReused(t *testing.T) {
+	// A pooled connection idle past pooledConnIdleTimeout must be
+	// closed at hand-out time, not reused: the next query dials
+	// fresh. lastUsed is wound back directly (white-box) instead of
+	// waiting out the 15s timeout.
+	up := &fakeUpstream{handler: func(q []byte) []byte { return buildResponse(q) }}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	if r := s.handle(buildQuery(t, 0x0001, "idle1.example.com")); rcode(r) != 0 {
+		t.Fatalf("query 1: rcode = %d, want 0", rcode(r))
+	}
+	rs := s.resolverState("1.1.1.1:53")
+	rs.mu.Lock()
+	for _, pc := range rs.conns {
+		pc.lastUsed = time.Now().Add(-(pooledConnIdleTimeout + time.Second))
+	}
+	rs.mu.Unlock()
+	if r := s.handle(buildQuery(t, 0x0002, "idle2.example.com")); rcode(r) != 0 {
+		t.Fatalf("query 2: rcode = %d, want 0", rcode(r))
+	}
+	if got := up.dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2 (idle connection closed, fresh dial)", got)
+	}
+}
+
+func TestFreshConnEOFCountsAgainstHealth(t *testing.T) {
+	// EOF on a FRESH connection (used == 0) is a genuine upstream
+	// failure: no retry, and it counts toward resting the upstream.
+	dials := atomic.Int32{}
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		client, server := net.Pipe()
+		server.Close() // EOF immediately, no answer
+		return client, nil
+	}
+	s := newTestServer([]string{"1.1.1.1:53"}, dial)
+	for i := 0; i < resolverFailStreak; i++ {
+		q := buildQuery(t, 0x1234, fmt.Sprintf("fresh%d.example.com", i))
+		if r := s.handle(q); rcode(r) != 2 {
+			t.Fatalf("attempt %d: rcode = %d, want 2 (SERVFAIL)", i, rcode(r))
+		}
+	}
+	if got := s.Stats().UpstreamFailures; got != resolverFailStreak {
+		t.Fatalf("UpstreamFailures = %d, want %d", got, resolverFailStreak)
+	}
+	if got := dials.Load(); got != resolverFailStreak {
+		t.Fatalf("dials = %d, want %d (no retry on fresh-conn EOF)", got, resolverFailStreak)
+	}
+	// Next query must not dial at all: the upstream is resting.
+	if r := s.handle(buildQuery(t, 0x1234, "fresh-rest.example.com")); rcode(r) != 2 {
+		t.Fatalf("resting query: rcode = %d, want 2", rcode(r))
+	}
+	if got := dials.Load(); got != resolverFailStreak {
+		t.Fatalf("dials after rest = %d, want %d (no new dial)", got, resolverFailStreak)
+	}
+}
+
 func TestWaiterCap(t *testing.T) {
 	up := &fakeUpstream{handler: func(q []byte) []byte {
 		time.Sleep(200 * time.Millisecond)
