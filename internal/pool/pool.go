@@ -99,8 +99,86 @@ type tunnel struct {
 	cmd       *exec.Cmd
 	stderr    lockedBuffer
 	healthy   int32 // 1 = healthy, 0 = not
-	inflight  int32
-	gen       uint64 // worker generation, incremented on each launch
+	// genMu serialises every step that touches gen and inflight
+	// together (Grok 6): the generation bump + in-flight reset in
+	// launch, the generation check + increment in dialVia, the
+	// generation check + decrement in countedConn.Close, and the
+	// generation check + health store in checkOne (Grok 14).
+	// Both fields are plain values guarded by genMu and are never
+	// touched outside it, so -race catches any stray access.
+	// (healthy is a separate atomic: it is not paired with gen,
+	// only the store is gated on gen.)
+	genMu    sync.Mutex
+	inflight int32
+	gen      uint64 // worker generation, incremented on each launch
+}
+
+// loadGen returns the current generation.
+func (t *tunnel) loadGen() uint64 {
+	t.genMu.Lock()
+	defer t.genMu.Unlock()
+	return t.gen
+}
+
+// loadInflight returns the current in-flight count.
+func (t *tunnel) loadInflight() int32 {
+	t.genMu.Lock()
+	defer t.genMu.Unlock()
+	return t.inflight
+}
+
+// nextGeneration starts a new worker generation: bump gen and reset
+// the in-flight count as one step, so a reset can never land
+// between another goroutine's generation check and its increment
+// (or decrement) and strand a +1 — or a -1 — on the new worker.
+func (t *tunnel) nextGeneration() {
+	t.genMu.Lock()
+	defer t.genMu.Unlock()
+	t.gen++
+	t.inflight = 0
+}
+
+// addInflight counts one more in-flight connection, but only if the
+// tunnel is still at gen: a dial that completed against a worker
+// which relaunched mid-dial belongs to the old generation and must
+// not count against the new one.
+func (t *tunnel) addInflight(gen uint64) bool {
+	t.genMu.Lock()
+	defer t.genMu.Unlock()
+	if t.gen != gen {
+		return false
+	}
+	t.inflight++
+	return true
+}
+
+// dropInflight releases one in-flight connection, but only if the
+// tunnel is still the generation that opened it: a relaunch resets
+// the count, so a stale close must not drive it negative.
+func (t *tunnel) dropInflight(gen uint64) {
+	t.genMu.Lock()
+	defer t.genMu.Unlock()
+	if t.gen == gen {
+		t.inflight--
+	}
+}
+
+// setHealthyIfGen stores the health flag, but only if the tunnel is
+// still at gen. The generation re-read and the store are one step
+// under genMu, so a relaunch cannot slip between them and let a
+// stale probe mark the new worker (Grok 14).
+func (t *tunnel) setHealthyIfGen(gen uint64, healthy bool) bool {
+	t.genMu.Lock()
+	defer t.genMu.Unlock()
+	if t.gen != gen {
+		return false
+	}
+	if healthy {
+		atomic.StoreInt32(&t.healthy, 1)
+	} else {
+		atomic.StoreInt32(&t.healthy, 0)
+	}
+	return true
 }
 
 // lockedBuffer is a bytes.Buffer safe for concurrent use.
@@ -310,13 +388,12 @@ func (p *Pool) retryDelay(class FailClass, backoff *time.Duration, localUntil *t
 // delivers the process exit error.
 //
 // Each launch bumps the tunnel's generation and resets its in-flight
-// count: results (probes, dials) captured against an older generation
-// must not be applied to the new worker (Swift Sprint 2, B1/B3 — a
-// slow probe landing on a relaunched worker that reused the port used
-// to mark it dead).
+// count as one step (nextGeneration): results (probes, dials)
+// captured against an older generation must not be applied to the
+// new worker (Swift Sprint 2, B1/B3 — a slow probe landing on a
+// relaunched worker that reused the port used to mark it dead).
 func (p *Pool) launch(t *tunnel) (chan error, error) {
-	atomic.AddUint64(&t.gen, 1)
-	atomic.StoreInt32(&t.inflight, 0)
+	t.nextGeneration()
 	args := []string{
 		// No user config file: ~/.ssh/config must not inject a
 		// conflicting ProxyCommand or ControlMaster. The setup
@@ -443,11 +520,11 @@ func (p *Pool) checkAll() {
 // probes that outlived a relaunch and local-fault probes (which say
 // nothing about the tunnel).
 func (p *Pool) checkOne(t *tunnel) {
-	gen := atomic.LoadUint64(&t.gen)
+	gen := t.loadGen()
 	healthy, class := p.probe(t)
 	// A probe that outlived a relaunch belongs to the old worker:
 	// ignore it instead of letting it mark the new worker.
-	if atomic.LoadUint64(&t.gen) != gen {
+	if t.loadGen() != gen {
 		p.log.Debug("stale probe result ignored", "tunnel", t.id)
 		return
 	}
@@ -459,11 +536,18 @@ func (p *Pool) checkOne(t *tunnel) {
 	}
 	was := atomic.LoadInt32(&t.healthy) == 1
 	if healthy != was {
+		// Re-read the generation immediately before the store:
+		// a relaunch between the probe and this store would
+		// otherwise let a stale result mark the new worker.
+		// setHealthyIfGen makes the re-read and the store one
+		// step, so no relaunch can slip between them.
+		if !t.setHealthyIfGen(gen, healthy) {
+			p.log.Debug("stale probe result ignored", "tunnel", t.id)
+			return
+		}
 		if healthy {
-			atomic.StoreInt32(&t.healthy, 1)
 			p.log.Info("tunnel healthy", "tunnel", t.id)
 		} else {
-			atomic.StoreInt32(&t.healthy, 0)
 			p.log.Warn("tunnel unhealthy", "tunnel", t.id, "class", string(class))
 		}
 	}
@@ -517,7 +601,7 @@ func (p *Pool) orderedTunnels() []*tunnel {
 		if hi != hj {
 			return hi
 		}
-		return atomic.LoadInt32(&out[i].inflight) < atomic.LoadInt32(&out[j].inflight)
+		return out[i].loadInflight() < out[j].loadInflight()
 	})
 	return out
 }
@@ -557,20 +641,22 @@ func (p *Pool) DialContext(ctx context.Context, network, address string) (net.Co
 }
 
 func (p *Pool) dialVia(t *tunnel, ctx context.Context, address string) (net.Conn, error) {
-	gen := atomic.LoadUint64(&t.gen)
+	gen := t.loadGen()
 	c, err := socks5Dial(ctx, t.socksAddr, address)
 	if err != nil {
 		return nil, err
 	}
 	// The worker relaunched mid-dial: this connection belongs to the
 	// old generation and must not count against the new one. The
-	// sentinel lets DialContext tell this apart from a real
-	// failure, so the new worker is not marked unhealthy for it.
-	if atomic.LoadUint64(&t.gen) != gen {
+	// check and the increment are one step (addInflight), so the
+	// increment can never land after a relaunch reset and strand
+	// a +1 on the new worker. The sentinel lets DialContext tell
+	// this apart from a real failure, so the new worker is not
+	// marked unhealthy for it.
+	if !t.addInflight(gen) {
 		c.Close()
 		return nil, fmt.Errorf("tunnel %d %w", t.id, errRelaunchedDuringDial)
 	}
-	atomic.AddInt32(&t.inflight, 1)
 	return &countedConn{Conn: c, t: t, gen: gen}, nil
 }
 
@@ -587,9 +673,7 @@ type countedConn struct {
 
 func (c *countedConn) Close() error {
 	c.once.Do(func() {
-		if atomic.LoadUint64(&c.t.gen) == c.gen {
-			atomic.AddInt32(&c.t.inflight, -1)
-		}
+		c.t.dropInflight(c.gen)
 	})
 	return c.Conn.Close()
 }
@@ -624,6 +708,10 @@ func socks5Dial(ctx context.Context, proxyAddr, target string) (net.Conn, error)
 	// in-flight Read/Write with an error instead of waiting for the
 	// deadline. Stopped (via the deferred call) once the handshake
 	// succeeds, so a later cancel cannot close the returned conn.
+	// NOTE: stop() returning false means the AfterFunc callback has
+	// already started — it does not wait for it — so the success
+	// path below checks the return value explicitly instead of
+	// relying on the deferred call (Grok 13).
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
 	fail := func(err error) (net.Conn, error) {
@@ -695,6 +783,18 @@ func socks5Dial(ctx context.Context, proxyAddr, target string) (net.Conn, error)
 	}
 	if _, err := io.CopyN(io.Discard, c, int64(skip)); err != nil {
 		return fail(err)
+	}
+	// The handshake completed, but the context may have expired at
+	// the same moment: if stop() returns false, the AfterFunc
+	// callback has already started closing this connection, so
+	// handing it out would return a dead conn (and dialVia would
+	// count it in-flight). Close it and report the context error
+	// instead. stop() returning false implies the context is done,
+	// so ctx.Err() is non-nil here. A second stop() from the
+	// deferred call above is a harmless no-op.
+	if !stop() {
+		c.Close()
+		return nil, ctx.Err()
 	}
 	_ = c.SetDeadline(time.Time{})
 	return c, nil
