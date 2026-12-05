@@ -23,6 +23,134 @@ all but a split-tunnel direct list) goes through the SSH tunnel via a
 userspace TCP stack, with a fail-closed kill switch and optional
 full-UDP relay.
 
+## Quick start
+
+```bash
+# 1. Build (Go 1.22+, stdlib only)
+CGO_ENABLED=0 go build -o sshvpn .
+
+# 2. Configure — copy the example and point it at your VPS
+cp config.example.json config.json
+# edit config.json: ssh.host, ssh.user, ssh.key_file (see below)
+
+# 3. Start (foreground; Ctrl-C stops it cleanly)
+./sshvpn up -c config.json
+
+# 4. Use it — egress must be the VPS, not this machine
+curl -s --socks5 127.0.0.1:1080 https://ifconfig.me
+curl -s -x http://127.0.0.1:8080 https://ifconfig.me
+dig +short @127.0.0.1 example.com
+```
+
+## Add a VPS (tunnel endpoint)
+
+A "VPS" here is just an SSH endpoint: any Linux host with `sshd`
+running. No software is installed on it (except `badvpn-udpgw` if
+you want full UDP relay — see below). To add one:
+
+```bash
+# 1. One dedicated keypair per machine. Never copy a private key
+#    between machines. Generate on the machine that runs sshvpn:
+ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N "" -C "<machine>-sshvpn"
+
+# 2. Authorize it on the VPS (append the public key):
+cat /root/.ssh/id_ed25519.pub
+#    → add that line to <user>@<vps>:~/.ssh/authorized_keys
+
+# 3. Test plain SSH first — if this fails, sshvpn will fail too:
+ssh -i /root/.ssh/id_ed25519 <user>@<vps> 'echo OK'
+
+# 4. Point the config at it (config.json):
+#    "ssh": { "host": "<vps-ip-or-hostname>", "user": "<user>",
+#             "key_file": "/root/.ssh/id_ed25519", ... }
+
+# 5. (Re)start:
+sudo systemctl restart sshvpn
+#    or, foreground: ./sshvpn down -c config.json && ./sshvpn up -c config.json
+```
+
+Switching to a different VPS later is the same steps 3–5: change
+`ssh.host` (and `key_file` if that VPS uses another key) and
+restart. The pool keeps 2 tunnels to the one configured host;
+there is no multi-endpoint failover inside one config.
+
+**Two endpoints at the same time** (e.g. Seoul + Tokyo): run a
+second instance from a second config file with its own `profile`,
+its own `pid_file`, and different listen ports — the three
+listeners cannot be shared. DNS `:53` can only be bound once, so
+the second instance must use another DNS port (e.g.
+`127.0.0.1:5353`) and its clients must point there. TUN mode is
+exclusive: only one instance may own `tun0` and the default route.
+For the second instance you also need a second systemd unit
+(copy `systemd/sshvpn.service`, change `ExecStart` to the second
+config and the unit name).
+
+**Full UDP relay (optional):** non-DNS UDP only works if
+`badvpn-udpgw` runs on the VPS (`--listen-addr 127.0.0.1:7300`,
+the default `udp.udpgw_addr`). Without it, sshvpn logs
+`udpgw not detected, non-DNS UDP will be dropped (TCP fallback)`
+and UDP apps must fall back to TCP. `badvpn` is not in Ubuntu
+apt; build it from source on the VPS
+(`cmake -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1`).
+
+## Two run modes
+
+| | Proxy-only (default) | TUN full-VPN (`"tun": {"enabled": true}`) |
+|---|---|---|
+| What it does | SOCKS5 `:1080` + HTTP `:8080` + DNS `:53` on localhost; apps must be configured to use them | `tun0` becomes the machine's default route; **all** traffic goes through the tunnel unless split-listed |
+| Routing changes | None | Default route → `tun0`; exception routes via the normal gateway for the SSH endpoint, management peers and split direct CIDRs |
+| Kill switch | Not applicable | nft `inet sshvpn` table drops anything that would leak; survives a crash (fail-closed) until `sshvpn cleanup` |
+| Needs | Any user (except DNS `:53`, which needs root) | Root / `CAP_NET_ADMIN` |
+| Test first | — | In a network namespace (`vpntest`), never on the management session's own namespace — see the verification section |
+
+## Start options
+
+Commands (all take `-c <config>`; default `config.json`):
+
+| Command | What it does |
+|---|---|
+| `sshvpn up -c config.json` | Start everything in the foreground (blocks until SIGINT/SIGTERM). Waits up to 45s for a healthy tunnel; exits if none appears. Refuses to start if the pidfile says an instance is already running. |
+| `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
+| `sshvpn status -c config.json` | Running or not; when running, shows profile, `user@host:port` (pool size), the three listen addresses and the TUN settings. |
+| `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
+| `sshvpn version` | Print the version (`0.4.0-phase4`). |
+
+Config reference (`config.json`; only `ssh.host` and `ssh.key_file`
+are required — everything else has a default):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `profile` | `""` | Name for this instance; recorded in the TUN state file and shown in logs/`status`. Use a distinct value per config when running two instances. |
+| `ssh.host` | — (required) | VPS address (IP or hostname). Prefer an IP literal: a hostname is resolved once by the system resolver at startup. |
+| `ssh.port` | `22` | SSH port on the VPS. |
+| `ssh.user` | `root` | SSH login user on the VPS. |
+| `ssh.key_file` | — (required) | Private key for this machine (dedicated keypair, see above). |
+| `ssh.pool_size` | `2` | Number of `ssh -D` tunnels kept up (clamped to 1–4). |
+| `ssh.server_alive_interval` | `10` (s) | SSH keepalive interval, passed to `ssh -o ServerAliveInterval=`. |
+| `ssh.server_alive_count_max` | `3` | Missed keepalives before ssh gives up the tunnel. |
+| `socks5.listen` | `127.0.0.1:1080` | SOCKS5 listen address. |
+| `http.listen` | `127.0.0.1:8080` | HTTP proxy listen address. |
+| `dns.listen` | `127.0.0.1:53` | Local DNS listen address (privileged port → run as root). |
+| `dns.upstreams` | `1.1.1.1:53`, `8.8.8.8:53` | Upstream resolvers, reached over TCP through the tunnel. |
+| `dns.cache_size` | `1024` | Cached answers (TTL-honouring). |
+| `tun` | disabled | `true` enables TUN mode with defaults, or an object (below). |
+| `tun.interface` | `tun0` | TUN device name. |
+| `tun.address` | `10.8.0.1/24` | Address assigned to the TUN device. |
+| `tun.mtu` | `1500` | TUN MTU. |
+| `tun.kill_switch` | `false` | Arm the nft kill switch in TUN mode. Must be opted into; the shipped example sets it `true`. |
+| `split.direct` | `[]` | CIDRs that bypass the tunnel (TUN exception routes + split-aware dial). |
+| `split.direct_file` | `""` | File with one CIDR per line (same effect; reloadable with SIGHUP in TUN mode). |
+| `udp.relay` | `false` | Enable the badvpn-udpgw full-UDP relay (needs udpgw on the VPS). |
+| `udp.udpgw_addr` | `127.0.0.1:7300` | udpgw address **on the VPS** (reached through the tunnel). |
+| `log_level` | `info` | `debug` / `info` / `warn` / `error`. |
+| `pid_file` | `sshvpn.pid` | Pidfile path; must differ per instance when running two. |
+
+Other runtime behaviour: `SIGHUP` reloads the split direct list
+(TUN mode only — any other config change needs a restart);
+`systemctl start/stop/restart sshvpn` wraps the same binary via
+`systemd/sshvpn.service` (installed disabled; `enable` it only if
+it should start on boot; `Restart=on-failure`, 5s delay).
+
 ## Architecture
 
 ```
@@ -196,18 +324,11 @@ CGO_ENABLED=0 go build -o sshvpn .
 
 ## Configure
 
-Copy `config.example.json` to `config.json` and set `ssh.host`,
-`ssh.user` and `ssh.key_file`. The key must already be authorized on
-the remote host. Defaults: pool size 2, SOCKS5 `127.0.0.1:1080`,
-HTTP `127.0.0.1:8080`, DNS `127.0.0.1:53`, upstreams
-`1.1.1.1:53` + `8.8.8.8:53`, log level `info`.
-
-TUN mode is enabled per config (`"tun": {"enabled": true, ...}`).
-The `tun` object takes `interface` (default `tun0`), `address`
-(default `10.8.0.1/24`), `mtu` (default 1500) and `kill_switch`
-(default false). `split.direct` lists CIDRs that bypass the tunnel;
-`udp.relay` enables the badvpn-udpgw relay (default udpgw address
-`127.0.0.1:7300` on the remote host).
+See [Start options](#start-options) for the full config reference.
+The short version: copy `config.example.json` to `config.json` and
+set `ssh.host`, `ssh.user` and `ssh.key_file` (adding a VPS is
+covered in [Add a VPS](#add-a-vps-tunnel-endpoint)). The key must
+already be authorized on the remote host.
 
 ## Deploy to a new machine
 
@@ -259,24 +380,9 @@ tunneling to Seoul (158.247.219.151), each with its own keypair.
 
 ## Run
 
-```bash
-# start (foreground, blocks until SIGINT/SIGTERM)
-./sshvpn up -c config.json
-
-# in another shell
-./sshvpn status -c config.json
-./sshvpn down -c config.json
-
-# remove stale TUN/nft artefacts after a crash (restores the default
-# route from /run/sshvpn-tun-gateway)
-./sshvpn cleanup -c config.json
-```
-
-Graceful shutdown kills the ssh children, closes the listeners and
-removes the pidfile. In TUN mode it also disarms the nft table,
-restores the default route and removes the exception routes.
-
-systemd:
+Commands are listed in [Start options](#start-options). The usual
+way to run it is the systemd service (proxy-only config, so it
+makes no routing changes):
 
 ```bash
 cp systemd/sshvpn.service /etc/systemd/system/sshvpn.service
@@ -288,6 +394,10 @@ systemctl is-active sshvpn
 The unit runs the proxy-only `config.json` (`tun` unset), so it makes
 no routing changes. It is installed disabled; enable it only if the
 service should start on boot.
+
+Graceful shutdown kills the ssh children, closes the listeners and
+removes the pidfile. In TUN mode it also disarms the nft table,
+restores the default route and removes the exception routes.
 
 ## Operate
 
