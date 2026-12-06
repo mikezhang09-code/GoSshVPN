@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 )
@@ -22,6 +23,10 @@ type Config struct {
 	PIDFile  string       `json:"pid_file"`
 }
 
+// DefaultProbeAddr is the address the tunnel health probe dials through
+// each tunnel's SOCKS listener (ssh.probe_addr when unset).
+const DefaultProbeAddr = "1.1.1.1:443"
+
 // SSHConfig describes the remote SSH endpoint and the tunnel pool.
 type SSHConfig struct {
 	Host                string `json:"host"`
@@ -31,11 +36,46 @@ type SSHConfig struct {
 	PoolSize            int    `json:"pool_size"`
 	ServerAliveInterval int    `json:"server_alive_interval"`
 	ServerAliveCountMax int    `json:"server_alive_count_max"`
+	// ProbeAddr is the address the health probe dials through each
+	// tunnel (host:port). Empty means DefaultProbeAddr.
+	ProbeAddr string `json:"probe_addr"`
+	// StrictHostKeyChecking selects the ssh host-key policy:
+	// "accept-new" (default) trusts a host key on first sight and
+	// then pins it; "yes" is strict — the key must already be in
+	// ~/.ssh/known_hosts (pre-seeded) or the tunnel fails to start.
+	StrictHostKeyChecking string `json:"strict_host_key_checking"`
+}
+
+// ProbeAddrOrDefault returns the health-probe address, defaulting to
+// DefaultProbeAddr when unset. Hand-built configs (tests) may leave
+// ProbeAddr empty; Load fills it in, so this is the defensive path.
+func (s SSHConfig) ProbeAddrOrDefault() string {
+	if s.ProbeAddr == "" {
+		return DefaultProbeAddr
+	}
+	return s.ProbeAddr
+}
+
+// StrictHostKeyCheckingMode returns the effective ssh host-key policy:
+// "accept-new" when unset, otherwise the configured value. Load
+// validates the value, so anything else here comes from a hand-built
+// config and is passed through verbatim.
+func (s SSHConfig) StrictHostKeyCheckingMode() string {
+	if s.StrictHostKeyChecking == "" {
+		return "accept-new"
+	}
+	return s.StrictHostKeyChecking
 }
 
 // ListenConfig is a single listen address.
 type ListenConfig struct {
 	Listen string `json:"listen"`
+	// MaxConns caps simultaneous connections (0 = unlimited).
+	MaxConns int `json:"max_conns"`
+	// RelayIdleTimeoutSeconds bounds how long a relayed connection
+	// may stay silent before it is closed (0 = disabled: a stalled
+	// relay is left alone, as before).
+	RelayIdleTimeoutSeconds int `json:"relay_idle_timeout_seconds"`
 }
 
 // DNSConfig describes the local DNS-over-TCP service.
@@ -139,6 +179,52 @@ func DefaultPIDFile(profile string) string {
 	return "sshvpn-" + SanitizeProfile(profile) + ".pid"
 }
 
+// IsLoopbackListen reports whether a listen address binds only the
+// loopback interface. An empty host (":1080", i.e. all interfaces), a
+// wildcard, a non-loopback IP, or an unparseable address all report
+// false — they are not loopback-only, so a warning is the safe
+// outcome. "localhost" counts as loopback.
+func IsLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ListenWarning names one service listening on a non-loopback address.
+type ListenWarning struct {
+	Service string
+	Addr    string
+}
+
+// NonLoopbackListens returns one entry per configured listen address
+// (socks5, http, dns) that is not loopback-only. Binding a proxy to a
+// non-loopback address exposes it to the local network, so callers
+// warn for each entry at startup.
+func (c *Config) NonLoopbackListens() []ListenWarning {
+	var out []ListenWarning
+	for _, e := range []struct {
+		service, addr string
+	}{
+		{"socks5", c.SOCKS5.Listen},
+		{"http", c.HTTP.Listen},
+		{"dns", c.DNS.Listen},
+	} {
+		if e.addr != "" && !IsLoopbackListen(e.addr) {
+			out = append(out, ListenWarning{Service: e.service, Addr: e.addr})
+		}
+	}
+	return out
+}
+
 // Load reads and validates a JSON config file, applying defaults.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
@@ -170,6 +256,29 @@ func Load(path string) (*Config, error) {
 	}
 	if c.SSH.ServerAliveCountMax <= 0 {
 		c.SSH.ServerAliveCountMax = 3
+	}
+	if c.SSH.ProbeAddr == "" {
+		c.SSH.ProbeAddr = DefaultProbeAddr
+	}
+	switch c.SSH.StrictHostKeyChecking {
+	case "", "accept-new", "yes":
+		if c.SSH.StrictHostKeyChecking == "" {
+			c.SSH.StrictHostKeyChecking = "accept-new"
+		}
+	default:
+		return nil, fmt.Errorf("ssh.strict_host_key_checking must be \"accept-new\" or \"yes\", got %q", c.SSH.StrictHostKeyChecking)
+	}
+	if c.SOCKS5.MaxConns < 0 {
+		c.SOCKS5.MaxConns = 0
+	}
+	if c.SOCKS5.RelayIdleTimeoutSeconds < 0 {
+		c.SOCKS5.RelayIdleTimeoutSeconds = 0
+	}
+	if c.HTTP.MaxConns < 0 {
+		c.HTTP.MaxConns = 0
+	}
+	if c.HTTP.RelayIdleTimeoutSeconds < 0 {
+		c.HTTP.RelayIdleTimeoutSeconds = 0
 	}
 	if c.SOCKS5.Listen == "" {
 		c.SOCKS5.Listen = "127.0.0.1:1080"

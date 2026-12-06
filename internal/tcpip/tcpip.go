@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"sync"
 )
 
 // TCP flag bits.
@@ -205,14 +206,16 @@ func MSSOption(mss uint16) []byte {
 }
 
 func tcpChecksum(src, dst net.IP, seg []byte) uint16 {
-	pseudo := make([]byte, 12+len(seg))
+	pseudo := getPseudoBuf(12 + len(seg))
 	copy(pseudo[0:4], src.To4())
 	copy(pseudo[4:8], dst.To4())
 	pseudo[8] = 0
 	pseudo[9] = 6 // TCP
 	binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(seg)))
 	copy(pseudo[12:], seg)
-	return Checksum(pseudo)
+	sum := Checksum(pseudo)
+	putPseudoBuf(pseudo)
+	return sum
 }
 
 // UDPHeader is a parsed UDP header.
@@ -251,7 +254,7 @@ func BuildUDP(src, dst net.IP, srcPort, dstPort uint16, payload []byte) []byte {
 }
 
 func udpChecksum(src, dst net.IP, dgram []byte) uint16 {
-	pseudo := make([]byte, 12+len(dgram))
+	pseudo := getPseudoBuf(12 + len(dgram))
 	copy(pseudo[0:4], src.To4())
 	copy(pseudo[4:8], dst.To4())
 	pseudo[8] = 0
@@ -259,8 +262,47 @@ func udpChecksum(src, dst net.IP, dgram []byte) uint16 {
 	binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(dgram)))
 	copy(pseudo[12:], dgram)
 	sum := Checksum(pseudo)
+	putPseudoBuf(pseudo)
 	if sum == 0 {
 		return 0xffff // transmitted zero means "no checksum"; avoid it
 	}
 	return sum
+}
+
+// pseudoBufPool recycles the scratch buffers used to build the
+// pseudo-header + segment inputs to Checksum (tcpChecksum,
+// udpChecksum). Those were a fresh allocation per segment — one per
+// packet in both directions — so a busy tunnel allocated constantly.
+// A pooled buffer is only ever used synchronously inside one
+// checksum call: the result is a uint16, and neither the segment nor
+// the datagram keeps a reference to the buffer, so returning it to
+// the pool cannot alias live data.
+//
+// maxPooledPseudoBuf caps the retained size: a pseudo-header is 12
+// bytes plus one segment, and a segment cannot exceed a full-size IP
+// packet, so anything larger is a caller error in the making and is
+// dropped instead of being parked in the pool.
+const maxPooledPseudoBuf = 65535 + 12
+
+var pseudoBufPool = sync.Pool{New: func() any { return make([]byte, 0, 1024) }}
+
+// getPseudoBuf returns a scratch buffer of exactly n bytes, reused
+// from the pool when one fits. A pooled buffer that is too small is
+// discarded (not grown in place: growing would keep a too-small
+// buffer out of the pool and allocate anyway).
+func getPseudoBuf(n int) []byte {
+	if b, ok := pseudoBufPool.Get().([]byte); ok && cap(b) >= n {
+		return b[:n]
+	}
+	return make([]byte, n)
+}
+
+// putPseudoBuf returns a scratch buffer to the pool for reuse.
+// Oversized buffers are dropped so one jumbo segment cannot pin a
+// large allocation in the pool forever.
+func putPseudoBuf(b []byte) {
+	if cap(b) > maxPooledPseudoBuf {
+		return
+	}
+	pseudoBufPool.Put(b[:0])
 }

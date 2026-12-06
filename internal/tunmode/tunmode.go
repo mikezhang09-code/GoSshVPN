@@ -240,10 +240,33 @@ func (m *Mode) writeTun(pkt []byte) {
 	_, _ = m.dev.Write(pkt)
 }
 
+// readBufPool recycles the 64 KiB read buffer of the packet loop.
+// The loop runs for the lifetime of TUN mode, so the saving is one
+// allocation per Start rather than one per packet — the per-packet
+// copy below is deliberately NOT pooled: handleUDP hands the copy to
+// an async DNS goroutine and the TCP stack retains segment data, so
+// a pooled packet buffer could be overwritten while still in use.
+// The read buffer itself is never retained past one iteration: every
+// packet is copied out of it before handle runs, so returning it to
+// the pool on loop exit cannot alias live data.
+var readBufPool = sync.Pool{New: func() any { return make([]byte, 65535) }}
+
+// getReadBuf returns a 64 KiB read buffer from the pool.
+func getReadBuf() []byte { return readBufPool.Get().([]byte) }
+
+// putReadBuf returns a read buffer to the pool. Only buffers of the
+// pool size are accepted, so a foreign slice can never be parked.
+func putReadBuf(b []byte) {
+	if len(b) == 65535 {
+		readBufPool.Put(b)
+	}
+}
+
 // readLoop reads packets from the TUN device and dispatches them.
 func (m *Mode) readLoop() {
 	defer m.wg.Done()
-	buf := make([]byte, 65535)
+	buf := getReadBuf()
+	defer putReadBuf(buf)
 	for {
 		select {
 		case <-m.stopCh:

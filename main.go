@@ -95,6 +95,12 @@ func cmdUp(args []string) {
 	}
 	logger := log.New(log.ParseLevel(cfg.LogLevel))
 	logger.Info("sshvpn starting", "version", version, "profile", cfg.Profile, "ssh_host", cfg.SSH.Host, "tun", cfg.Tun.Enabled)
+	// A proxy bound to a non-loopback address is reachable from the
+	// local network, not just this machine: warn for each one so a
+	// typo in a listen address does not silently expose the tunnel.
+	for _, w := range cfg.NonLoopbackListens() {
+		logger.Warn("listening on non-loopback address", "service", w.Service, "addr", w.Addr)
+	}
 
 	p := pool.New(cfg.SSH, logger)
 	if err := p.Start(); err != nil {
@@ -131,14 +137,16 @@ func cmdUp(args []string) {
 		p.Stop()
 		os.Exit(1)
 	}
-	s5 := &socks5.Server{Addr: cfg.SOCKS5.Listen, Dial: routeDialFn, Log: logger}
+	s5 := &socks5.Server{Addr: cfg.SOCKS5.Listen, Dial: routeDialFn, Log: logger,
+		MaxConns: cfg.SOCKS5.MaxConns, RelayIdleTimeout: time.Duration(cfg.SOCKS5.RelayIdleTimeoutSeconds) * time.Second}
 	if err := s5.Start(); err != nil {
 		logger.Error("SOCKS5 start failed", "err", err)
 		ds.Stop()
 		p.Stop()
 		os.Exit(1)
 	}
-	hp := &httpproxy.Server{Addr: cfg.HTTP.Listen, Dial: routeDialFn, Log: logger}
+	hp := &httpproxy.Server{Addr: cfg.HTTP.Listen, Dial: routeDialFn, Log: logger,
+		MaxConns: cfg.HTTP.MaxConns, RelayIdleTimeout: time.Duration(cfg.HTTP.RelayIdleTimeoutSeconds) * time.Second}
 	if err := hp.Start(); err != nil {
 		logger.Error("HTTP proxy start failed", "err", err)
 		s5.Stop()
