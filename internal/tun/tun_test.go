@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -653,5 +654,78 @@ func TestStateOwnerAliveAt(t *testing.T) {
 	path = writeOwnerState(t, svpn.Process.Pid)
 	if alive, pid := stateOwnerAliveAt(path); !alive || pid != svpn.Process.Pid {
 		t.Fatalf("stateOwnerAliveAt(sshvpn owner) = (%v, %d), want (true, %d)", alive, pid, svpn.Process.Pid)
+	}
+}
+
+// TestNetworkFingerprintLocalFault (Sprint D, D4-c): the watcher
+// reports a local-path fault when the managed exception route is
+// missing (the kernel flushed it when the link went down — the
+// flap-trap condition), or when the physical interface itself
+// reports DOWN. A missing route means nothing in proxy-only mode,
+// where no exception route is ever installed; a down interface
+// means the local path is down in either mode.
+func TestNetworkFingerprintLocalFault(t *testing.T) {
+	up := networkFingerprint{sshGW: "10.200.0.1", sshDev: "veth-test", addr: "10.200.0.2", link: "UP,BROADCAST,MULTICAST,UP,LOWER_UP", excRoute: "158.247.219.151 via 10.200.0.1 dev veth-test"}
+	routeGone := networkFingerprint{sshDev: "tun0", addr: "10.8.0.1", link: "UP,BROADCAST,MULTICAST,UP,LOWER_UP", defRoutes: "default dev tun0 scope link", excRoute: ""}
+	linkDown := networkFingerprint{sshGW: "10.200.0.1", sshDev: "veth-test", addr: "10.200.0.2", link: "DOWN,BROADCAST,MULTICAST", excRoute: "158.247.219.151 via 10.200.0.1 dev veth-test"}
+	noLinkInfo := networkFingerprint{sshDev: "tun0", excRoute: "x"}
+	cases := []struct {
+		name  string
+		fp    networkFingerprint
+		watch bool
+		want  bool
+	}{
+		{"healthy", up, true, false},
+		{"route missing (flap trap)", routeGone, true, true},
+		{"route missing, proxy mode", routeGone, false, false},
+		{"link down, route present", linkDown, true, true},
+		{"link down, proxy mode", linkDown, false, true},
+		{"no link info", noLinkInfo, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.fp.localFault(tc.watch); got != tc.want {
+				t.Fatalf("localFault(watch=%v) = %v, want %v", tc.watch, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestWatchNetworkChangesReportsLocalFault (Sprint D, D4-c): drives
+// the real watcher against this machine's routing table. With no
+// SSH host and route-watching on, the exception route is always
+// missing, so the flap trap fires on every tick and each fire
+// reports a local fault; with route-watching off and a stable
+// fingerprint, it never fires at all. The `ip` lookups are
+// read-only; the test asserts only on the fire/fault signal, not
+// on any particular route or gateway.
+func TestWatchNetworkChangesReportsLocalFault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	faults := make(chan bool, 16)
+	go WatchNetworkChanges(ctx, 50*time.Millisecond, "", true, func(_ net.IP, _ string, localFault bool) {
+		faults <- localFault
+	})
+	select {
+	case fault := <-faults:
+		if !fault {
+			t.Fatal("watcher fire with a missing exception route reported localFault=false, want true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not fire with a missing exception route")
+	}
+	cancel()
+
+	// Route-watching off: a stable fingerprint never fires.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	fired := make(chan struct{}, 1)
+	go WatchNetworkChanges(ctx2, 50*time.Millisecond, "", false, func(_ net.IP, _ string, _ bool) {
+		fired <- struct{}{}
+	})
+	select {
+	case <-fired:
+		t.Fatal("watcher fired with route-watching off and a stable fingerprint")
+	case <-ctx2.Done():
 	}
 }

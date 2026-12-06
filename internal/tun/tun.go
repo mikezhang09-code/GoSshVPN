@@ -890,6 +890,16 @@ func InterfaceAddr(iface string) (net.IP, error) {
 	return nil, fmt.Errorf("no IPv4 address on %s", iface)
 }
 
+// FlapRetryWarnInterval bounds how often the flap-trap rebuild
+// retry logs its failure: while the link is genuinely down the
+// watcher fires every 2s and every rebuild fails, so an
+// unthrottled WARN would repeat every tick (052002f noise). The
+// first failure logs at once; repeats are dropped for this long,
+// then one reminder per interval (see log.WarnThrottled). Shared
+// by RebuildExceptions and the tunmode watcher callback, which
+// report the same failure under the same message.
+const FlapRetryWarnInterval = 30 * time.Second
+
 // RebuildExceptions re-installs the exception routes (SSH endpoint,
 // management peers, split direct CIDRs) via a new gateway after the
 // network changed (new default gateway or new interface address). The
@@ -988,12 +998,17 @@ func (d *Device) RebuildExceptions(gw net.IP, iface string, sshHost string, dire
 	v4, v6 := splitCIDRs(dsts)
 	if len(v4) > 0 {
 		if err := runRouteBatch(false, routeBatchScript("add", v4, exceptionRouteArgs(gw, iface))); err != nil {
-			d.log.Warn("exception route rebuild failed", "err", err)
+			// Throttled (D4-b): the flap trap retries this
+			// every 2s while the link is down, and every
+			// attempt fails the same way — one WARN per
+			// tick drowns the log. First failure logs at
+			// once, then one reminder per interval.
+			d.log.WarnThrottled(FlapRetryWarnInterval, "exception route rebuild failed", "err", err)
 		}
 	}
 	if v6ok && len(v6) > 0 && (gw6 != nil || iface6 != "") {
 		if err := runRouteBatch(true, routeBatchScript("add", v6, exceptionRouteArgs(gw6, iface6))); err != nil {
-			d.log.Warn("exception route rebuild failed (IPv6)", "err", err)
+			d.log.WarnThrottled(FlapRetryWarnInterval, "exception route rebuild failed (IPv6)", "err", err)
 		}
 	}
 	for _, c := range dsts {
@@ -1112,6 +1127,31 @@ type networkFingerprint struct {
 	excRoute  string // `ip route show <sshHost>`: the exception route itself; empty when it is gone
 }
 
+// localFault reports whether this fingerprint shows a local-path
+// fault: the managed exception route is missing (the kernel
+// flushes it when the physical link goes down — the flap-trap
+// condition), or the physical interface itself reports DOWN.
+// Either means packets to the SSH host cannot leave this machine,
+// so a tunnel death observed now is local, not remote (Sprint D,
+// D4-c). watchMissingRoute gates the route check: in proxy-only
+// mode no exception route is ever installed, so a missing route
+// there says nothing about the link.
+func (fp networkFingerprint) localFault(watchMissingRoute bool) bool {
+	if watchMissingRoute && fp.excRoute == "" {
+		return true
+	}
+	return linkIsDown(fp.link)
+}
+
+// linkIsDown reports whether a parseLinkState result
+// ("state,flags", e.g. "DOWN,BROADCAST,MULTICAST" or
+// "UP,...,UP,LOWER_UP") shows the interface down. An empty or
+// unknown link state is not down.
+func linkIsDown(link string) bool {
+	state, _, _ := strings.Cut(link, ",")
+	return state == "DOWN"
+}
+
 // parseLinkState extracts the operstate + flags from `ip link show`
 // output, e.g. "UP,LOWER_UP" or "DOWN". Split out for unit testing.
 func parseLinkState(out string) string {
@@ -1223,12 +1263,19 @@ func shouldFire(prev, next networkFingerprint, watchMissingRoute bool) bool {
 // path: the caller rebuilds exception routes and nudges the pool to
 // retry.
 //
+// localFault tells the caller whether the watcher currently sees a
+// local-path fault (the managed exception route missing, or the
+// physical interface down). The caller passes it to the pool so a
+// tunnel death during the fault is classified local, not remote
+// (D4-c): ssh cannot tell a reset caused by local link loss from a
+// remote reset, and the error text alone reads remote.
+//
 // watchMissingRoute enables the flap-trap retry: fire on every tick
 // while the exception route is missing, so a rebuild is retried until
 // it succeeds. Pass true only when the caller installs exception
 // routes (TUN mode); in proxy-only mode no exception route exists,
 // and passing true would fire (and Nudge) on every tick forever.
-func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost string, watchMissingRoute bool, onChange func(gw net.IP, dev string)) {
+func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost string, watchMissingRoute bool, onChange func(gw net.IP, dev string, localFault bool)) {
 	prev := currentFingerprint(sshHost)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -1247,7 +1294,7 @@ func WatchNetworkChanges(ctx context.Context, interval time.Duration, sshHost st
 		if gw == "" {
 			gw = next.sshGW
 		}
-		onChange(net.ParseIP(gw), next.sshDev)
+		onChange(net.ParseIP(gw), next.sshDev, next.localFault(watchMissingRoute))
 	}
 }
 

@@ -22,6 +22,9 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -669,5 +672,118 @@ func TestCheckOneDiscardsStaleResultOnGenerationChange(t *testing.T) {
 	if failures.Load() != 0 {
 		f, _ := firstFailure.Load().(string)
 		t.Fatalf("%d/%d iterations failed: %s", failures.Load(), iterations, f)
+	}
+}
+
+// TestLaunchStopDuringLaunchRace (Sprint D, D4-a).
+//
+// Before the fix, launch published t.cmd under t.mu and then called
+// cmd.Start() outside the lock, while Stop read t.cmd.Process under
+// t.mu: a Stop landing between the publish and the Process write
+// raced on cmd.Process. The fix publishes t.cmd only after Start
+// succeeds, so cmd.Process is fully written before any reader can
+// reach it through t.cmd (the publish lock release happens-before
+// Stop's lock acquire).
+//
+// The race window is the fork+exec of the fake ssh (a re-exec of
+// this test binary — milliseconds wide), so a real p.Stop() called
+// at a random point in the first few milliseconds of a launch
+// lands in it often. Over 200 iterations -race reports the old
+// code's concurrent read/write of cmd.Process, and the fixed code
+// stays clean. Each iteration's launch must end promptly with
+// "stopping" or "exited early" — both mean Stop landed mid-launch,
+// because the fake ssh never exits on its own in "hang" mode —
+// which pins that the test exercised the window instead of
+// stopping after the launch had already finished.
+func TestLaunchStopDuringLaunchRace(t *testing.T) {
+	installFakeSSH(t)
+	t.Setenv("GO_TEST_FAKE_SSH_MODE", "hang")
+	pidFile := filepath.Join(t.TempDir(), "pids")
+	t.Setenv("GO_TEST_FAKE_SSH_PIDFILE", pidFile)
+
+	old := listenerTimeout
+	listenerTimeout = 2 * time.Second
+	defer func() { listenerTimeout = old }()
+
+	const iterations = 200
+	var stopping, exitedEarly, squats int
+	for i := 0; i < iterations; {
+		p := New(testSSHConfig(), testLogger())
+		port, err := freePort()
+		if err != nil {
+			t.Fatalf("iteration %d: freePort: %v", i, err)
+		}
+		tun := &tunnel{id: 0, socksAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+		// p.tunnels must hold the tunnel so Stop signals it via
+		// t.cmd (the read under test), not just via stopCh.
+		p.tunnels = []*tunnel{tun}
+		type launchResult struct {
+			waitCh chan error
+			err    error
+		}
+		errCh := make(chan launchResult, 1)
+		go func() {
+			waitCh, err := p.launch(tun)
+			errCh <- launchResult{waitCh, err}
+		}()
+		go func() {
+			// Jitter the Stop across the first 3ms: the
+			// publish→Start window is the fork+exec of the
+			// fake ssh, i.e. the first milliseconds of the
+			// launch.
+			time.Sleep(time.Duration(rand.Int64N(3)) * time.Millisecond)
+			p.Stop()
+		}()
+		select {
+		case res := <-errCh:
+			if res.err == nil {
+				// Spurious success: something else
+				// grabbed this just-freed ephemeral
+				// port — under `go test ./...` other
+				// packages' test binaries run in
+				// parallel and can bind it as a
+				// listener between freePort and the
+				// first dial — so launch's dial
+				// succeeded against a foreign
+				// listener. The fake ssh never
+				// listens in "hang" mode, so this
+				// iteration proves nothing: kill the
+				// child (Stop may already have run,
+				// before the publish) and retry it
+				// on a fresh port.
+				squats++
+				if squats > 10 {
+					t.Fatalf("too many squatted ports (%d); the test is not exercising launch/Stop", squats)
+				}
+				t.Logf("iteration %d: port %d squatted by a foreign listener, retrying", i, port)
+				tun.mu.Lock()
+				cmd := tun.cmd
+				tun.mu.Unlock()
+				if cmd != nil {
+					killChild(cmd, res.waitCh)
+				}
+				continue
+			}
+			switch {
+			case strings.Contains(res.err.Error(), "stopping"):
+				stopping++
+			case strings.Contains(res.err.Error(), "exited early"):
+				exitedEarly++
+			default:
+				t.Fatalf("iteration %d: launch err = %v, want stopping or exited early", i, res.err)
+			}
+			i++
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: launch did not return after Stop", i)
+		}
+	}
+	t.Logf("launch/Stop race: %d iterations, %d stopping, %d exited early, %d squatted ports retried",
+		iterations, stopping, exitedEarly, squats)
+	if stopping+exitedEarly != iterations {
+		t.Fatalf("only %d/%d launches ended via Stop", stopping+exitedEarly, iterations)
+	}
+	// No child may be left behind.
+	for _, pid := range readPIDs(t, pidFile) {
+		assertProcessGone(t, pid, 5*time.Second)
 	}
 }

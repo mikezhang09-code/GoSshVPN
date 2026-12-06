@@ -133,11 +133,24 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	// and nudge the pool to retry immediately instead of waiting
 	// out its backoff.
 	m.watchCtx, m.watchCancel = context.WithCancel(context.Background())
-	go tun.WatchNetworkChanges(m.watchCtx, 2*time.Second, m.cfg.SSH.Host, true, func(gw net.IP, dev string) {
+	go tun.WatchNetworkChanges(m.watchCtx, 2*time.Second, m.cfg.SSH.Host, true, func(gw net.IP, dev string, localFault bool) {
 		logger.Info("network change detected", "gateway", gw.String(), "dev", dev)
+		// Tell the pool whether the local path is at fault
+		// (D4-c): a tunnel death while the link is down is
+		// local, not remote, even though ssh's stderr reads
+		// remote ("Connection reset by peer"). The flag is
+		// refreshed on every fire, so it tracks the fault
+		// episode — true through the down window, false
+		// again once a rebuild restores the route.
+		p.SetLocalFault(localFault)
 		mgmt := killswitch.ManagementPeers()
 		if err := m.dev.RebuildExceptions(gw, dev, m.cfg.SSH.Host, m.router.CIDRs(), mgmt); err != nil {
-			logger.Warn("exception route rebuild failed", "err", err)
+			// Throttled (D4-b): the flap trap retries this
+			// every 2s while the link is down, and a
+			// gateway-less rebuild fails the same way each
+			// time. Same message as the warn inside
+			// RebuildExceptions, so both share one slot.
+			logger.WarnThrottled(tun.FlapRetryWarnInterval, "exception route rebuild failed", "err", err)
 		}
 		if err := killswitch.Rearm(killswitch.Params{
 			Interface: m.dev.Name,
