@@ -398,6 +398,36 @@ func (p *Pool) retryDelay(class FailClass, backoff *time.Duration, localUntil *t
 	return d
 }
 
+// sshArgs builds the ssh command line for one tunnel. Split out from
+// launch so the host-key policy (and the rest of the invocation) is
+// unit-testable without spawning ssh.
+//
+//   - -F /dev/null: ~/.ssh/config must not inject a conflicting
+//     ProxyCommand or ControlMaster. The setup relies on nothing
+//     from it — key (-i) and host-key policy are explicit below,
+//     and known_hosts keeps its default (~/.ssh/known_hosts).
+//   - StrictHostKeyChecking comes from cfg: "accept-new" (default)
+//     trusts a host key on first sight and pins it afterwards;
+//     "yes" is strict against pre-seeded known_hosts — a host whose
+//     key is not already there fails to start.
+func (p *Pool) sshArgs(t *tunnel) []string {
+	return []string{
+		"-F", "/dev/null",
+		"-N",
+		"-D", t.socksAddr,
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=" + p.cfg.StrictHostKeyCheckingMode(),
+		"-o", "IdentitiesOnly=yes",
+		"-o", "ExitOnForwardFailure=yes",
+		"-o", "ConnectTimeout=15",
+		"-o", fmt.Sprintf("ServerAliveInterval=%d", p.cfg.ServerAliveInterval),
+		"-o", fmt.Sprintf("ServerAliveCountMax=%d", p.cfg.ServerAliveCountMax),
+		"-i", p.cfg.KeyFile,
+		"-p", strconv.Itoa(p.cfg.Port),
+		fmt.Sprintf("%s@%s", p.cfg.User, p.cfg.Host),
+	}
+}
+
 // launch starts one ssh process and waits until its SOCKS listener accepts
 // connections (or the process exits early). It returns a channel that
 // delivers the process exit error.
@@ -409,26 +439,7 @@ func (p *Pool) retryDelay(class FailClass, backoff *time.Duration, localUntil *t
 // relaunched worker that reused the port used to mark it dead).
 func (p *Pool) launch(t *tunnel) (chan error, error) {
 	t.nextGeneration()
-	args := []string{
-		// No user config file: ~/.ssh/config must not inject a
-		// conflicting ProxyCommand or ControlMaster. The setup
-		// relies on nothing from it — key (-i) and host-key
-		// policy are explicit below, and known_hosts keeps its
-		// default (~/.ssh/known_hosts).
-		"-F", "/dev/null",
-		"-N",
-		"-D", t.socksAddr,
-		"-o", "BatchMode=yes",
-		"-o", "StrictHostKeyChecking=accept-new",
-		"-o", "IdentitiesOnly=yes",
-		"-o", "ExitOnForwardFailure=yes",
-		"-o", "ConnectTimeout=15",
-		"-o", fmt.Sprintf("ServerAliveInterval=%d", p.cfg.ServerAliveInterval),
-		"-o", fmt.Sprintf("ServerAliveCountMax=%d", p.cfg.ServerAliveCountMax),
-		"-i", p.cfg.KeyFile,
-		"-p", strconv.Itoa(p.cfg.Port),
-		fmt.Sprintf("%s@%s", p.cfg.User, p.cfg.Host),
-	}
+	args := p.sshArgs(t)
 	cmd := exec.Command("ssh", args...)
 	// Own process group + parent-death SIGKILL (see sshSysProcAttr):
 	// a crash of sshvpn must not leave this ssh -D behind.
@@ -568,13 +579,14 @@ func (p *Pool) checkOne(t *tunnel) {
 	}
 }
 
-// probe dials a well-known address through the tunnel's SOCKS listener.
+// probe dials the configured probe address (ssh.probe_addr,
+// default 1.1.1.1:443) through the tunnel's SOCKS listener.
 // It returns the result plus the failure class (FailLocal when the
 // failure is on this machine, e.g. the SOCKS listener itself is gone).
 func (p *Pool) probe(t *tunnel) (bool, FailClass) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := socks5Dial(ctx, t.socksAddr, "1.1.1.1:443")
+	c, err := socks5Dial(ctx, t.socksAddr, p.cfg.ProbeAddrOrDefault())
 	if err != nil {
 		return false, ClassifyDialError(err, "")
 	}

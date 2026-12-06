@@ -55,6 +55,22 @@ func TestFakeSSH(t *testing.T) {
 	if os.Getenv("GO_TEST_FAKE_SSH") != "1" {
 		return
 	}
+	// Record the ssh argv (after the "--" separator the wrapper
+	// inserts) for tests that assert on the constructed command
+	// line, e.g. the StrictHostKeyChecking mode.
+	if argsFile := os.Getenv("GO_TEST_FAKE_SSH_ARGSFILE"); argsFile != "" {
+		args := os.Args
+		for i, a := range args {
+			if a == "--" {
+				args = args[i+1:]
+				break
+			}
+		}
+		if f, err := os.OpenFile(argsFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			fmt.Fprintln(f, strings.Join(args, " "))
+			f.Close()
+		}
+	}
 	mode := os.Getenv("GO_TEST_FAKE_SSH_MODE")
 	var socksAddr string
 	for i, a := range os.Args {

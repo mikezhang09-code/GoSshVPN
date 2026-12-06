@@ -8,10 +8,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sshvpn/internal/log"
@@ -27,6 +29,20 @@ type Server struct {
 	Dial DialFunc
 	Log  *log.Logger
 
+	// MaxConns caps simultaneous client connections (0 = unlimited).
+	// A connection past the cap is closed at once instead of being
+	// queued: the cap bounds handler goroutines and upstream dials.
+	MaxConns int
+	// RelayIdleTimeout bounds how long a relayed connection may stay
+	// silent before it is closed (0 = disabled: a stalled relay is
+	// left alone, as before). It is a silence budget, not a total
+	// lifetime: the deadline is refreshed on every read.
+	RelayIdleTimeout time.Duration
+
+	// sem bounds accepted connections when MaxConns > 0. Acquired in
+	// the accept loop (so the count is exact) and released when the
+	// handler returns. Nil when unlimited.
+	sem  chan struct{}
 	ln   net.Listener
 	done chan struct{}
 	wg   sync.WaitGroup
@@ -40,6 +56,9 @@ func (s *Server) Start() error {
 	}
 	s.ln = ln
 	s.done = make(chan struct{})
+	if s.MaxConns > 0 {
+		s.sem = make(chan struct{}, s.MaxConns)
+	}
 	s.wg.Add(1)
 	go s.acceptLoop()
 	s.Log.Info("SOCKS5 listening", "addr", s.Addr)
@@ -69,9 +88,21 @@ func (s *Server) acceptLoop() {
 				continue
 			}
 		}
+		if s.sem != nil {
+			select {
+			case s.sem <- struct{}{}:
+			default:
+				s.Log.Debug("SOCKS5 connection limit reached", "max", s.MaxConns, "from", c.RemoteAddr())
+				c.Close()
+				continue
+			}
+		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			if s.sem != nil {
+				defer func() { <-s.sem }()
+			}
 			s.handle(c)
 		}()
 	}
@@ -167,7 +198,78 @@ func (s *Server) handle(client net.Conn) {
 		return
 	}
 	s.Log.Debug("SOCKS5 CONNECT", "from", client.RemoteAddr(), "target", target)
+	if s.RelayIdleTimeout > 0 {
+		timer := newIdleTimer(s.RelayIdleTimeout)
+		relay.Relay(&idleConn{Conn: client, timer: timer}, &idleConn{Conn: upstream, timer: timer})
+		return
+	}
 	relay.Relay(client, upstream)
+}
+
+// idleTimer tracks the last activity across both directions of one
+// relay, so the idle timeout means whole-relay silence: traffic in
+// either direction keeps the relay alive (a one-way upload with a
+// silent upstream must not be cut off), and only silence in both
+// directions for the full timeout aborts it.
+type idleTimer struct {
+	last    atomic.Int64 // UnixNano of the last byte read
+	timeout time.Duration
+}
+
+func newIdleTimer(timeout time.Duration) *idleTimer {
+	t := &idleTimer{timeout: timeout}
+	t.last.Store(time.Now().UnixNano())
+	return t
+}
+
+func (t *idleTimer) mark() { t.last.Store(time.Now().UnixNano()) }
+
+func (t *idleTimer) deadline() time.Time {
+	return time.Unix(0, t.last.Load()).Add(t.timeout)
+}
+
+// idleConn refreshes the read deadline from the relay's shared idle
+// timer on every Read, so a relay that goes silent in both
+// directions for the timeout is aborted instead of parking the
+// handler goroutine (and both connections) forever. A live relay
+// refreshes the deadline on every read and is unaffected. CloseWrite
+// is forwarded so relay.Relay can still half-close the underlying
+// connection.
+type idleConn struct {
+	net.Conn
+	timer *idleTimer
+}
+
+func (c *idleConn) Read(b []byte) (int, error) {
+	// A blocked Read holds the deadline set when it started, so a
+	// mark from the other direction cannot extend it: on a timeout,
+	// re-check the shared timer and retry with a fresh deadline
+	// when the relay has been active since, and only report the
+	// timeout once the whole relay has been silent for the full
+	// timeout.
+	for {
+		_ = c.Conn.SetReadDeadline(c.timer.deadline())
+		n, err := c.Conn.Read(b)
+		if n > 0 {
+			c.timer.mark()
+			return n, err
+		}
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && time.Now().Before(c.timer.deadline()) {
+				continue
+			}
+			return n, err
+		}
+		return n, err
+	}
+}
+
+func (c *idleConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 // buildReply renders a SOCKS5 success reply using the upstream local address.
