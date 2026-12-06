@@ -35,6 +35,7 @@ import (
 	"sshvpn/internal/log"
 	"sshvpn/internal/pool"
 	"sshvpn/internal/proc"
+	"sshvpn/internal/runstate"
 	"sshvpn/internal/socks5"
 	"sshvpn/internal/split"
 	"sshvpn/internal/tun"
@@ -93,8 +94,12 @@ func cmdUp(args []string) {
 		fmt.Fprintf(os.Stderr, "sshvpn already running (pid %d)\n", pid)
 		os.Exit(1)
 	}
+	// The run ID identifies this `up` invocation (Sprint D, D3):
+	// it is logged here, published to the run-state file below for
+	// `status`, and never reused by another run.
+	runID := runstate.NewRunID()
 	logger := log.New(log.ParseLevel(cfg.LogLevel))
-	logger.Info("sshvpn starting", "version", version, "profile", cfg.Profile, "ssh_host", cfg.SSH.Host, "tun", cfg.Tun.Enabled)
+	logger.Info("sshvpn starting", "version", version, "profile", cfg.Profile, "ssh_host", cfg.SSH.Host, "tun", cfg.Tun.Enabled, "run_id", runID)
 
 	p := pool.New(cfg.SSH, logger)
 	if err := p.Start(); err != nil {
@@ -181,6 +186,28 @@ func cmdUp(args []string) {
 		p.Stop()
 		os.Exit(1)
 	}
+	// Publish the run identity for `status`: the run-state file
+	// lives next to the pidfile and is refreshed by Watch below
+	// whenever the pool's disconnect counter changes. A write
+	// failure here is fatal like the pidfile failure above — the
+	// file sits in the same directory, so if one write works the
+	// other almost certainly does.
+	runStatePath := runstate.Path(cfg.PIDFile)
+	runState := runstate.State{RunID: runID, PID: os.Getpid()}
+	if err := runstate.Write(runStatePath, runState); err != nil {
+		logger.Error("write run state failed", "err", err)
+		if tm != nil {
+			tm.Stop()
+		}
+		hp.Stop()
+		s5.Stop()
+		ds.Stop()
+		p.Stop()
+		os.Exit(1)
+	}
+	stateCtx, stateCancel := context.WithCancel(context.Background())
+	defer stateCancel()
+	go runstate.Watch(stateCtx, runStatePath, runState, p.Disconnects)
 	logger.Info("sshvpn up", "socks5", cfg.SOCKS5.Listen, "http", cfg.HTTP.Listen, "dns", cfg.DNS.Listen, "tun", cfg.Tun.Enabled)
 
 	// SIGHUP reloads the split-tunnel direct list. In TUN mode the
@@ -221,6 +248,7 @@ func cmdUp(args []string) {
 	ds.Stop()
 	p.Stop()
 	_ = os.Remove(cfg.PIDFile)
+	_ = os.Remove(runStatePath)
 	logger.Info("sshvpn stopped")
 }
 
@@ -238,6 +266,7 @@ func cmdDown(args []string) {
 	if !alive {
 		if _, err := os.Stat(cfg.PIDFile); err == nil {
 			_ = os.Remove(cfg.PIDFile)
+			_ = os.Remove(runstate.Path(cfg.PIDFile))
 			fmt.Println("removed stale pidfile; sshvpn not running")
 			return
 		}
@@ -273,11 +302,28 @@ func cmdStatus(args []string) {
 		fmt.Println("sshvpn is not running")
 		return
 	}
-	fmt.Printf("sshvpn is running (pid %d)\n", pid)
-	fmt.Printf("  profile: %s\n  ssh: %s@%s:%d (pool %d)\n  socks5: %s\n  http: %s\n  dns: %s\n  tun: %v (iface %s, kill_switch %v)\n",
+	st, ok := runstate.Read(runstate.Path(cfg.PIDFile))
+	fmt.Print(formatStatus(cfg, pid, st, ok))
+}
+
+// formatStatus renders the `status` output. The run_id and
+// disconnects lines come from the run-state file the live instance
+// maintains; when it is missing or unreadable (e.g. an older
+// version is running) the fields print as (unknown) instead of
+// being omitted, so the format stays stable and grep-able.
+func formatStatus(cfg *config.Config, pid int, st runstate.State, ok bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "sshvpn is running (pid %d)\n", pid)
+	if ok {
+		fmt.Fprintf(&b, "  run_id: %s\n  disconnects: %d\n", st.RunID, st.Disconnects)
+	} else {
+		b.WriteString("  run_id: (unknown)\n  disconnects: (unknown)\n")
+	}
+	fmt.Fprintf(&b, "  profile: %s\n  ssh: %s@%s:%d (pool %d)\n  socks5: %s\n  http: %s\n  dns: %s\n  tun: %v (iface %s, kill_switch %v)\n",
 		cfg.Profile, cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.PoolSize,
 		cfg.SOCKS5.Listen, cfg.HTTP.Listen, cfg.DNS.Listen,
 		cfg.Tun.Enabled, cfg.Tun.Interface, cfg.Tun.KillSwitch)
+	return b.String()
 }
 
 func cmdCleanup(args []string) {
@@ -304,6 +350,7 @@ func cmdCleanup(args []string) {
 	tun.CleanupAll(cfg.Tun.Interface, cfg.Profile)
 	killswitch.Disarm()
 	_ = os.Remove(cfg.PIDFile)
+	_ = os.Remove(runstate.Path(cfg.PIDFile))
 	fmt.Println("stale TUN/nft artefacts removed")
 }
 

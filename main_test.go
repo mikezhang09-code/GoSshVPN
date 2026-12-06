@@ -5,8 +5,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"sshvpn/internal/config"
+	"sshvpn/internal/runstate"
 )
 
 func writePIDFile(t *testing.T, pid int) string {
@@ -82,5 +86,40 @@ func TestReadPID(t *testing.T) {
 	path = writePIDFile(t, svpn.Process.Pid)
 	if pid, alive := readPID(path); !alive || pid != svpn.Process.Pid {
 		t.Fatalf("readPID(sshvpn pid) = (%d, %v), want (%d, true)", pid, alive, svpn.Process.Pid)
+	}
+}
+
+// TestFormatStatus pins the `sshvpn status` output: the run_id and
+// disconnects lines are always present (Sprint D, D3), with the
+// values from the run-state file when it exists and "(unknown)"
+// when it does not (e.g. an older version is running). The
+// pre-existing lines are asserted verbatim so a formatting change
+// cannot silently drop a field.
+func TestFormatStatus(t *testing.T) {
+	cfg := &config.Config{
+		Profile: "test",
+		SSH:     config.SSHConfig{User: "root", Host: "203.0.113.10", Port: 22, PoolSize: 2},
+		SOCKS5:  config.ListenConfig{Listen: "127.0.0.1:1080"},
+		HTTP:    config.ListenConfig{Listen: "127.0.0.1:8080"},
+		DNS:     config.DNSConfig{Listen: "127.0.0.1:53"},
+		Tun:     config.TunConfig{Enabled: false, Interface: "tun0", KillSwitch: true},
+	}
+	st := runstate.State{RunID: "20261206T084036-3e8f", PID: 16015, Disconnects: 2}
+	want := `sshvpn is running (pid 16015)
+  run_id: 20261206T084036-3e8f
+  disconnects: 2
+  profile: test
+  ssh: root@203.0.113.10:22 (pool 2)
+  socks5: 127.0.0.1:1080
+  http: 127.0.0.1:8080
+  dns: 127.0.0.1:53
+  tun: false (iface tun0, kill_switch true)
+`
+	if got := formatStatus(cfg, 16015, st, true); got != want {
+		t.Fatalf("formatStatus with state =\n%s\nwant\n%s", got, want)
+	}
+	wantUnknown := strings.Replace(want, "  run_id: 20261206T084036-3e8f\n  disconnects: 2\n", "  run_id: (unknown)\n  disconnects: (unknown)\n", 1)
+	if got := formatStatus(cfg, 16015, runstate.State{}, false); got != wantUnknown {
+		t.Fatalf("formatStatus without state =\n%s\nwant\n%s", got, wantUnknown)
 	}
 }
