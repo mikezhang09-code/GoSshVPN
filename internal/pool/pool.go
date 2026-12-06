@@ -77,6 +77,13 @@ type Pool struct {
 	log     *log.Logger
 	tunnels []*tunnel
 	stopCh  chan struct{}
+	// disconnects counts established tunnels lost since Start: one
+	// per tunnel that had come up and then exited (the supervisor
+	// relaunches it right after). A launch that never came up is
+	// not a disconnect — it is logged as a launch failure and does
+	// not count here. Published to `sshvpn status` via the run
+	// state file (Sprint D, D3 observability).
+	disconnects atomic.Uint64
 	// nudgeCh is a broadcast channel: Nudge closes the current
 	// channel and replaces it, so every waiter (all supervisors
 	// plus the health loop) wakes instead of just one consumer
@@ -355,8 +362,13 @@ func (p *Pool) supervise(t *tunnel) {
 			if p.isStopped() {
 				return
 			}
+			// An established tunnel died: count the disconnect
+			// (the relaunch follows below). A launch that never
+			// came up takes the error branch above instead, so it
+			// is not counted here.
+			p.disconnects.Add(1)
 			class := ClassifyDialError(err, t.stderr.String())
-			p.log.Warn("tunnel exited", "tunnel", t.id, "class", string(class), "err", err, "stderr", t.stderr.String())
+			p.log.Warn("tunnel exited", "tunnel", t.id, "class", string(class), "err", err, "stderr", t.stderr.String(), "disconnects", p.disconnects.Load())
 			delay = p.retryDelay(class, &backoff, &localUntil)
 		}
 		select {
@@ -592,6 +604,12 @@ func (p *Pool) probe(t *tunnel) (bool, FailClass) {
 	}
 	c.Close()
 	return true, ""
+}
+
+// Disconnects returns how many established tunnels have been lost
+// (and relaunched) since Start. See the disconnects field.
+func (p *Pool) Disconnects() uint64 {
+	return p.disconnects.Load()
 }
 
 // HealthyCount returns the number of tunnels currently marked healthy.
