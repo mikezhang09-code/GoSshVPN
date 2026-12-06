@@ -166,6 +166,19 @@ func (s *Server) handle(client net.Conn) {
 	if _, err := client.Write(buildReply(upstream.LocalAddr())); err != nil {
 		return
 	}
+	// Forward any bytes the client already sent (buffered in br)
+	// before the raw relay takes over the connection: the request
+	// was read through br, so bytes pipelined after it in the same
+	// segment sit in br's buffer, and relay reads from the raw
+	// connection — without this flush they would be silently dropped.
+	if br.Buffered() > 0 {
+		buf := make([]byte, br.Buffered())
+		if _, err := io.ReadFull(br, buf); err == nil {
+			if _, err := upstream.Write(buf); err != nil {
+				return
+			}
+		}
+	}
 	s.Log.Debug("SOCKS5 CONNECT", "from", client.RemoteAddr(), "target", target)
 	relay.Relay(client, upstream)
 }
