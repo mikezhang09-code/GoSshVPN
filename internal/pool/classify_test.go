@@ -72,3 +72,44 @@ func TestRetryDelay(t *testing.T) {
 		t.Fatalf("remote failure should clear the local window")
 	}
 }
+
+// TestClassifyFailureLocalFaultOverride (Sprint D, D4-c): while the
+// network watcher reports a local-path fault, a tunnel death is
+// local whatever ssh's stderr says — a reset caused by local link
+// loss is indistinguishable from a remote reset in the error text
+// alone ("Connection reset by peer", "Connection timed out"), so
+// the text-only classification would mislabel it remote and earn
+// the exponential remote backoff instead of the flat local retry.
+// With no fault in effect the classification is purely textual,
+// as before, and clearing the fault restores it.
+func TestClassifyFailureLocalFaultOverride(t *testing.T) {
+	p := New(config.SSHConfig{}, log.New(log.ParseLevel("error")))
+	remoteLooking := []struct {
+		err    string
+		stderr string
+	}{
+		{"exit status 255", "Connection reset by peer"},
+		{"exit status 255", "Connection timed out"},
+		{"exit status 255", "packet_write_wait: Connection to 158.247.219.151 port 22: Broken pipe"},
+		{"signal: killed", ""},
+	}
+	// No fault: the textual classification stands (none of these
+	// is local by text).
+	for _, tc := range remoteLooking {
+		if got := p.classifyFailure(errors.New(tc.err), tc.stderr); got == FailLocal {
+			t.Fatalf("classifyFailure(%q, %q) = local with no fault, want the textual class", tc.err, tc.stderr)
+		}
+	}
+	// Fault in effect: every death is local.
+	p.SetLocalFault(true)
+	for _, tc := range remoteLooking {
+		if got := p.classifyFailure(errors.New(tc.err), tc.stderr); got != FailLocal {
+			t.Fatalf("classifyFailure(%q, %q) = %q with a local fault, want local", tc.err, tc.stderr, got)
+		}
+	}
+	// The fault clearing restores textual classification.
+	p.SetLocalFault(false)
+	if got := p.classifyFailure(errors.New("exit status 255"), "Connection reset by peer"); got != FailRemote {
+		t.Fatalf("classifyFailure after clearing the fault = %q, want remote", got)
+	}
+}

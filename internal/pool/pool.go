@@ -88,8 +88,15 @@ type Pool struct {
 	nudgeMu sync.Mutex
 	nudgeCh chan struct{}
 	nudges  uint64
-	wg      sync.WaitGroup
-	stopped int32
+	// localFault is 1 while the network watcher reports a
+	// local-path fault (physical link down, or the managed
+	// exception route missing — the kernel flushes it when the
+	// link goes down). Set by the TUN-mode watcher callback via
+	// SetLocalFault; supervise consults it when classifying a
+	// tunnel death (see classifyFailure).
+	localFault int32
+	wg         sync.WaitGroup
+	stopped    int32
 }
 
 type tunnel struct {
@@ -235,6 +242,37 @@ func (p *Pool) nudgeCount() uint64 {
 	return p.nudges
 }
 
+// SetLocalFault records whether the network watcher currently
+// sees a local-path fault (link down / exception route missing).
+// The flag is only ever set by the TUN-mode watcher callback,
+// which fires on every tick while the route is missing, so it
+// tracks the fault episode: true through the down window, false
+// again once a rebuild restores the route.
+func (p *Pool) SetLocalFault(down bool) {
+	var v int32
+	if down {
+		v = 1
+	}
+	atomic.StoreInt32(&p.localFault, v)
+}
+
+// classifyFailure classifies a tunnel launch failure or exit
+// (Sprint D, D4-c). While the watcher reports a local-path fault,
+// every failure is local: ssh cannot tell a reset caused by local
+// link loss from a reset caused by the remote end — both surface
+// as "Connection reset by peer" or "Connection timed out", which
+// read remote from the error text alone — but when the local link
+// is down the death is local by construction, and it must get the
+// flat local retry (and be logged as local), not the exponential
+// remote backoff. With no local fault in effect the classification
+// is purely textual, as before.
+func (p *Pool) classifyFailure(err error, stderr string) FailClass {
+	if atomic.LoadInt32(&p.localFault) == 1 {
+		return FailLocal
+	}
+	return ClassifyDialError(err, stderr)
+}
+
 // nudgeChan returns the current broadcast channel. Callers must
 // re-read it on every wait: a Nudge closes the channel they hold,
 // so a stale channel still wakes them, and the next wait picks up
@@ -330,7 +368,7 @@ func (p *Pool) supervise(t *tunnel) {
 		waitCh, err := p.launch(t)
 		var delay time.Duration
 		if err != nil {
-			class := ClassifyDialError(err, t.stderr.String())
+			class := p.classifyFailure(err, t.stderr.String())
 			p.log.Error("tunnel launch failed", "tunnel", t.id, "class", string(class), "err", err)
 			delay = p.retryDelay(class, &backoff, &localUntil)
 			// The network changed while ssh was starting, so
@@ -355,7 +393,7 @@ func (p *Pool) supervise(t *tunnel) {
 			if p.isStopped() {
 				return
 			}
-			class := ClassifyDialError(err, t.stderr.String())
+			class := p.classifyFailure(err, t.stderr.String())
 			p.log.Warn("tunnel exited", "tunnel", t.id, "class", string(class), "err", err, "stderr", t.stderr.String())
 			delay = p.retryDelay(class, &backoff, &localUntil)
 		}
@@ -436,11 +474,23 @@ func (p *Pool) launch(t *tunnel) (chan error, error) {
 	t.mu.Lock()
 	t.stderr.Reset()
 	cmd.Stderr = &t.stderr
-	t.cmd = cmd
 	t.mu.Unlock()
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	// Publish t.cmd only after Start succeeds (Sprint D, D4-a):
+	// Start writes cmd.Process, and Stop reads t.cmd.Process
+	// under t.mu. Publishing before Start let a Stop landing
+	// mid-launch race on cmd.Process — the write in Start and
+	// the read in Stop had no happens-before edge between them.
+	// Publishing after Start means cmd.Process is fully written
+	// before any reader can reach it through t.cmd (the publish
+	// lock release happens-before Stop's lock acquire). A failed
+	// Start leaves t.cmd at its previous (dead) value, which
+	// Stop signals harmlessly (ESRCH).
+	t.mu.Lock()
+	t.cmd = cmd
+	t.mu.Unlock()
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
 

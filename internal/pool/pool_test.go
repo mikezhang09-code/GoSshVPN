@@ -269,12 +269,13 @@ func TestNudgeDuringLaunchShortensRetry(t *testing.T) {
 	p.Nudge()
 	waitForPIDs(t, pidFile, 4, 15*time.Second)
 	d := time.Since(third)
-	// Stop via stopCh, not p.Stop(): Stop reads t.cmd under
-	// t.mu, but launch publishes t.cmd before cmd.Start()
-	// assigns cmd.Process, so stopping mid-launch races on
-	// cmd.Process (pre-existing, out of scope for C4 — see
-	// TestLaunchStopKillsChild, which stops the same way).
-	// The launch poll sees stopCh and kills its own child.
+	// Stop via stopCh, not p.Stop(): this test only needs the
+	// supervise loop to exit, and closing stopCh is the lightest
+	// way to do that. p.Stop() is safe mid-launch since the D4-a
+	// fix (launch publishes t.cmd only after cmd.Start()
+	// succeeds); TestLaunchStopDuringLaunchRace exercises the
+	// real Stop-during-launch path. The launch poll sees stopCh
+	// and kills its own child.
 	// Both timing verdicts are judged only after the pool is
 	// stopped and its goroutines joined, so a failing verdict
 	// cannot leak a supervisor still reading listenerTimeout
@@ -333,13 +334,40 @@ func TestLaunchTimeoutKillsChild(t *testing.T) {
 	defer func() { listenerTimeout = old }()
 
 	p := New(testSSHConfig(), testLogger())
-	port, err := freePort()
-	if err != nil {
-		t.Fatalf("freePort: %v", err)
-	}
-	tun := &tunnel{id: 0, socksAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 	start := time.Now()
-	_, err = p.launch(tun)
+	var err error
+	squats := 0
+	for {
+		port, ferr := freePort()
+		if ferr != nil {
+			t.Fatalf("freePort: %v", ferr)
+		}
+		tun := &tunnel{id: 0, socksAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+		waitCh, launchErr := p.launch(tun)
+		err = launchErr
+		if err != nil {
+			break
+		}
+		// Spurious success: something else grabbed this
+		// just-freed ephemeral port — under `go test ./...`
+		// other packages' test binaries run in parallel and
+		// can bind it as a listener while the port sits
+		// unbound for the whole launch (the fake ssh never
+		// listens in "hang" mode) — so launch's dial
+		// succeeded against a foreign listener. Kill the
+		// child and retry on a fresh port.
+		squats++
+		if squats > 3 {
+			t.Fatalf("too many squatted ports (%d); the test is not exercising the launch timeout", squats)
+		}
+		t.Logf("port %d squatted by a foreign listener, retrying", port)
+		tun.mu.Lock()
+		cmd := tun.cmd
+		tun.mu.Unlock()
+		if cmd != nil {
+			killChild(cmd, waitCh)
+		}
+	}
 	if err == nil || !strings.Contains(err.Error(), "did not come up") {
 		t.Fatalf("launch err = %v, want listener timeout", err)
 	}
@@ -350,7 +378,9 @@ func TestLaunchTimeoutKillsChild(t *testing.T) {
 	if len(pids) == 0 {
 		t.Fatal("fake ssh never started (no pid recorded)")
 	}
-	assertProcessGone(t, pids[0], 5*time.Second)
+	for _, pid := range pids {
+		assertProcessGone(t, pid, 5*time.Second)
+	}
 }
 
 func TestLaunchEarlyExit(t *testing.T) {
