@@ -109,8 +109,9 @@ func buildResponse(q []byte) []byte {
 }
 
 // failDial is the TCP stack dial function for tests: no upstream exists,
-// so every dial fails at once. The SYN-ACK is still produced by the
-// stack synchronously, which is what the test observes.
+// so every dial fails at once. Since the SYN-ACK hold (D4-2), the stack
+// answers such a SYN with a RST and no SYN-ACK — the fast-refuse case —
+// which is what the test observes.
 func failDial(ctx context.Context, network, address string) (net.Conn, error) {
 	return nil, errors.New("no upstream in test")
 }
@@ -177,8 +178,11 @@ func TestStalledDNSDoesNotStallTCP(t *testing.T) {
 	}
 
 	// A TCP SYN dispatched right after it must be processed promptly
-	// — the stack's SYN-ACK must arrive well before the DNS reply
-	// (which takes the full 2s upstream delay).
+	// — the stack's answer must arrive well before the DNS reply
+	// (which takes the full 2s upstream delay). The stack dial fails
+	// at once (failDial), so since the SYN-ACK hold the prompt answer
+	// is a RST with no SYN-ACK; the timing below is what proves TCP
+	// dispatch was not stalled behind the DNS query.
 	start = time.Now()
 	m.handle(tcpPkt)
 	if elapsed := time.Since(start); elapsed > time.Second {
@@ -188,27 +192,27 @@ func TestStalledDNSDoesNotStallTCP(t *testing.T) {
 	case pkt := <-m.stack.Outbound():
 		elapsed := time.Since(start)
 		if elapsed > 1500*time.Millisecond {
-			t.Fatalf("SYN-ACK took %v, want it before the 2s DNS reply", elapsed)
+			t.Fatalf("RST took %v, want it before the 2s DNS reply", elapsed)
 		}
 		ip, payload, err := tcpip.ParseIPv4(pkt)
 		if err != nil {
-			t.Fatalf("SYN-ACK parse: %v", err)
+			t.Fatalf("RST parse: %v", err)
 		}
 		if ip.Protocol != 6 {
 			t.Fatalf("outbound packet proto = %d, want TCP", ip.Protocol)
 		}
 		th, _, err := tcpip.ParseTCP(payload)
 		if err != nil {
-			t.Fatalf("SYN-ACK TCP parse: %v", err)
+			t.Fatalf("RST TCP parse: %v", err)
 		}
-		if th.Flags&(tcpip.FlagSYN|tcpip.FlagACK) != tcpip.FlagSYN|tcpip.FlagACK {
-			t.Fatalf("outbound TCP flags = 0x%02x, want SYN+ACK", th.Flags)
+		if th.Flags&tcpip.FlagRST == 0 {
+			t.Fatalf("outbound TCP flags = 0x%02x, want RST (fast-refused dial)", th.Flags)
 		}
 		if th.SrcPort != 80 || th.DstPort != 40000 {
-			t.Fatalf("SYN-ACK ports = %d->%d, want 80->40000", th.SrcPort, th.DstPort)
+			t.Fatalf("RST ports = %d->%d, want 80->40000", th.SrcPort, th.DstPort)
 		}
 	case <-time.After(1500 * time.Millisecond):
-		t.Fatal("no SYN-ACK from the stack within 1.5s (DNS stall froze TCP dispatch?)")
+		t.Fatal("no RST from the stack within 1.5s (DNS stall froze TCP dispatch?)")
 	}
 
 	// The DNS reply must still arrive, with the querier's TXID.

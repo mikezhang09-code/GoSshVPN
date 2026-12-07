@@ -2,7 +2,9 @@ package tcpip
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,17 +32,40 @@ var (
 
 // newTestStack returns a Stack whose dial function hands out one end of a
 // net.Pipe; the test keeps the other end as the fake upstream server.
+// The first dial returns the pre-created pipe (whose server end is
+// returned here); each later dial gets a fresh pipe. Sharing one pipe
+// across redials is invalid: closeConn closes the upstream, so a second
+// connection dialling the same closed pipe would see an immediate
+// upstream EOF and emit a spurious FIN. That used to be masked by
+// timing (the SYN-ACK went out synchronously, before the dial goroutine
+// started the reader); with the SYN-ACK hold the dial goroutine — and
+// its reader — always run before the handshake completes, so the
+// spurious FIN became deterministic.
 func newTestStack(t *testing.T) (*Stack, net.Conn) {
 	t.Helper()
 	server, client := net.Pipe()
+	var mu sync.Mutex
+	var calls int
+	var extra []net.Conn // ends of later pipes, closed on cleanup
 	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
-		return client, nil
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			return client, nil
+		}
+		srv, cli := net.Pipe()
+		extra = append(extra, srv, cli)
+		return cli, nil
 	}
 	s := NewStack(dial, log.New(log.ErrorLevel))
 	t.Cleanup(func() {
 		s.Close()
 		server.Close()
 		client.Close()
+		for _, c := range extra {
+			c.Close()
+		}
 	})
 	return s, server
 }
@@ -191,7 +216,216 @@ func TestHandshakeAndRelay(t *testing.T) {
 	})
 }
 
-// TestBackpressure checks that sendBuf never grows past sendBufCap when
+// TestSynAckGraceFastRefused checks the fast-failure case (a): when the
+// upstream dial fails inside the grace, the client receives a RST and NO
+// SYN-ACK was ever sent, so connect() fails cleanly with ECONNREFUSED
+// instead of succeeding and failing later with ECONNRESET.
+func TestSynAckGraceFastRefused(t *testing.T) {
+	setShortGrace(t)
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		return nil, errors.New("connection refused")
+	}
+	s := NewStack(dial, log.New(log.ErrorLevel))
+	t.Cleanup(func() { s.Close() })
+
+	s.HandlePacket(kernelPacket(1000, 0, FlagSYN, 65535, nil, MSSOption(1460)))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		th, _, ok := tryRecvSegment(s, 200*time.Millisecond)
+		if !ok {
+			continue
+		}
+		if th.Flags&(FlagSYN|FlagACK) == FlagSYN|FlagACK {
+			t.Fatalf("SYN-ACK was sent before the RST for a fast-refused dial")
+		}
+		if th.Flags&FlagRST == 0 {
+			t.Fatalf("unexpected outbound segment flags=%#x, want RST", th.Flags)
+		}
+		waitFor(t, "connection removal after refused dial", 5*time.Second, func() bool {
+			return connGone(s)
+		})
+		return
+	}
+	t.Fatalf("no RST received for a fast-refused dial")
+}
+
+// TestSynAckGraceFastSuccess checks the fast-success case (b): when the
+// dial succeeds inside the grace, the SYN-ACK is sent and the handshake
+// completes normally.
+func TestSynAckGraceFastSuccess(t *testing.T) {
+	setShortGrace(t)
+	s, _ := newTestStack(t)
+	establish(t, s)
+}
+
+// TestSynAckGraceSlowDial checks the slow-dial case (c): when the dial
+// hangs past the grace, the SYN-ACK still goes out at ~grace, and the
+// connection can then complete once the dial succeeds. Timing margins
+// are deliberately generous (half the grace as the lower bound, 5 s as
+// the upper bound) so the test holds on slow boxes: the timer cannot
+// fire early, and only scheduling delay can push it late.
+func TestSynAckGraceSlowDial(t *testing.T) {
+	setShortGrace(t)
+	server, client := net.Pipe()
+	t.Cleanup(func() { server.Close(); client.Close() })
+	release := make(chan struct{})
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		select {
+		case <-release:
+			return client, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	s := NewStack(dial, log.New(log.ErrorLevel))
+	t.Cleanup(func() { s.Close() })
+
+	start := time.Now()
+	s.HandlePacket(kernelPacket(1000, 0, FlagSYN, 65535, nil, MSSOption(1460)))
+	th, _ := recvSegment(t, s, 5*time.Second)
+	if th.Flags&(FlagSYN|FlagACK) != FlagSYN|FlagACK {
+		t.Fatalf("first segment flags = %#x, want SYN|ACK", th.Flags)
+	}
+	elapsed := time.Since(start)
+	if elapsed < synAckGrace/2 {
+		t.Fatalf("SYN-ACK arrived after %v, want at least ~grace/2 (%v): the hold did not apply", elapsed, synAckGrace/2)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("SYN-ACK arrived after %v, want well before the dial timeout", elapsed)
+	}
+
+	// The dial now succeeds and the handshake completes.
+	close(release)
+	oISN := th.Seq
+	s.HandlePacket(kernelPacket(1001, oISN+1, FlagACK, 65535, nil, nil))
+	waitFor(t, "ESTABLISHED state after slow dial", 5*time.Second, func() bool {
+		c := getConn(t, s)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.state == stateEstablished
+	})
+}
+
+// TestSynAckGraceFailAfterGrace checks case (d): when the dial fails
+// after the grace has expired, the client has already seen the SYN-ACK
+// and the failure RSTs the connection (previous behaviour preserved).
+func TestSynAckGraceFailAfterGrace(t *testing.T) {
+	setShortGrace(t)
+	release := make(chan struct{})
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		select {
+		case <-release:
+			return nil, errors.New("connection refused")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	s := NewStack(dial, log.New(log.ErrorLevel))
+	t.Cleanup(func() { s.Close() })
+
+	s.HandlePacket(kernelPacket(1000, 0, FlagSYN, 65535, nil, MSSOption(1460)))
+	th, _ := recvSegment(t, s, 5*time.Second)
+	if th.Flags&(FlagSYN|FlagACK) != FlagSYN|FlagACK {
+		t.Fatalf("first segment flags = %#x, want SYN|ACK", th.Flags)
+	}
+	// Fail the dial now that the SYN-ACK is out.
+	close(release)
+	th, _ = recvSegment(t, s, 5*time.Second)
+	if th.Flags&FlagRST == 0 {
+		t.Fatalf("segment after late dial failure flags = %#x, want RST", th.Flags)
+	}
+	waitFor(t, "connection removal after late dial failure", 5*time.Second, func() bool {
+		return connGone(s)
+	})
+}
+
+// TestSynAckGraceRetransmittedSynIgnored checks that a SYN retransmitted
+// while the dial is still inside the grace does NOT trigger a premature
+// SYN-ACK: nothing goes out until the grace timer fires.
+func TestSynAckGraceRetransmittedSynIgnored(t *testing.T) {
+	setShortGrace(t)
+	server, client := net.Pipe()
+	t.Cleanup(func() { server.Close(); client.Close() })
+	release := make(chan struct{})
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		select {
+		case <-release:
+			return client, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	s := NewStack(dial, log.New(log.ErrorLevel))
+	t.Cleanup(func() { s.Close() })
+
+	s.HandlePacket(kernelPacket(1000, 0, FlagSYN, 65535, nil, MSSOption(1460)))
+	// Retransmitted SYN well inside the grace.
+	s.HandlePacket(kernelPacket(1000, 0, FlagSYN, 65535, nil, MSSOption(1460)))
+	// Nothing may go out before the grace expires. The probe window
+	// (40 ms) is well under the 100 ms test grace, so a premature
+	// SYN-ACK would be caught; the timer cannot fire early.
+	if _, _, ok := tryRecvSegment(s, 40*time.Millisecond); ok {
+		t.Fatalf("a segment was sent in response to a retransmitted SYN inside the grace")
+	}
+	// The grace timer still sends the SYN-ACK on schedule.
+	th, _ := recvSegment(t, s, 5*time.Second)
+	if th.Flags&(FlagSYN|FlagACK) != FlagSYN|FlagACK {
+		t.Fatalf("segment after grace flags = %#x, want SYN|ACK", th.Flags)
+	}
+	close(release)
+	oISN := th.Seq
+	s.HandlePacket(kernelPacket(1001, oISN+1, FlagACK, 65535, nil, nil))
+	waitFor(t, "ESTABLISHED state", 5*time.Second, func() bool {
+		c := getConn(t, s)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.state == stateEstablished
+	})
+}
+
+// TestSynAckGracePendingReaped checks the no-leak case: a connection
+// whose dial never completes and whose client goes away is reaped by
+// Tick once the SYN-ACK retransmit budget is exhausted, even though no
+// further packets arrive.
+func TestSynAckGracePendingReaped(t *testing.T) {
+	setShortGrace(t)
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		// Hang until the dial context expires (20 s); the test never
+		// waits that long.
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	s := NewStack(dial, log.New(log.ErrorLevel))
+	t.Cleanup(func() { s.Close() })
+
+	s.HandlePacket(kernelPacket(1000, 0, FlagSYN, 65535, nil, MSSOption(1460)))
+	th, _ := recvSegment(t, s, 5*time.Second)
+	if th.Flags&(FlagSYN|FlagACK) != FlagSYN|FlagACK {
+		t.Fatalf("first segment flags = %#x, want SYN|ACK", th.Flags)
+	}
+	// Drive the retransmit budget to exhaustion as Tick would over
+	// ~6 s of silence, then one Tick must reap the connection.
+	c := getConn(t, s)
+	c.mu.Lock()
+	c.synAckCount = maxSynRetrans
+	c.synAckAt = time.Now().Add(-2 * time.Second)
+	c.mu.Unlock()
+	s.Tick()
+	waitFor(t, "reaping of pending SYN after retransmit budget", 5*time.Second, func() bool {
+		return connGone(s)
+	})
+}
+
+// setShortGrace shortens the SYN-ACK hold for a test (production grace
+// is 500 ms) and restores it afterwards, so grace tests run in ~100 ms
+// instead of ~500 ms per case.
+func setShortGrace(t *testing.T) {
+	t.Helper()
+	old := synAckGrace
+	synAckGrace = 100 * time.Millisecond
+	t.Cleanup(func() { synAckGrace = old })
+}
+
 // the kernel receive window stalls, and that upstreamReader blocks
 // instead of growing memory.
 func TestBackpressure(t *testing.T) {
