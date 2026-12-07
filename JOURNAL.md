@@ -250,11 +250,34 @@ patch did not apply cleanly to main (one `profiles.go` line's
 gofmt alignment differed by one space between Gemini's base and
 main); the hunk was applied by hand with identical content.
 
-Merged to main as `474c30d` (authored Gemini, code) + docs commit
-(README Web GUI section, this JOURNAL section). Merge approved by
-Mike 2026-12-07 18:26 CST; deploy to Tencent (daemon + gui service)
-and a visual install on tokyo-dev to follow — results to be
-recorded here.
+Merged to main as `474c30d` (authored Gemini, code) + `92f3393`
+(docs: README Web GUI section, this JOURNAL section). Merge
+approved by Mike 2026-12-07 18:26 CST; fast-forward merged and
+pushed to GitHub the same evening.
+
+Deployed 2026-12-07 18:30–18:35 CST:
+- **Tencent** (build-on-box): pulled `92f3393`, vet + full tests
+  green on the box, installed `0.6.0-gui` (old binary kept as
+  `sshvpn.v0.5.0-terminal`), installed `sshvpn-gui.service`,
+  restarted `sshvpnd`, reconnected to **singapore** (Mike's active
+  profile): 2/2 tunnels healthy, egress 52.221.208.151, DNS works,
+  GUI page 200 and `daemon_online: true`. The GUI is loopback-only
+  on Tencent — view it with an SSH port forward:
+  `ssh -L 18080:127.0.0.1:18080 ubuntu@100.108.39.71`, then open
+  `http://127.0.0.1:18080` locally.
+- **tokyo-dev** (visual install): the dev copy was on a detached
+  HEAD at `052002f` with a dirty README and untracked docs — moved
+  the untracked docs aside, `checkout -f main`, pulled to
+  `92f3393`, restored the docs, built and installed `0.6.0-gui`
+  (old binary was `0.4.0-phase4`, kept as
+  `sshvpn.before-0.6.0`), enabled + started both services,
+  connected to **seoul**: 2/2 tunnels healthy, egress
+  158.247.219.151. GUI visible via RDP (Chromium) at
+  `http://127.0.0.1:18080`; screenshot saved to the goal files
+  (`tokyodev-gui-connected-2026-12-07.png`). Note: both tunnels
+  showed probe RTT ~1230–1240ms at that moment (healthy, traffic
+  flowing) — worth watching, the Seoul path was 35ms earlier in
+  the day.
 
 ## Architecture (how each part evolved)
 
