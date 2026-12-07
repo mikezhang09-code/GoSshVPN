@@ -279,6 +279,38 @@ Deployed 2026-12-07 18:30–18:35 CST:
   flowing) — worth watching, the Seoul path was 35ms earlier in
   the day.
 
+## Plan C — SSH terminal (Muse, 2026-12-07, C1 CLI)
+
+SwiftSshVPN's SSH Terminal (`SshTerminalView.swift`, SwiftTerm
+in-app terminal + "open in Terminal.app") had not been copied to
+Go. Swift's file transfer (dual-pane, local ↔ VPS) is still in
+progress and unpushed, so there is nothing to copy there yet —
+it waits as C3. C1 is the CLI terminal only, built directly by
+Muse (no Gemini patch this time): `sshvpn ssh <name>` (alias
+`shell`), `sshvpn ssh <name> [--] <command...>`, `--print`
+shows the copyable command. It execs `/usr/bin/ssh` with the
+profile's endpoint/key and the pool's ssh options (`-F
+/dev/null`, explicit `-i`, `IdentitiesOnly`,
+`StrictHostKeyChecking` from the profile, keepalives from
+`ToConfig` so imported Base tunables survive). Interactive
+shell replaces the process via `syscall.Exec` when stdin is a
+TTY; a remote command runs as a child with stdio attached and
+propagates the exit code. Deliberately no ControlMaster
+multiplexing (the Go pool runs `ssh -D` with no ControlMaster
+socket) and no file transfer in C1.
+
+Verification (2026-12-07 20:40 CST): `gofmt`/`vet` clean,
+`go test -race` 20 packages green (new `cli_plan_c_test.go`:
+interactive/batch/no-key/preview). Live on tokyo-dev with an
+isolated test binary (`/root/sshvpn-test/sshvpn`, removed
+afterwards): `--print` gave
+`ssh -i /root/.ssh/id_ed25519 root@158.247.219.151`; remote
+commands `hostname` → `tailscale-exit-seoul`, `whoami` →
+`root`, `uptime` OK; interactive shell under a pty (`script`)
+showed the Seoul MOTD + prompt, ran `hostname`, exited
+cleanly. Unknown profile errors with the available list.
+Version bumped to `0.7.0-ssh`.
+
 ## Architecture (how each part evolved)
 
 - `internal/pool` — spawns and supervises `ssh -D` processes

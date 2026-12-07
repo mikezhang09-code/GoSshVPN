@@ -154,6 +154,28 @@ machine, forward the port over SSH instead of exposing it:
 `ssh -L 18080:127.0.0.1:18080 <host>`, then open
 `http://127.0.0.1:18080` in a local browser.
 
+## SSH terminal (open a shell on a VPS)
+
+Pick any saved profile and get a shell on that VPS — the
+equivalent of SwiftSshVPN's SSH Terminal window:
+
+```bash
+sudo sshvpn ssh seoul                  # interactive shell
+sudo sshvpn ssh seoul -- uptime        # run one command, then exit
+sudo sshvpn ssh seoul --print          # show the ssh command, don't connect
+```
+
+It runs `/usr/bin/ssh` with the profile's endpoint and key and
+the same options as the tunnel pool (`-F /dev/null`, explicit
+`-i` key, `IdentitiesOnly`, `StrictHostKeyChecking` from the
+profile, keepalives from the profile). The interactive shell
+replaces the `sshvpn` process, so job control, signals and the
+exit code behave exactly like plain `ssh`. It opens a fresh
+key-authenticated session — unlike Swift, it does not multiplex
+over an already-connected tunnel, because the Go tunnel pool
+runs `ssh -D` with no ControlMaster socket. No file transfer
+yet: that is a separate step, waiting on Swift's design.
+
 ## Add a VPS (tunnel endpoint)
 
 A "VPS" here is just an SSH endpoint: any Linux host with `sshd`
@@ -211,7 +233,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status -c config.json` | Running or not; when running, shows profile, `user@host:port` (pool size), the three listen addresses, TUN settings, run ID and disconnect count. |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.5.0-terminal`). |
+| `sshvpn version` | Print the version (`0.7.0-ssh`). |
 
 Daemon / multi-VPS commands:
 
@@ -225,6 +247,7 @@ Daemon / multi-VPS commands:
 | `sshvpn vps test <name>` | Probe reachability (TCP + SSH auth); records the latency shown by `vps list`. |
 | `sshvpn vps pubkey <name>` | Print the profile's public key (to authorize on the VPS). |
 | `sshvpn connect <name> [--mode proxy\|tun]` (`switch` is an alias) | Connect (or hot-switch) to a VPS via the daemon. |
+| `sshvpn ssh <name> [-- <command...>]` (`shell` is an alias) | Open an interactive shell on a VPS, or run one remote command; `--print` shows the ssh command without connecting. |
 | `sshvpn disconnect` | Disconnect the active daemon session. |
 | `sshvpn logs [-n 50]` | Show recent daemon logs. |
 
