@@ -1,0 +1,481 @@
+# JOURNAL — GoSshVPN development history
+
+This is the chronological record of how this program was built:
+design decisions, audits, bugs found live, and what was verified
+where. [README.md](README.md) is the user manual; this file is
+the history behind it.
+
+Conventions: a commit hash pins the code a claim is about.
+"Live-verified" means observed on a real box (tokyo-dev
+`vpntest` netns and/or Tencent), not just unit tests.
+
+## 2026-12-04 — Phases 1–3
+
+- **Phase 1+2** built and verified: SOCKS5 / HTTP / DNS-over-TCP
+  proxy core, then TUN full-VPN mode (userspace TCP stack,
+  split tunneling, nft kill switch, badvpn-udpgw relay).
+- **Phase 3** (SwiftSshVPN Sprint 5 N2 + Sprint 6 N4 ports):
+  kill-switch fail-open window closed (atomic `Arm`, 0 leaked
+  packets), DNS bounds (256 outstanding / 32 waiters / 2 conns
+  per resolver / 6 total / 64 per conn, one 5s deadline),
+  network-switch recovery (2s watcher, local/remote
+  classification, keepalive 15s → 10s).
+- **Tencent Phase 3 test**: all three improvements reproduced
+  live; found a Tencent-only stale pooled-DNS-connection issue
+  and confirmed Gemini's TXID bug live.
+- **Gemini review plan** (`IMPLEMENTATION_PLAN.md`, 16 items,
+  baseline v0.3.0-phase3) reviewed against the code and judged
+  credible.
+- **RDP failure on tokyo-dev, fixed**: needrestart restarted
+  xrdp-sesman → socksetup wiped `/run/xrdp/sockdir/` → the
+  Dec-4 `:10` Xfce session was orphaned yet still owned
+  `org.xfce.SessionManager`, so new logins' window managers
+  exited in 0–1s. Fix ported from a1-ubuntu-oracle-jp:
+  `/usr/local/sbin/xrdp-orphan-reaper` + timer (every 5 min) +
+  `/etc/needrestart/conf.d/50-xrdp.conf`. Mike confirmed RDP
+  works again 2026-12-05 20:20 CST.
+
+## 2026-12-05 — Phase 4, flap saga, Grok audit, Sprints A–B
+
+- **Phase 4 DNS fixes** (v0.3.1-phase4, `8b8effd` + `8c864be`):
+  TXID rewrite for coalesced waiters; stale pooled-connection
+  retry (EOF on a reused conn → one retry on a fresh conn, not
+  counted toward rest; pooled conns idle past 15s closed at
+  hand-out). Verified live on both boxes; Tencent before-fix
+  1/3 idle gaps SERVFAIL → after-fix 4/4 NOERROR.
+- **Phase 4 Sprint 1+2** (v0.4.0-phase4, `d6784c5`–`e935993`):
+  Gemini items 1, 3, 4, 5, 6, 7 implemented in five worktrees,
+  `go test -race` green; live verification passed everything
+  except a **flap regression**. Root cause: the watcher rebuilt
+  the sshHost exception route as bare `via 10.200.0.1` with no
+  device pinned. Fix `9b50ab3`: exception routes pinned
+  `via <gw> dev <iface>`; `RebuildExceptions` refuses when no
+  real device is available.
+- **Flap re-verification of `9b50ab3` FAILED as shipped; new fix
+  `052002f` verified**: `9b50ab3` never recovered in 60s (the
+  kernel rejects `ip route add … via 10.200.0.1 dev veth-test`
+  while the link is down; the watcher fingerprint was identical
+  down vs up so it never fired on link-up). `052002f`:
+  `WatchNetworkChanges` / `shouldFire` fires on every 2s tick
+  while the exception route is missing. Re-test: **flap recovery
+  1.88s / 1.87s / 1.85s**; kill-switch re-check: `kill -9` →
+  **0 leaked packets**; vet / gofmt / `go test -race` green.
+- **Grok 4.7 audit** (Kiro CLI, interactive tmux session
+  `grok-audit` on tokyo-dev; 57m58s, 17.47 credits): 16
+  findings (4 High, 8 Medium, 4 Low) on `internal/dns`,
+  `internal/killswitch`, `internal/pool` at `e935993`, plus a
+  checked-and-sound list. Report:
+  `/home/mike/grok-audit-report.md`. Spot-checked against
+  `052002f`: Top 5 all confirmed real — (1) DNS replies rewrite
+  TXID but not QNAME case, cache hits / coalesced waiters dropped
+  by case-checking stubs; (2) any IPv6 address in the nft
+  ruleset fails the whole transaction; (3) tunnel dial failures
+  rest both upstreams 30s, DNS blackhole on the recovery path;
+  (4) upstream TCP length 1..11 panics the forwarder; (5) one
+  refused target or a stale-generation dial marks every SSH
+  worker unhealthy. Non-interactive audit runs (5x) all stalled
+  identically with no findings — interactive was required.
+- **Consolidated plan** (`PLAN-2026-12-05.md`, in the goal
+  workspace and synced to tokyo-dev): Gemini's remaining items
+  + all 16 Grok findings + open follow-ups, merged into
+  Sprints A–D.
+- **Sprint A (P0 correctness) DONE**: Grok 4 short-length panic,
+  Grok 1 QNAME case, Grok 3 resolver rest, Grok 5 pool health
+  (`7989f2b`, `6f27d3d`, `4a9e97c`, `bd5cb27` off `052002f`);
+  merged to main `859d2a7`. Also fixed a `052002f` regression
+  in `18aed3a` (proxy-mode watcher fired every 2s;
+  `watchMissingRoute bool` — true at the tunmode call site,
+  false at main.go). Live-verified on tokyo-dev netns; Tencent
+  deployed `18aed3a`.
+- **Sprint B (security/lifecycle) DONE**: B1 IPv6 per-family nft
+  rules + `Params.Validate()` + `block_ipv6` chain; B2 orphan
+  ssh (Setpgid + Pdeathsig SIGKILL, `internal/proc.IsSSHVPNProcess`,
+  per-profile state/pid files); B3 pool races (single `genMu`).
+  Merged to main `c80bf61`; kill -9 → **NONE** ssh children
+  left live; Tencent deployed `c80bf61`.
+- **README v1** (`434f501`): expanded into a complete manual
+  (quick start, add a VPS, modes, CLI, config reference).
+
+## 2026-12-06 — Sprints C–D
+
+- **Sprint C (scale/DNS) DONE**: C1 split.Router sorted disjoint
+  prefixes + binary search, named nft sets, SIGHUP in proxy mode,
+  IPv6 exception routes when a v6 gateway exists (APNIC CN 10,844
+  CIDRs: load ~11.3ms, lookup 1.85µs vs 58.8µs linear); C2 DNS
+  truncation on RR boundaries + TCP/53 + LRU cache; C3 conn-pool
+  slot reservation + async reaper (accepted deviation from Grok
+  8's literal fix, same observable contract); C4
+  Nudge-during-launch. Merged (C2→C3→C1→C4) to main `e0a6f59`;
+  live-verified incl. packet-capture truncation proof; Tencent
+  deployed `e0a6f59`. Caveat: no formal reverse-verification
+  evidence exists for C1 (child never delivered its final report;
+  coordinator verified diff + tests personally). Flaky
+  `TestSocks5DialAfterFuncRace` ultimately fixed in `2e6b1ce`
+  (run until 50 successes or 30s budget, then skip after
+  asserting dead == 0).
+- **Sprint D (ops) DONE**: D1 configurable probe_addr, max_conns
+  + relay idle timeout, non-loopback WARN, StrictHostKeyChecking
+  config; D2 coverage (config 100%, split 98.5%, socks5 86.4%,
+  killswitch 80.5%, httpproxy 91.8%) + real bug fixed (socks5
+  dropped bytes pipelined after CONNECT); D3 run_id observability
+  (`internal/runstate`, `status` prints run_id + disconnects);
+  D4-decided: launch/Stop race fix, 052002f WARN throttling
+  (30s), flap-death local/remote classification. Merged
+  (D2→D1→D3→D4) to main `f2735b5`; Tencent ended on `2e6b1ce`
+  (test-only follow-up). Live-verified on tokyo-dev (flap
+  3.19s, `class=local`, kill -9 clean).
+
+## 2026-12-07 — D4, Plan A, daemon switch
+
+- **D4 follow-up items DONE**: D4-1 bounded wait (`maxConnWait
+  = 1s` within the 5s query deadline; channel-based waiter
+  wakeup; global pool cap 6 untouched) `f50ad51`; D4-2 SYN-ACK
+  grace (`synAckGrace = 500ms`; dial failure inside grace →
+  RST only) `b99ed07`. Merged to main `0673696`. D4-1
+  "leftover corner" (idle 64-use conn clogging a pool slot)
+  checked, NOT real: `releaseConn` already removes a conn the
+  moment `used >= 64`.
+- **Live verification caught a REAL BUG in D4-2 as first
+  shipped**: the fast-refuse path sent the *established-connection*
+  RST (seq=`oNext()`, RST only, no ACK), which a SYN-SENT kernel
+  ignores — curl timed out (exit 28). **Fixed in `4b3ba4c`**:
+  `synRefusalRSTLocked` — RST|ACK, seq=0, ack=`c.kSeq`;
+  `TestSynAckGraceFastRefused` strengthened to assert the wire
+  form and reverse-verified. Live verification (tokyo-dev,
+  binary from `4b3ba4c`): proxy smoke PASS; burst 60 parallel
+  distinct queries → 60/60 answered, **0 SERVFAIL**; TUN
+  refused target: **curl exit 7 in 0.15s**, tcpdump showed one
+  SYN → RST|ACK seq 0 ack SYN+1 → silence; **flap recovery
+  2.31s**; kill -9 → no orphan ssh, nft armed fail-closed,
+  0 leaks. Tencent deployed `4b3ba4c`.
+- **Plan A terminal UI** (Gemini patch, 2,931 insertions, 17
+  files): TUI (VPS / Dashboard / Logs) + multi-VPS daemon
+  (Unix-socket control API) + profiles + TCP window scaling
+  (RFC 7323) + fast retransmit + relay buffer pool + byte
+  counters + SSH cipher pinning. Review verdict: usable, not
+  mergeable as-is. Fixes made by Muse:
+  1. TUI nil-restore panic (`makeRaw` failing on re-entry
+     left `restore` nil; deferred cleanup panicked calling it).
+  2. `ToConfig` dropped non-default tunables — Profile now
+     carries `Base *config.Config`; `ToConfig` clones Base
+     and overrides only endpoint/mode/split.
+  3. `relay.copyCounted` short-write dropped the tail.
+  4. **Live test found the add-VPS wizard racing the key
+     reader**: two readers on os.Stdin split typed lines
+     randomly; wizard now reads from `keyCh`, terminal never
+     leaves raw mode; `readKeys` rewritten to byte-wise
+     parsing (`parseKeys`, coalesced reads, split escape
+     sequences). The parser unit test caught a real ESC+`[`
+     handling bug in the first version.
+  Live verification (tokyo-dev netns, `0.5.0-terminal` vs
+  `0.4.0-phase4`): clean-path throughput identical (~39 vs
+  ~39 MB/s — bottleneck is the SSH path, not the window);
+  2% loss: plan-a mean ≈36.9 vs baseline ≈33.0 MB/s (high
+  variance, weak-to-moderate evidence of a small gain);
+  kill-switch clean; flap 2.41s; daemon/CLI/TUI verified
+  end-to-end (import preserved `server_alive_interval 15`);
+  `systemd-analyze verify` clean. Merged as `d072228`
+  (`1598b56` Gemini patch + `ccb8fdc` review fixes +
+  `d072228` wizard fix), pushed to GitHub main.
+- **Tencent deploy + daemon switch**: build-on-box deploy of
+  `d072228` (vet + full tests green, smoke: SOCKS egress
+  Seoul, api.github.com 200, DNS resolves, `run_id
+  20261207T150042-12a24c`, disconnects 0; service stayed
+  active + disabled). Then switched to the daemon:
+  `sshvpnd.service` installed + enabled, legacy `sshvpn`
+  unit inactive + disabled as fallback. Daemon starts idle
+  (no `--connect` in the unit) — needs one
+  `sudo sshvpn connect seoul` after boot. Deployment note:
+  the 3128 egress proxy refuses CONNECT to Tailscale IPs;
+  keyscan via the 3130 proxy.
+- **Profiles added on Tencent**: `oracle-tokyo`
+  (a1-ubuntu-oracle-jp, first Tailscale IP 100.113.14.97 then
+  public IP 168.138.193.187 — keyscan confirmed the same host
+  key on both; user ubuntu; test OK), `singapore`
+  (52.221.208.151, user ubuntu; pubkey placed by Mike; test OK
+  TCP 63ms). Seoul stays the active profile until switched.
+  `vps list` RTT is populated only by `vps test` (or `t` in
+  the TUI) — connecting alone leaves `-`.
+- **Tencent→Seoul link degraded** (~16:00 CST): ping 55% loss,
+  ~229ms; tokyo-dev→Seoul 35ms, 0% loss at the same time.
+  mtr: domestic hops 1.5–5ms, loss/latency from the
+  international segment (via Tokyo NTT to Seoul). Cause is
+  Tencent's outbound link congestion, not the Seoul host.
+  Singapore (TCP 63ms) was best at the time.
+
+## Architecture (how each part evolved)
+
+- `internal/pool` — spawns and supervises `ssh -D` processes
+  (ephemeral local SOCKS ports, not fixed 12100/12101), health
+  checks each tunnel (SOCKS5 CONNECT to the probe address),
+  restarts with backoff, picks the least-loaded healthy tunnel
+  per connection. Phase 3 classifies failures as local / remote
+  / unknown: local faults retry on a flat 2s cadence for 20s and
+  never mark a tunnel unhealthy, remote faults use exponential
+  backoff; each launch bumps a per-tunnel generation so stale
+  probe/dial results are ignored; `Nudge()` wakes supervisors
+  immediately after a network change. Keepalive default is 10s
+  x 3 (was 15s x 3). Sprint B: children in their own process
+  group + `Pdeathsig` SIGKILL (no orphans after `kill -9`).
+- `internal/socks5` — SOCKS5 server. `internal/httpproxy` —
+  HTTP CONNECT + absolute-URI proxy.
+- `internal/dns` — UDP/53 listener, DNS-over-TCP via the pool,
+  TTL cache, EDNS size handling, SERVFAIL on upstream failure.
+  Phase 3 bounds it: 256 outstanding questions, 32 waiters per
+  question (identical questions coalesce onto one upstream
+  query), 2 reused TCP connections per upstream / 6 total /
+  64 queries per connection, one 5s deadline per query covering
+  queueing + all upstream attempts; failures are classified and
+  only timeouts + failed connections count against an upstream's
+  health (3 in a row rests it 30s); counters via
+  `Server.Stats()`. Phase 4: TXID rewrite for coalesced waiters
+  (per-caller copy), stale-connection retry (EOF on reused conn
+  → one retry on a fresh conn; conns idle past 15s closed at
+  hand-out), case-insensitive cache key. Sprint A: reject
+  upstream TCP length < 12 (was a panic), QNAME case preserved
+  per caller, dial errors no longer rest resolvers. Sprint C:
+  truncation on RR boundaries, TCP/53 listener, LRU cache. D4:
+  bounded 1s wait for a pool slot inside the 5s deadline.
+- `internal/config` — JSON config loading with defaults.
+  `internal/log` — leveled stdout logging. `internal/relay` —
+  bidirectional copy with half-close. `internal/runstate` —
+  run ID + disconnect counting.
+- `internal/tun` — opens `/dev/net/tun`, installs routing (main
+  default route via the TUN device + exception routes via the
+  normal gateway for the SSH endpoint, the management SSH
+  session and split-tunnel direct CIDRs), records the pre-TUN
+  gateway in `/run/sshvpn-tun-gateway` for crash recovery. The
+  state file records the run owner (`# owner_pid=`,
+  `# profile=`, `# kill_switch=`, `# started=`) so `cleanup`
+  can refuse to tear down a live run's table;
+  `RebuildExceptions` re-installs the exception routes via a
+  new gateway after a network change, and
+  `WatchNetworkChanges` polls the physical network fingerprint
+  every 2s — the route to the SSH endpoint, the raw
+  default-route table and the physical interface address (the
+  main default route alone cannot see a change while it points
+  at tun0). Flap fix `052002f`: fire on every 2s tick while
+  the exception route is missing.
+- `internal/tunmode` — packet loop: TCP to the userspace stack,
+  UDP/53 to the DNS-over-TCP service, other UDP to the
+  badvpn-udpgw relay when detected, everything else dropped.
+- `internal/tcpip` — minimal userspace TCP stack (IPv4 only,
+  in-order, retransmission) that terminates kernel connections
+  and relays them through the pool; plus IPv4/TCP/UDP
+  parse/build helpers. Plan A: window scaling (RFC 7323, only
+  when the peer offers, shift clamped to 14), fast retransmit,
+  `sendBuf` backing reuse, `BuildIPv4TCP`.
+- `internal/split` — split-tunnel direct CIDR list (inline or
+  file); used by the TUN exception routes, the nft filter and
+  the split-aware dial path. Sprint C: sorted disjoint prefixes
+  + binary search, named nft sets, SIGHUP in proxy mode.
+- `internal/killswitch` — nftables `inet sshvpn` filter chain:
+  accepts loopback, the SSH endpoint, the management SSH
+  session, the TUN interface and split direct destinations,
+  drops everything else. The table survives a crash
+  (fail-closed) and is removed by clean shutdown or by
+  `sshvpn cleanup`. Phase 3: `Arm` is atomic (delete+create in
+  one `nft -f` transaction, never Disarm-then-Arm) and verified
+  after every apply (`nft list table` must show the filtering
+  chain), with 3x/2s retry; `tunmode.Start` arms the kill
+  switch *before* restoring the normal default route, and any
+  error after arming fails closed (no route restored, table
+  stays armed — run `sshvpn cleanup` to restore connectivity).
+- `internal/udpgw` — badvpn-udpgw probe + multiplexed relay
+  client.
+- `internal/control` / `internal/profiles` / `internal/tui` —
+  Plan A: daemon control API (Unix socket), VPS profile store
+  (atomic save 0600/0700, `Base *config.Config` preserves
+  non-default tunables), terminal UI (raw-mode termios,
+  single stdin reader on `keyCh`).
+- `systemd/sshvpn.service` — legacy single-config unit.
+  `systemd/sshvpnd.service` — daemon unit.
+
+## Phase 2 verification (2026-12-04, tokyo-dev → Seoul)
+
+All tests run inside a network namespace (`vpntest`, veth pair
+10.200.0.0/24 + NAT, resolv.conf → 127.0.0.1) so a mistake cannot
+cut the management SSH session. Test configs: `config-tun.json`
+(TUN, no split list) and `config-split.json` (TUN +
+`split.direct` `["1.1.1.1/32"]`).
+
+```bash
+# set up the namespace once (on the dev box)
+ip netns add vpntest
+ip link add veth-host type veth peer name veth-test
+ip link set veth-test netns vpntest
+ip addr add 10.200.0.1/24 dev veth-host; ip link set veth-host up
+ip netns exec vpntest ip addr add 10.200.0.2/24 dev veth-test
+ip netns exec vpntest ip link set veth-test up
+ip netns exec vpntest ip route add default via 10.200.0.1
+sysctl -w net.ipv4.ip_forward=1
+iptables -t nat -A POSTROUTING -s 10.200.0.0/24 -o enp1s0 -j MASQUERADE
+iptables -A FORWARD -s 10.200.0.0/24 -o enp1s0 -j ACCEPT
+iptables -A FORWARD -d 10.200.0.0/24 -i enp1s0 -j ACCEPT
+mkdir -p /etc/netns/vpntest; printf 'nameserver 127.0.0.1\n' > /etc/netns/vpntest/resolv.conf
+
+# start TUN mode in the namespace
+ip netns exec vpntest /root/sshvpn/sshvpn up -c /root/sshvpn/config-tun.json
+```
+
+Results (all observed 2026-12-04):
+
+- **Build**: `go build ./...`, `go vet ./...`, `gofmt -l .`
+  clean; static binary rebuilt, `sshvpn version` →
+  `0.2.0-phase2`.
+- **TUN mode**: log `TUN routing installed dev=tun0
+  addr=10.8.0.1/24 gateway=10.200.0.1 exceptions=1`; main
+  table `default dev tun0`, exception `158.247.219.151 via
+  10.200.0.1`; `curl https://ifconfig.me` →
+  `158.247.219.151`; `curl https://1.1.1.1/cdn-cgi/trace` →
+  `ip=158.247.219.151 loc=KR`. DNS inside the namespace
+  resolves via the local service. Stop restores `default via
+  10.200.0.1`, removes tun0, the nft table and
+  `/run/sshvpn-tun-gateway`.
+- **Split tunneling** (`config-split.json`, direct
+  `1.1.1.1/32`): TUN path — `1.1.1.1` → `149.28.28.12`
+  (direct, `loc=JP`), `ifconfig.me` → `158.247.219.151`
+  (tunnel); SOCKS5 path — the same two IPs (split-aware dial).
+  Route `1.1.1.1 via 10.200.0.1` and nft `ip daddr 1.1.1.1
+  accept` present.
+- **Kill switch**: killing both `ssh -D` tunnels → `curl`
+  fails (exit 35), tcpdump on veth-test shows 0 packets to the
+  target (no leak); pool restarts both tunnels in ~4s and
+  egress returns to `158.247.219.151`. `kill -9` on sshvpn
+  (crash) → tun0 and the default route are gone but the nft
+  `inet sshvpn` table **remains** (fail-closed); egress fails
+  (exit 6), 0 leaked packets; `ip netns exec vpntest ./sshvpn
+  cleanup -c config-split.json` removes the table, restores
+  the default route and the exception routes, egress back to
+  direct `149.28.28.12`.
+- **UDP relay**: badvpn is not in Ubuntu 24.04 apt; built from
+  source on Seoul (`/root/badvpn`, `cmake
+  -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1`, binary
+  `build/udpgw/badvpn-udpgw`), run as `badvpn-udpgw
+  --listen-addr 127.0.0.1:7300`. With it running, log `udpgw
+  detected, full-UDP relay enabled` and an NTP request from the
+  namespace to 162.159.200.1:123 gets a 48-byte reply in
+  0.07s. With it stopped, log `udpgw not detected, non-DNS UDP
+  will be dropped (TCP fallback)` and the same NTP request
+  times out.
+- **systemd**: unit installed, `daemon-reload`, `systemctl
+  start sshvpn` → `active (running)`, main PID + 2 ssh
+  children, SOCKS5 egress `158.247.219.151`; `systemctl stop`
+  → `inactive (dead)`, journal `shutdown signal received`,
+  `sshvpn stopped`, `Deactivated successfully`. Unit left
+  `disabled`.
+
+## Findings from verification (read before changing TUN/routing)
+
+- **fwmark policy routing does not work here.** The original
+  design marked packets in an nft route chain and selected a
+  policy table with `ip rule fwmark`. nft tracing showed the
+  mark was set, and `ip route get … mark` returned the tunnel
+  table — but packets kept their original route and never
+  entered the TUN device (they were dropped by the kill switch
+  instead). A mark applied in the route chain is set after the
+  initial routing lookup and no re-route follows. TUN mode now
+  points the **main default route** at the TUN device and
+  installs explicit exception routes via the normal gateway
+  (SSH endpoint, management peers, split direct CIDRs). The
+  fwmark/table-100 code and the nft mark chain were removed.
+- **Go's `os.File` cannot read `/dev/net/tun`.** `os.OpenFile` +
+  `Read` fails immediately with `read /dev/net/tun: not
+  pollable` (Go's runtime poller rejects the fd), so the packet
+  loop spun on errors and no packet ever reached the userspace
+  stack — while tcpdump proved packets were arriving on tun0.
+  `internal/tun` now uses raw syscalls: `syscall.Open`,
+  non-blocking fd, `syscall.Select` + `syscall.Read` /
+  `syscall.Write`. Note the stdlib `syscall` package has no
+  `FDSet` / `FDZero` helpers on Linux; the code sets the bit in
+  `FdSet.Bits` directly.
+- **`ip -s link` counters on a TUN device are not a reliable
+  packet-flow signal** in this setup: tcpdump on tun0 showed
+  SYNs arriving while TX/RX stayed 0. Use tcpdump, not the
+  counters, to confirm packets reach the device.
+- **Split direct list size**: a full APNIC CN list would mean
+  thousands of individual `ip route add` calls at startup (one
+  per CIDR). Acceptable for small lists; a large list needs
+  batching or an ipset/nft-set approach before it is used in
+  production. (Sprint C has since moved this to `ip -batch` +
+  named nft sets.)
+- **Crash orphans the `ssh -D` tunnels.** (Historical — fixed
+  by Sprint B2: children now run in their own process group
+  with `Pdeathsig` SIGKILL, so `kill -9` takes them down;
+  verified 0 orphans.) Before the fix, a clean shutdown
+  (SIGTERM via `down` / systemd stop) killed them, but
+  `kill -9` on sshvpn left the ssh children running
+  (reparented to PID 1).
+- **Netns DNS**: `/etc/netns/vpntest/resolv.conf` points at
+  127.0.0.1 (sshvpn's DNS service). After sshvpn stops, name
+  resolution inside the namespace fails until the service is
+  back or the file is pointed at a public resolver — that is
+  expected, not a routing failure.
+- **Test-environment notes**: after a kill -9 in TUN mode the
+  `vpntest` netns can lose its default route (re-add via
+  veth-test after `sshvpn cleanup`); `pgrep` patterns
+  self-match the remote shell — use the `[s]sh` bracket trick;
+  test binaries must be named exactly `sshvpn`
+  (`proc.IsSSHVPNProcess` requires argv[0] basename ==
+  "sshvpn"); starting sshvpn in the netns via ssh needs
+  stdin redirected (`< /dev/null`) or the session hangs;
+  this VM's sandbox UDP loopback is one-way broken (tests
+  needing a live UDP round-trip on 127.0.0.1 must call
+  handlers directly in-process); this VM is 1.5 CPUs, so
+  timing-sensitive tests must not use fixed success floors.
+
+## Known gaps and deferred decisions
+
+- **IPv6 direct CIDRs get the nft exception but no `ip -6`
+  exception route when no v6 gateway exists.** C1 installs
+  them when a gateway is discoverable; the netns skip path was
+  verified, the install path was not.
+- **Client-stops-reading write block** (Gemini plan item 6):
+  if a relay client stops reading, the write side blocks with
+  no timeout. Still open.
+- **Netlink instead of `ip` polling** (Gemini 12): deferred —
+  2s `ip` polling is fine, stdlib netlink is easy to get wrong.
+- **gVisor** (Gemini 16): rejected — zero external dependencies
+  is a deliberate design constraint.
+- **EAGAIN POLLOUT branch** (Gemini 4): defensive-only code,
+  never triggered live; kept as-is.
+- **SYN-ACK deferral follow-up**: D4-2 shipped the 500ms grace
+  with refusal RST; the pre-D4 "optional SYN-ACK deferral" note
+  in the TCP-stack section is superseded by it.
+- **Daemon auto-connect**: `sshvpnd.service` has no
+  `--connect`; the daemon starts idle after boot until someone
+  runs `sshvpn connect <name>`. Undecided whether to add it.
+
+## Deployments and access (2026-12-07)
+
+- **tokyo-dev** (Vultr Tokyo, 149.28.28.12, Ubuntu 24.04, Go
+  1.27.4): dev copy at `/home/mike/GoSshVPN` (mike-owned; mike
+  cannot see `/root`, deploy via sudo copy + restart); service
+  at `/root/sshvpn` (root), systemd service **inactive +
+  disabled** (netns test instances are ad-hoc). Host key
+  ED25519 SHA256:YjpjvUj/ENg6N7SnlJJoftZ65225CgIabS7+OpYviZI.
+  Backups in `/root/sshvpn` include `sshvpn.v0.4.0-*` and
+  `sshvpn.v0.5.0-terminal`.
+- **tencent-china** (`VM-0-15-ubuntu`, Tailscale 100.108.39.71,
+  Ubuntu 26.04, 2 GB RAM, user `ubuntu`, passwordless sudo):
+  access only via the Tailscale tunnel proxy
+  (`ProxyCommand="nc -X connect -x hatch-egress-proxy:3130 %h
+  %p"`). Host key ED25519
+  SHA256:ubqYsIIgs+u6FMi7wzLf2pepEaTWb1V4m47ViKflfns.
+  Install at `/root/sshvpn/`; daemon `sshvpnd` **active +
+  enabled**, legacy `sshvpn` unit inactive + disabled.
+  Build-on-box: repo at `/home/ubuntu/GoSshVPN-repo`, Go
+  1.25.1 at `/home/ubuntu/toolchain/go`, snapshot at
+  `/home/ubuntu/GoSshVPN/` (no `.git`). known_hosts entries
+  for port 22 must be the bare host, not `[host]:22`. The
+  3128 egress proxy refuses CONNECT to Tailscale IPs; use
+  the 3130 proxy for those.
+- **Seoul exit node / SSH endpoint**: 158.247.219.151 (Vultr
+  icn). badvpn-udpgw there is stopped; leave it stopped.
+- Config on both boxes: Seoul host, pool 2, SOCKS5
+  127.0.0.1:1080, HTTP 127.0.0.1:8080, DNS 127.0.0.1:53,
+  proxy-only on host (TUN only ever tested inside the
+  `vpntest` netns).
+- GitHub: https://github.com/mikezhang09-code/GoSshVPN
+  (public, main). Pushes go through this VM's `gh` auth
+  (mikezhang09-code); tokyo-dev's root has no `gh`.
