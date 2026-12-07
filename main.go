@@ -42,7 +42,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.4.0-phase4"
+const version = "0.5.0-terminal"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -50,6 +50,18 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case "ui", "tui":
+		cmdUI(os.Args[2:])
+	case "daemon":
+		cmdDaemon(os.Args[2:])
+	case "vps":
+		cmdVPS(os.Args[2:])
+	case "connect", "switch":
+		cmdConnect(os.Args[2:])
+	case "disconnect":
+		cmdDisconnect(os.Args[2:])
+	case "logs":
+		cmdLogs(os.Args[2:])
 	case "up":
 		cmdUp(os.Args[2:])
 	case "down":
@@ -68,7 +80,23 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: sshvpn <up|down|status|cleanup|version> [-c config.json]")
+	fmt.Fprintln(os.Stderr, `Usage: sshvpn <command> [options]
+
+Interactive & Multi-VPS Commands:
+  ui                                   launch interactive terminal UI
+  daemon [--socket ...] [--profiles .] run persistent multi-VPS control daemon
+  vps <list|add|rm|test|pubkey>        manage saved VPS endpoints
+  connect <name> [--mode proxy|tun]    connect (or hot-switch) to a VPS via daemon
+  switch <name> [--mode proxy|tun]     alias for connect
+  disconnect                           disconnect active daemon session
+  logs [-n 50]                         show recent daemon logs
+
+Legacy Single-Config Commands:
+  up [-c config.json]                  start all services (foreground)
+  down [-c config.json]                stop a running instance
+  status [-c config.json]              show whether an instance is running
+  cleanup [-c config.json]             remove stale TUN/nft artefacts
+  version                              print the version`)
 }
 
 func configFlag(args []string) (string, error) {

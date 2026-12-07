@@ -213,6 +213,14 @@ func (m *Mode) Stop() {
 	m.log.Info("TUN mode stopped")
 }
 
+// Stats returns active TUN TCP connections and cumulative (tx, rx) bytes.
+func (m *Mode) Stats() (active int, txBytes, rxBytes uint64) {
+	if m == nil || m.stack == nil {
+		return 0, 0, 0
+	}
+	return m.stack.Stats()
+}
+
 // ReloadSplit re-reads the split-tunnel direct list from the config and
 // re-arms the nft rules with the new list. Used for SIGHUP reload.
 func (m *Mode) ReloadSplit() error {

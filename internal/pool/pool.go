@@ -106,6 +106,16 @@ type Pool struct {
 	stopped    int32
 }
 
+// TunnelStatus is a point-in-time snapshot of one SSH tunnel worker.
+type TunnelStatus struct {
+	ID         int    `json:"id"`
+	SocksAddr  string `json:"socks_addr"`
+	Healthy    bool   `json:"healthy"`
+	Inflight   int32  `json:"inflight"`
+	RTTMs      int64  `json:"rtt_ms"`
+	Generation uint64 `json:"generation"`
+}
+
 type tunnel struct {
 	id        int
 	socksAddr string
@@ -113,6 +123,7 @@ type tunnel struct {
 	cmd       *exec.Cmd
 	stderr    lockedBuffer
 	healthy   int32 // 1 = healthy, 0 = not
+	rttMs     int64 // EWMA probe latency in ms (0 = not measured yet)
 	// genMu serialises every step that touches gen and inflight
 	// together (Grok 6): the generation bump + in-flight reset in
 	// launch, the generation check + increment in dialVia, the
@@ -469,6 +480,9 @@ func (p *Pool) sshArgs(t *tunnel) []string {
 		"-o", "StrictHostKeyChecking=" + p.cfg.StrictHostKeyCheckingMode(),
 		"-o", "IdentitiesOnly=yes",
 		"-o", "ExitOnForwardFailure=yes",
+		"-o", "Compression=no",
+		"-o", "TCPKeepAlive=no",
+		"-c", "aes128-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
 		"-o", "ConnectTimeout=15",
 		"-o", fmt.Sprintf("ServerAliveInterval=%d", p.cfg.ServerAliveInterval),
 		"-o", fmt.Sprintf("ServerAliveCountMax=%d", p.cfg.ServerAliveCountMax),
@@ -648,12 +662,43 @@ func (p *Pool) checkOne(t *tunnel) {
 func (p *Pool) probe(t *tunnel) (bool, FailClass) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	start := time.Now()
 	c, err := socks5Dial(ctx, t.socksAddr, p.cfg.ProbeAddrOrDefault())
 	if err != nil {
 		return false, ClassifyDialError(err, "")
 	}
+	rtt := time.Since(start).Milliseconds()
+	if rtt < 1 {
+		rtt = 1
+	}
+	// Smooth probe RTT with an EWMA (alpha = 0.3) so single jitter spikes
+	// do not thrash tunnel selection.
+	if prev := atomic.LoadInt64(&t.rttMs); prev > 0 {
+		rtt = (prev*7 + rtt*3) / 10
+	}
+	atomic.StoreInt64(&t.rttMs, rtt)
 	c.Close()
 	return true, ""
+}
+
+// Snapshot returns a point-in-time status slice for all tunnels in the pool.
+func (p *Pool) Snapshot() []TunnelStatus {
+	out := make([]TunnelStatus, 0, len(p.tunnels))
+	for _, t := range p.tunnels {
+		t.genMu.Lock()
+		inf := t.inflight
+		gen := t.gen
+		t.genMu.Unlock()
+		out = append(out, TunnelStatus{
+			ID:         t.id,
+			SocksAddr:  t.socksAddr,
+			Healthy:    atomic.LoadInt32(&t.healthy) == 1,
+			Inflight:   inf,
+			RTTMs:      atomic.LoadInt64(&t.rttMs),
+			Generation: gen,
+		})
+	}
+	return out
 }
 
 // Disconnects returns how many established tunnels have been lost
@@ -686,7 +731,8 @@ func (p *Pool) WaitHealthy(timeout time.Duration) bool {
 	return false
 }
 
-// orderedTunnels returns tunnels sorted healthy-first, least-loaded first.
+// orderedTunnels returns tunnels sorted healthy-first, then by lowest
+// composite score combining active load and smoothed probe latency.
 func (p *Pool) orderedTunnels() []*tunnel {
 	out := make([]*tunnel, len(p.tunnels))
 	copy(out, p.tunnels)
@@ -695,6 +741,11 @@ func (p *Pool) orderedTunnels() []*tunnel {
 		hj := atomic.LoadInt32(&out[j].healthy) == 1
 		if hi != hj {
 			return hi
+		}
+		si := int64(out[i].loadInflight())*50 + atomic.LoadInt64(&out[i].rttMs)
+		sj := int64(out[j].loadInflight())*50 + atomic.LoadInt64(&out[j].rttMs)
+		if si != sj {
+			return si < sj
 		}
 		return out[i].loadInflight() < out[j].loadInflight()
 	})

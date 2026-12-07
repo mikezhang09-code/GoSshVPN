@@ -1,0 +1,16 @@
+[Unit]
+Description=sshvpn - Multi-VPS Linux SSH VPN Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/sshvpn
+ExecStart=/root/sshvpn/sshvpn daemon --socket /run/sshvpn/control.sock --profiles /etc/sshvpn/profiles.json --import-config /root/sshvpn/config.json
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=25
+
+[Install]
+WantedBy=multi-user.target

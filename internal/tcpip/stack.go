@@ -74,11 +74,21 @@ type Stack struct {
 	log  *log.Logger
 	out  chan []byte
 
-	mu    sync.Mutex // guards conns
-	conns map[flow]*tcpConn
-	ids   uint32 // IP ID counter
-	seq   uint32 // ISN counter
-	stop  int32
+	mu      sync.Mutex // guards conns
+	conns   map[flow]*tcpConn
+	ids     uint32 // IP ID counter
+	seq     uint32 // ISN counter
+	stop    int32
+	txBytes atomic.Uint64
+	rxBytes atomic.Uint64
+}
+
+// Stats returns active TUN TCP connection count and cumulative (tx, rx) bytes.
+func (s *Stack) Stats() (active int, txBytes, rxBytes uint64) {
+	s.mu.Lock()
+	active = len(s.conns)
+	s.mu.Unlock()
+	return active, s.txBytes.Load(), s.rxBytes.Load()
 }
 
 // NewStack returns a Stack that is not yet running.
@@ -111,13 +121,18 @@ type tcpConn struct {
 
 	closed  bool
 	done    chan struct{}
-	kISN    uint32
-	kSeq    uint32 // next expected seq from kernel
-	kWindow uint16
-	peerMSS uint16
-	oISN    uint32
-	oUna    uint32 // oldest unacked seq
-	sendBuf []byte // upstream bytes not yet ACKed; sendBuf[0] is oUna
+	kISN        uint32
+	kSeq        uint32 // next expected seq from kernel
+	kWindow     uint32 // scaled peer receive window in bytes
+	peerWScale  uint8  // RFC 7323 window scale shift from peer SYN
+	localWScale uint8  // RFC 7323 window scale shift we advertised
+	peerMSS     uint16
+	oISN        uint32
+	oUna        uint32 // oldest unacked seq
+	lastAck     uint32 // last ACK seen (for fast retransmit)
+	dupAckCount int    // consecutive duplicate ACKs for lastAck
+	sendBacking []byte // preallocated backing buffer for sendBuf
+	sendBuf     []byte // upstream bytes not yet ACKed; sendBuf[0] is oUna
 	// sendCond is signalled whenever sendBuf shrinks (ACK) or the
 	// connection closes, so a blocked upstreamReader wakes up.
 	// It uses c.mu; see upstreamReader.
@@ -165,7 +180,7 @@ func (s *Stack) HandlePacket(pkt []byte) {
 	if err != nil {
 		return
 	}
-	mss := TCPOptions(payload)
+	mss, peerWScale, hasWScale := TCPOptionsFull(payload)
 	f := flow{srcPort: th.SrcPort, dstPort: th.DstPort}
 	copy(f.srcIP[:], ip.Src.To4())
 	copy(f.dstIP[:], ip.Dst.To4())
@@ -178,7 +193,7 @@ func (s *Stack) HandlePacket(pkt []byte) {
 			s.sendRST(ip, th, data)
 			return
 		}
-		c = s.newConn(f, ip, th, mss)
+		c = s.newConn(f, ip, th, mss, peerWScale, hasWScale)
 		s.conns[f] = c
 		s.mu.Unlock()
 		s.startDial(c)
@@ -208,7 +223,7 @@ func (s *Stack) HandlePacket(pkt []byte) {
 // NOT sent here: while the upstream dial proceeds, a fast failure is
 // answered with a RST and no SYN-ACK ever goes out (clean ECONNREFUSED
 // at the kernel). Caller must hold s.mu.
-func (s *Stack) newConn(f flow, ip *IPv4Header, th *TCPHeader, mss uint16) *tcpConn {
+func (s *Stack) newConn(f flow, ip *IPv4Header, th *TCPHeader, mss uint16, peerWScale uint8, hasWScale bool) *tcpConn {
 	peerMSS := mss
 	if peerMSS == 0 || peerMSS > 1460 {
 		peerMSS = 1460
@@ -216,26 +231,38 @@ func (s *Stack) newConn(f flow, ip *IPv4Header, th *TCPHeader, mss uint16) *tcpC
 	if peerMSS < 576 {
 		peerMSS = 576
 	}
+	var localWScale uint8
+	if hasWScale {
+		// Negotiate RFC 7323 window scaling (shift=2 -> up to 256 KiB
+		// advertised window; peer's shift unlocks >64 KiB downloads).
+		localWScale = 2
+	} else {
+		peerWScale = 0
+	}
+	backing := make([]byte, 0, sendBufCap)
 	c := &tcpConn{
 		flow:         f,
 		state:        stateSynRcvd,
 		done:         make(chan struct{}),
 		kISN:         th.Seq,
 		kSeq:         th.Seq + 1,
-		kWindow:      th.Window,
+		kWindow:      uint32(th.Window), // SYN window is always unscaled per RFC 7323
+		peerWScale:   peerWScale,
+		localWScale:  localWScale,
 		peerMSS:      peerMSS,
 		oISN:         s.nextISN(),
+		sendBacking:  backing,
+		sendBuf:      backing,
 		inBuf:        make(chan []byte, inBufCap),
 		rto:          rtoBase,
 		lastActivity: time.Now(),
 	}
 	c.oUna = c.oISN + 1
 	c.sendCond = sync.NewCond(&c.mu)
-	// SYN-ACK: seq=oISN, ack=kSeq, MSS option. Advertised window is the
-	// full inbound capacity (inBuf is empty). Built now, sent by
-	// sendSynAckLocked once the dial finishes or the grace expires.
-	seg := BuildTCP(ip.Dst, ip.Src, th.DstPort, th.SrcPort, c.oISN, c.kSeq, FlagSYN|FlagACK, c.advWindowLocked(), MSSOption(mssOffer), nil)
-	c.synAck = BuildIPv4(ip.Dst, ip.Src, 6, s.nextID(), seg)
+	// SYN-ACK: seq=oISN, ack=kSeq, MSS (+ optional WScale).
+	// Note: SYN-ACK window field itself is unscaled per RFC 7323.
+	opts := SynAckOptions(mssOffer, localWScale, hasWScale)
+	c.synAck = BuildIPv4TCP(ip.Dst, ip.Src, s.nextID(), th.DstPort, th.SrcPort, c.oISN, c.kSeq, FlagSYN|FlagACK, c.advWindowRawLocked(), opts, nil)
 	c.graceTimer = time.AfterFunc(synAckGrace, func() { s.synAckGraceExpired(c) })
 	return c
 }
@@ -334,10 +361,11 @@ func (s *Stack) startDial(c *tcpConn) {
 // or when the connection closes (closeConn broadcasts), so a blocked
 // reader can never deadlock stack shutdown or Close.
 func (s *Stack) upstreamReader(c *tcpConn) {
-	buf := make([]byte, 16384)
+	buf := make([]byte, 32768)
 	for {
 		n, err := c.upstream.Read(buf)
 		if n > 0 {
+			s.rxBytes.Add(uint64(n))
 			pending := buf[:n]
 			c.mu.Lock()
 			for len(pending) > 0 {
@@ -354,9 +382,14 @@ func (s *Stack) upstreamReader(c *tcpConn) {
 				if take > room {
 					take = room
 				}
-				chunk := make([]byte, take)
-				copy(chunk, pending[:take])
-				c.sendBuf = append(c.sendBuf, chunk...)
+				// Compact sliding slice back to backing start only when tail
+				// capacity cannot fit take bytes (amortized O(1), zero alloc).
+				if cap(c.sendBuf)-len(c.sendBuf) < take {
+					curLen := len(c.sendBuf)
+					copy(c.sendBacking[:curLen], c.sendBuf)
+					c.sendBuf = c.sendBacking[:curLen]
+				}
+				c.sendBuf = append(c.sendBuf, pending[:take]...)
 				c.lastActivity = time.Now()
 				c.flushLocked(s)
 				pending = pending[take:]
@@ -400,10 +433,12 @@ func (s *Stack) upstreamWriter(c *tcpConn) {
 				}
 				return
 			}
-			if _, err := c.upstream.Write(chunk); err != nil {
+			if nw, err := c.upstream.Write(chunk); err != nil {
 				s.sendRSTFor(c)
 				s.closeConn(c.flow)
 				return
+			} else if nw > 0 {
+				s.txBytes.Add(uint64(nw))
 			}
 		}
 	}
@@ -438,10 +473,12 @@ func (c *tcpConn) handlePacket(s *Stack, ip *IPv4Header, th *TCPHeader, data []b
 		c.synAckCount++
 		return false
 	}
-	// Update the kernel receive window.
+	// Update the kernel receive window (scaled per RFC 7323) and process ACK.
 	if th.Flags&FlagACK != 0 {
-		c.kWindow = th.Window
-		c.ackUpstream(th.Ack)
+		c.kWindow = uint32(th.Window) << c.peerWScale
+		if c.ackUpstream(th.Ack, len(data) == 0) {
+			c.fastRetransmitLocked(s)
+		}
 		c.flushLocked(s)
 	}
 	switch c.state {
@@ -511,10 +548,11 @@ func (c *tcpConn) handleData(s *Stack, ip *IPv4Header, th *TCPHeader, data []byt
 	return c.maybeCloseLocked()
 }
 
-// ackUpstream advances the send buffer for ACKed data.
-func (c *tcpConn) ackUpstream(ack uint32) {
+// ackUpstream advances the send buffer for ACKed data. Returns true if
+// 3 consecutive duplicate ACKs were observed (triggering fast retransmit).
+func (c *tcpConn) ackUpstream(ack uint32, pureAck bool) bool {
 	if len(c.sendBuf) == 0 && !c.finSent {
-		return
+		return false
 	}
 	// Data ACK: ack in (oUna, oUna+len(sendBuf)]. The ACK may also cover
 	// the FIN sequence number (ack == oUna+len(sendBuf)+1 when finSent):
@@ -530,16 +568,33 @@ func (c *tcpConn) ackUpstream(ack uint32) {
 			if n > len(c.sendBuf) {
 				n = len(c.sendBuf)
 			}
-			c.sendBuf = append([]byte(nil), c.sendBuf[n:]...)
+			// Slide without reallocating; reset to backing start when empty.
+			if n == len(c.sendBuf) {
+				c.sendBuf = c.sendBacking[:0]
+			} else {
+				c.sendBuf = c.sendBuf[n:]
+			}
 			c.sent -= n
 			if c.sent < 0 {
 				c.sent = 0
 			}
 			c.oUna += uint32(n)
+			c.lastAck = ack
+			c.dupAckCount = 0
 			c.rto = rtoBase
 			c.retransCount = 0
 			// Buffer space freed: wake a blocked upstreamReader.
 			c.sendCond.Broadcast()
+		}
+	} else if pureAck && ack == c.oUna && c.sent > 0 {
+		if ack == c.lastAck {
+			c.dupAckCount++
+			if c.dupAckCount == 3 {
+				return true
+			}
+		} else {
+			c.lastAck = ack
+			c.dupAckCount = 1
 		}
 	}
 	// FIN ACK.
@@ -552,6 +607,24 @@ func (c *tcpConn) ackUpstream(ack uint32) {
 			// Caller checks maybeClose.
 		}
 	}
+	return false
+}
+
+// fastRetransmitLocked immediately resends the oldest unacked segment after
+// 3 duplicate ACKs instead of waiting for the 1s RTO timer.
+func (c *tcpConn) fastRetransmitLocked(s *Stack) {
+	if c.sent <= 0 || len(c.sendBuf) == 0 {
+		return
+	}
+	n := c.sent
+	if n > int(c.peerMSS) {
+		n = int(c.peerMSS)
+	}
+	if n > len(c.sendBuf) {
+		n = len(c.sendBuf)
+	}
+	s.enqueue(BuildIPv4TCP(c.dstIP(), c.srcIP(), s.nextID(), c.flow.dstPort, c.flow.srcPort, c.oUna, c.kSeq, FlagACK|FlagPSH, c.advWindowLocked(), nil, c.sendBuf[:n]))
+	c.lastSend = time.Now()
 }
 
 // maybeCloseLocked reports whether the connection is fully done. Caller
@@ -569,7 +642,8 @@ func (c *tcpConn) maybeCloseLocked() bool {
 // so the kernel stops sending and zero-window-probes instead of having
 // its segments dropped while we still advertise a large window. Caller
 // holds c.mu.
-func (c *tcpConn) advWindowLocked() uint16 {
+// advWindowRawLocked returns the unscaled receive window (used in SYN-ACK).
+func (c *tcpConn) advWindowRawLocked() uint16 {
 	avail := (inBufCap - len(c.inBuf)) * mssOffer
 	if avail <= 0 {
 		return 0
@@ -580,10 +654,24 @@ func (c *tcpConn) advWindowLocked() uint16 {
 	return uint16(avail)
 }
 
+func (c *tcpConn) advWindowLocked() uint16 {
+	avail := (inBufCap - len(c.inBuf)) * mssOffer
+	if avail <= 0 {
+		return 0
+	}
+	scaled := avail >> c.localWScale
+	if scaled <= 0 {
+		return 1
+	}
+	if scaled > advWindow {
+		return advWindow
+	}
+	return uint16(scaled)
+}
+
 // sendAck sends a bare ACK for the current receive state.
 func (c *tcpConn) sendAck(s *Stack) {
-	seg := BuildTCP(c.dstIP(), c.srcIP(), c.flow.dstPort, c.flow.srcPort, c.oNext(), c.kSeq, FlagACK, c.advWindowLocked(), nil, nil)
-	s.enqueue(BuildIPv4(c.dstIP(), c.srcIP(), 6, s.nextID(), seg))
+	s.enqueue(BuildIPv4TCP(c.dstIP(), c.srcIP(), s.nextID(), c.flow.dstPort, c.flow.srcPort, c.oNext(), c.kSeq, FlagACK, c.advWindowLocked(), nil, nil))
 }
 
 // flushLocked sends as much buffered upstream data as the kernel window
@@ -604,15 +692,13 @@ func (c *tcpConn) flushLocked(s *Stack) {
 		if len(chunk) > windowAvail {
 			chunk = chunk[:windowAvail]
 		}
-		seg := BuildTCP(c.dstIP(), c.srcIP(), c.flow.dstPort, c.flow.srcPort, c.oNext(), c.kSeq, FlagACK|FlagPSH, c.advWindowLocked(), nil, chunk)
-		s.enqueue(BuildIPv4(c.dstIP(), c.srcIP(), 6, s.nextID(), seg))
+		s.enqueue(BuildIPv4TCP(c.dstIP(), c.srcIP(), s.nextID(), c.flow.dstPort, c.flow.srcPort, c.oNext(), c.kSeq, FlagACK|FlagPSH, c.advWindowLocked(), nil, chunk))
 		c.sent += len(chunk)
 		c.lastSend = time.Now()
 	}
 	if c.upstreamDone && !c.finSent && c.sent == len(c.sendBuf) {
 		c.finSeq = c.oNext()
-		seg := BuildTCP(c.dstIP(), c.srcIP(), c.flow.dstPort, c.flow.srcPort, c.finSeq, c.kSeq, FlagACK|FlagFIN, c.advWindowLocked(), nil, nil)
-		s.enqueue(BuildIPv4(c.dstIP(), c.srcIP(), 6, s.nextID(), seg))
+		s.enqueue(BuildIPv4TCP(c.dstIP(), c.srcIP(), s.nextID(), c.flow.dstPort, c.flow.srcPort, c.finSeq, c.kSeq, FlagACK|FlagFIN, c.advWindowLocked(), nil, nil))
 		c.finSent = true
 		switch c.state {
 		case stateEstablished:

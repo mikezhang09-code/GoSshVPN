@@ -147,18 +147,24 @@ func ParseTCP(seg []byte) (*TCPHeader, []byte, error) {
 
 // TCPOptions parses the MSS option (if present) from a TCP header.
 func TCPOptions(seg []byte) (mss uint16) {
+	mss, _, _ = TCPOptionsFull(seg)
+	return mss
+}
+
+// TCPOptionsFull parses MSS and RFC 7323 Window Scale options from a TCP header.
+func TCPOptionsFull(seg []byte) (mss uint16, wscale uint8, hasWScale bool) {
 	if len(seg) < 20 {
-		return 0
+		return 0, 0, false
 	}
 	doff := int(seg[12]>>4) * 4
 	if doff <= 20 || len(seg) < doff {
-		return 0
+		return 0, 0, false
 	}
 	opts := seg[20:doff]
 	for i := 0; i < len(opts); {
 		switch opts[i] {
 		case 0: // EOL
-			return mss
+			return mss, wscale, hasWScale
 		case 1: // NOP
 			i++
 		case 2: // MSS
@@ -166,14 +172,23 @@ func TCPOptions(seg []byte) (mss uint16) {
 				mss = binary.BigEndian.Uint16(opts[i+2 : i+4])
 			}
 			i += 4
+		case 3: // Window Scale (RFC 7323)
+			if i+2 < len(opts) && opts[i+1] == 3 {
+				wscale = opts[i+2]
+				if wscale > 14 {
+					wscale = 14
+				}
+				hasWScale = true
+			}
+			i += 3
 		default:
 			if i+1 >= len(opts) || opts[i+1] == 0 {
-				return mss
+				return mss, wscale, hasWScale
 			}
 			i += int(opts[i+1])
 		}
 	}
-	return mss
+	return mss, wscale, hasWScale
 }
 
 // BuildTCP renders a TCP segment (header + payload) with a correct
@@ -203,6 +218,63 @@ func MSSOption(mss uint16) []byte {
 	o[1] = 4
 	binary.BigEndian.PutUint16(o[2:4], mss)
 	return o
+}
+
+// SynAckOptions renders MSS plus an optional RFC 7323 Window Scale option
+// padded to a 4-byte boundary.
+func SynAckOptions(mss uint16, wscale uint8, includeWScale bool) []byte {
+	if !includeWScale {
+		return MSSOption(mss)
+	}
+	// 4 bytes MSS + 1 byte NOP + 3 bytes WScale = 8 bytes (aligned).
+	o := make([]byte, 8)
+	o[0] = 2
+	o[1] = 4
+	binary.BigEndian.PutUint16(o[2:4], mss)
+	o[4] = 1 // NOP
+	o[5] = 3 // Window Scale
+	o[6] = 3 // length
+	o[7] = wscale
+	return o
+}
+
+// BuildIPv4TCP renders a complete IPv4+TCP packet in a single allocation,
+// avoiding the separate BuildTCP + BuildIPv4 copies on the hot data path.
+func BuildIPv4TCP(src, dst net.IP, id uint16, srcPort, dstPort uint16, seq, ack uint32, flags uint8, window uint16, options, payload []byte) []byte {
+	tcpHdrLen := 20 + len(options)
+	tcpLen := tcpHdrLen + len(payload)
+	totalLen := 20 + tcpLen
+	pkt := make([]byte, totalLen)
+
+	src4 := src.To4()
+	dst4 := dst.To4()
+
+	// IPv4 header
+	pkt[0] = 0x45
+	pkt[1] = 0
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
+	binary.BigEndian.PutUint16(pkt[4:6], id)
+	pkt[6] = 0x40 // DF
+	pkt[7] = 0
+	pkt[8] = 64 // TTL
+	pkt[9] = 6  // TCP
+	copy(pkt[12:16], src4)
+	copy(pkt[16:20], dst4)
+	binary.BigEndian.PutUint16(pkt[10:12], Checksum(pkt[:20]))
+
+	// TCP header + payload
+	seg := pkt[20:]
+	binary.BigEndian.PutUint16(seg[0:2], srcPort)
+	binary.BigEndian.PutUint16(seg[2:4], dstPort)
+	binary.BigEndian.PutUint32(seg[4:8], seq)
+	binary.BigEndian.PutUint32(seg[8:12], ack)
+	seg[12] = byte(tcpHdrLen/4) << 4
+	seg[13] = flags
+	binary.BigEndian.PutUint16(seg[14:16], window)
+	copy(seg[20:tcpHdrLen], options)
+	copy(seg[tcpHdrLen:], payload)
+	binary.BigEndian.PutUint16(seg[16:18], tcpChecksum(src4, dst4, seg))
+	return pkt
 }
 
 func tcpChecksum(src, dst net.IP, seg []byte) uint16 {

@@ -337,6 +337,18 @@ func pollOnce(fds []pollFd, timeout time.Duration) (int, error) {
 // promptly after Close.
 func (d *Device) Read(buf []byte) (int, error) {
 	for {
+		// Fast path: try non-blocking read first so bursts of queued
+		// packets do not pay an extra poll(2) syscall per packet.
+		if n, err := syscall.Read(d.fd, buf); err == nil {
+			return n, nil
+		} else if err != syscall.EAGAIN && err != syscall.EINTR {
+			select {
+			case <-d.done:
+				return 0, errDeviceClosed
+			default:
+			}
+			return 0, err
+		}
 		// Wait for readability with poll(2). The stdlib syscall
 		// package has no poll helper on Linux, so the syscall is
 		// made directly; see pollOnce.

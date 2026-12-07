@@ -1,10 +1,13 @@
-// Package log provides a tiny leveled logger writing to stdout.
+// Package log provides a tiny leveled logger writing to stdout with an
+// optional in-memory ring buffer of recent formatted lines for live UI/API
+// inspection.
 package log
 
 import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -23,7 +26,10 @@ const (
 	ErrorLevel
 )
 
-// Logger writes timestamped, leveled log lines to stdout.
+const defaultRingSize = 200
+
+// Logger writes timestamped, leveled log lines to stdout and retains a
+// bounded ring buffer of the most recent lines.
 type Logger struct {
 	mu    sync.Mutex
 	level Level
@@ -36,10 +42,41 @@ type Logger struct {
 	// throttled records the last log time per WarnThrottled
 	// message, guarded by mu.
 	throttled map[string]time.Time
+	// ring holds the most recent formatted log lines for live
+	// inspection by the control API and TUI.
+	ring     []string
+	ringSize int
 }
 
 // New returns a Logger at the given level.
-func New(level Level) *Logger { return &Logger{level: level, out: os.Stdout} }
+func New(level Level) *Logger {
+	return &Logger{level: level, out: os.Stdout, ringSize: defaultRingSize}
+}
+
+// SetOutput overrides the destination writer (useful for daemon/TUI mode).
+func (l *Logger) SetOutput(w io.Writer) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.out = w
+}
+
+// Recent returns up to n most recent log lines (oldest first). If n <= 0,
+// all retained lines are returned.
+func (l *Logger) Recent(n int) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.ring) == 0 {
+		return nil
+	}
+	if n <= 0 || n >= len(l.ring) {
+		out := make([]string, len(l.ring))
+		copy(out, l.ring)
+		return out
+	}
+	out := make([]string, n)
+	copy(out, l.ring[len(l.ring)-n:])
+	return out
+}
 
 // ParseLevel maps a config string to a Level; unknown values become Info.
 func ParseLevel(s string) Level {
@@ -70,11 +107,24 @@ func (l *Logger) logLocked(name, msg string, args ...any) {
 	if out == nil {
 		out = os.Stdout
 	}
-	fmt.Fprintf(out, "%s %s %s", l.nowOrNow().Format(time.RFC3339), name, msg)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s %s %s", l.nowOrNow().Format(time.RFC3339), name, msg)
 	for i := 0; i+1 < len(args); i += 2 {
-		fmt.Fprintf(out, " %v=%v", args[i], args[i+1])
+		fmt.Fprintf(&sb, " %v=%v", args[i], args[i+1])
 	}
-	fmt.Fprintln(out)
+	line := sb.String()
+	fmt.Fprintln(out, line)
+
+	capSize := l.ringSize
+	if capSize <= 0 {
+		capSize = defaultRingSize
+	}
+	if len(l.ring) >= capSize {
+		copy(l.ring, l.ring[1:])
+		l.ring[len(l.ring)-1] = line
+	} else {
+		l.ring = append(l.ring, line)
+	}
 }
 
 // nowOrNow returns the current time, via the test hook when set.
@@ -97,12 +147,7 @@ func (l *Logger) Warn(msg string, args ...any) { l.log(WarnLevel, "WARN", msg, a
 // WarnThrottled logs a warning at most once per interval for a
 // given message: the first call logs immediately, repeats within
 // the interval are dropped, and a call after the interval logs
-// again as a periodic reminder. The message (not the args) is the
-// throttle key, so different call sites reporting the same
-// failure share one slot — e.g. the flap-trap rebuild retry,
-// which fires every 2s while the link is down, logs its first
-// failure at once and then at most one reminder per interval
-// instead of one WARN per tick (Sprint D, D4-b).
+// again as a periodic reminder.
 func (l *Logger) WarnThrottled(interval time.Duration, msg string, args ...any) {
 	if WarnLevel < l.level {
 		return
