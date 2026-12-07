@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GoSshVPN
+Comment=Manage Linux SSH VPN servers and connections (requires sshvpn-gui.service)
+Exec=xdg-open http://127.0.0.1:18080
+Icon=network-vpn
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true

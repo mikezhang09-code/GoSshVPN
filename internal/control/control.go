@@ -18,6 +18,7 @@ import (
 	"sshvpn/internal/config"
 	"sshvpn/internal/dns"
 	"sshvpn/internal/httpproxy"
+	"sshvpn/internal/killswitch"
 	"sshvpn/internal/log"
 	"sshvpn/internal/pool"
 	"sshvpn/internal/profiles"
@@ -94,6 +95,9 @@ type Manager struct {
 	state     string
 	lastError string
 	session   *activeSession
+	// cleanupFn executes the actual route/nft teardown; defaults to
+	// tun.CleanupAll + killswitch.Disarm and is overridable in tests.
+	cleanupFn func(iface, profile string)
 
 	// Throughput rate sampler (updated every 1s).
 	rateMu   sync.Mutex
@@ -218,6 +222,35 @@ func (m *Manager) Disconnect() {
 	}
 	m.state = "disconnected"
 	m.lastError = ""
+}
+
+// Cleanup removes stale TUN routes and nftables kill-switch artefacts when
+// no VPN session is currently active. Holds m.mu for the entire check and
+// teardown so a concurrent Connect cannot start a live session and lose its
+// kill switch mid-cleanup.
+func (m *Manager) Cleanup() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.session != nil || m.state == "connecting" {
+		return fmt.Errorf("cannot cleanup while connected; disconnect first")
+	}
+	profName := m.store.Active()
+	iface := "tun0"
+	if profName != "" {
+		if p, ok := m.store.Get(profName); ok {
+			if cfgIface := p.ToConfig("").Tun.Interface; cfgIface != "" {
+				iface = cfgIface
+			}
+		}
+	}
+	if m.cleanupFn != nil {
+		m.cleanupFn(iface, profName)
+	} else {
+		tun.CleanupAll(iface, profName)
+		killswitch.Disarm()
+	}
+	m.log.Info("stale TUN/nft artefacts cleaned up", "iface", iface, "profile", profName)
+	return nil
 }
 
 // ReloadSplit reloads the split-tunnel CIDR list on the active session.
@@ -433,10 +466,12 @@ func NewServer(sockPath string, mgr *Manager) *Server {
 	mux.HandleFunc("/v1/logs", s.handleLogs)
 	mux.HandleFunc("/v1/vps", s.handleVPS)
 	mux.HandleFunc("/v1/vps/test", s.handleVPSTest)
+	mux.HandleFunc("/v1/vps/gen-key", s.handleVPSGenKey)
 	mux.HandleFunc("/v1/connect", s.handleConnect)
 	mux.HandleFunc("/v1/switch", s.handleConnect)
 	mux.HandleFunc("/v1/disconnect", s.handleDisconnect)
 	mux.HandleFunc("/v1/reload-split", s.handleReloadSplit)
+	mux.HandleFunc("/v1/cleanup", s.handleCleanup)
 	s.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	return s
 }
@@ -590,4 +625,41 @@ func (s *Server) handleReloadSplit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cidrs": n})
+}
+
+func (s *Server) handleVPSGenKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "profile name is required"})
+		return
+	}
+	priv, pub, err := profiles.GenerateKey(req.Name)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"key_file": priv, "pub_key": pub})
+}
+
+func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if err := s.mgr.Cleanup(); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

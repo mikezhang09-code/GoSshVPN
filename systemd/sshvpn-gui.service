@@ -1,0 +1,20 @@
+# System service serving the GoSshVPN local web GUI on 127.0.0.1:18080.
+# Runs as root so it can access /run/sshvpn/control.sock and /etc/sshvpn/profiles.json.
+# Enable and start before using desktop/sshvpn.desktop:
+#   sudo cp systemd/sshvpn-gui.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sshvpn-gui
+[Unit]
+Description=GoSshVPN Local Web GUI
+After=network-online.target sshvpnd.service
+Wants=network-online.target sshvpnd.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/sshvpn
+ExecStart=/root/sshvpn/sshvpn gui --no-open --listen 127.0.0.1:18080 --socket /run/sshvpn/control.sock --profiles /etc/sshvpn/profiles.json
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

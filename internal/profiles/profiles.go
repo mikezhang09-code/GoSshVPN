@@ -23,20 +23,21 @@ import (
 
 // Profile describes one saved VPS endpoint and its preferred VPN settings.
 type Profile struct {
-	Name       string   `json:"name"`
-	Host       string   `json:"host"`
-	Port       int      `json:"port"`
-	User       string   `json:"user"`
-	KeyFile    string   `json:"key_file"`
-	PoolSize   int      `json:"pool_size,omitempty"`
-	Mode       string   `json:"mode,omitempty"` // "proxy" (default) or "tun"
-	KillSwitch bool     `json:"kill_switch,omitempty"`
-	UDPRelay   bool     `json:"udp_relay,omitempty"`
-	SplitFile  string   `json:"split_file,omitempty"`
-	SplitCIDRs []string `json:"split_cidrs,omitempty"`
-	Notes      string   `json:"notes,omitempty"`
-	LastRTTMs  int64    `json:"last_rtt_ms,omitempty"`
-	LastTested string   `json:"last_tested,omitempty"`
+	Name         string   `json:"name"`
+	Host         string   `json:"host"`
+	Port         int      `json:"port"`
+	User         string   `json:"user"`
+	KeyFile      string   `json:"key_file"`
+	PoolSize     int      `json:"pool_size,omitempty"`
+	Mode         string   `json:"mode,omitempty"` // "proxy" (default) or "tun"
+	TunInterface string   `json:"tun_interface,omitempty"`
+	KillSwitch   bool     `json:"kill_switch,omitempty"`
+	UDPRelay     bool     `json:"udp_relay,omitempty"`
+	SplitFile    string   `json:"split_file,omitempty"`
+	SplitCIDRs   []string `json:"split_cidrs,omitempty"`
+	Notes        string   `json:"notes,omitempty"`
+	LastRTTMs    int64    `json:"last_rtt_ms,omitempty"`
+	LastTested   string   `json:"last_tested,omitempty"`
 	// Base is the full runtime config this profile was imported from
 	// (a legacy config.json via ImportLegacyConfig). ToConfig starts
 	// from a clone of Base so non-default tunables — DNS upstreams,
@@ -100,7 +101,7 @@ func (p Profile) ToConfig(modeOverride string) *config.Config {
 				CacheSize: 1024,
 			},
 			Tun: config.TunConfig{
-				Interface: "tun0",
+				Interface: tunIfaceOrDefault(p.TunInterface),
 				Address:   "10.8.0.1/24",
 				MTU:       1500,
 				BlockIPv6: &blockIPv6,
@@ -138,6 +139,13 @@ func cloneConfig(c *config.Config) *config.Config {
 		out.Tun.BlockIPv6 = &v
 	}
 	return &out
+}
+
+func tunIfaceOrDefault(iface string) string {
+	if strings.TrimSpace(iface) != "" {
+		return strings.TrimSpace(iface)
+	}
+	return "tun0"
 }
 
 type fileData struct {

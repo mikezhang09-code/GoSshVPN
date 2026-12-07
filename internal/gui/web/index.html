@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GoSshVPN</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">G</div>
+        <div>
+          <div class="brand-name">GoSshVPN</div>
+          <div class="brand-sub">Linux SSH VPN</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <button class="nav-btn active" data-view="home">Connection</button>
+        <button class="nav-btn" data-view="vps">VPS Servers</button>
+        <button class="nav-btn" data-view="logs">Logs &amp; Recovery</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="daemon-pill" class="pill pill-muted">Checking daemon…</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="toast" class="toast hidden"></div>
+      <div id="offline-banner" class="banner hidden">
+        <span><strong>Daemon offline.</strong> Start it in a terminal to connect: <code>sudo sshvpn daemon</code></span>
+      </div>
+
+      <!-- VIEW 1: CONNECTION -->
+      <section id="view-home" class="view active">
+        <div class="hero-card">
+          <div class="hero-left">
+            <button id="power-btn" class="power-btn disconnected" title="Connect / Disconnect" aria-label="Connect or Disconnect">
+              <svg class="power-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v9"></path>
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+              </svg>
+            </button>
+            <div>
+              <div id="conn-state" class="state-title">Disconnected</div>
+              <div id="conn-sub" class="state-sub">Select a VPS server to connect</div>
+              <div class="hero-badges">
+                <span id="badge-mode" class="badge hidden">PROXY</span>
+                <span id="badge-ks" class="badge badge-green hidden">KILL-SWITCH ARMED</span>
+                <span id="badge-uptime" class="badge badge-muted hidden">0s</span>
+              </div>
+            </div>
+          </div>
+          <div class="hero-right">
+            <div class="segmented" role="group" aria-label="VPN Mode">
+              <button id="mode-proxy" class="seg-btn active" data-mode="proxy">Proxy Only</button>
+              <button id="mode-tun" class="seg-btn" data-mode="tun">Full VPN (TUN)</button>
+            </div>
+            <div class="quick-select">
+              <label for="vps-select">Active VPS</label>
+              <select id="vps-select"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h3>Live Throughput</h3>
+              <div class="speed-legend">
+                <span class="rx-label">↓ <strong id="rx-rate">0 B/s</strong> (<span id="rx-total">0 B</span>)</span>
+                <span class="tx-label">↑ <strong id="tx-rate">0 B/s</strong> (<span id="tx-total">0 B</span>)</span>
+              </div>
+            </div>
+            <canvas id="speed-chart" width="520" height="140"></canvas>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Local Endpoints &amp; DNS</h3>
+              <button id="reload-split-btn" class="btn btn-sm">Reload Split Rules</button>
+            </div>
+            <div class="kv-list">
+              <div class="kv"><span>SOCKS5</span><code id="ep-socks5">127.0.0.1:1080</code></div>
+              <div class="kv"><span>HTTP Proxy</span><code id="ep-http">127.0.0.1:8080</code></div>
+              <div class="kv"><span>DNS-over-TCP</span><code id="ep-dns">127.0.0.1:53</code></div>
+              <div class="kv"><span>DNS Cache</span><span id="stat-dns">0 queries (0% hits)</span></div>
+              <div class="kv"><span>Split Direct CIDRs</span><span id="stat-split">0</span></div>
+            </div>
+            <div class="copy-row">
+              <button id="copy-env-btn" class="btn btn-sm btn-ghost">Copy shell proxy exports</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>SSH Tunnel Pool</h3>
+            <span id="pool-summary" class="muted">0 / 0 healthy</span>
+          </div>
+          <div id="tunnel-grid" class="tunnel-grid">
+            <div class="muted">No active tunnels.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: VPS SERVERS -->
+      <section id="view-vps" class="view">
+        <div class="section-head">
+          <h2>VPS Servers</h2>
+          <button id="open-add-btn" class="btn btn-primary">+ Add VPS</button>
+        </div>
+        <div class="card">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Endpoint</th>
+                <th>Default Mode</th>
+                <th>Latency</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="vps-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- VIEW 3: LOGS & RECOVERY -->
+      <section id="view-logs" class="view">
+        <div class="section-head">
+          <h2>Logs &amp; Recovery</h2>
+          <div class="log-controls">
+            <select id="log-level-filter">
+              <option value="ALL">All levels</option>
+              <option value="INFO">INFO</option>
+              <option value="WARN">WARN</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+            <input id="log-search" type="search" placeholder="Filter logs…">
+          </div>
+        </div>
+        <div class="card">
+          <pre id="log-output" class="log-box">No logs yet.</pre>
+        </div>
+        <div class="card recovery-card">
+          <div>
+            <h3>Network Recovery</h3>
+            <p class="muted">If a previous TUN run crashed with the kill switch armed, restore the default route and disarm nftables.</p>
+          </div>
+          <button id="cleanup-btn" class="btn btn-danger">Cleanup Stale Routes</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ADD VPS MODAL -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Add VPS Profile</h3>
+        <button id="close-modal-btn" class="icon-btn">✕</button>
+      </div>
+      <form id="vps-form">
+        <div class="form-grid">
+          <label>Name <input name="name" required placeholder="seoul"></label>
+          <label>Host (IP or domain) <input name="host" required placeholder="158.247.219.151"></label>
+          <label>SSH Port <input name="port" type="number" value="22" min="1" max="65535"></label>
+          <label>SSH User <input name="user" value="root"></label>
+          <label>Default Mode
+            <select name="mode">
+              <option value="proxy">Proxy Only (SOCKS5 + HTTP + DNS)</option>
+              <option value="tun">Full VPN (TUN + Kill-Switch)</option>
+            </select>
+          </label>
+          <label>Tunnel Pool Size <input name="pool_size" type="number" value="2" min="1" max="4"></label>
+        </div>
+        <label class="full">SSH Private Key Path
+          <div class="key-row">
+            <input id="key-file-input" name="key_file" required placeholder="/root/.ssh/id_ed25519">
+            <button id="gen-key-btn" type="button" class="btn btn-sm">Generate ed25519 Key</button>
+          </div>
+        </label>
+        <div id="pubkey-box" class="pubkey-box hidden">
+          <div class="pubkey-head">
+            <span>Add this public key to <code>~/.ssh/authorized_keys</code> on your VPS:</span>
+            <button id="copy-pubkey-btn" type="button" class="btn btn-sm btn-ghost">Copy</button>
+          </div>
+          <textarea id="pubkey-text" rows="2" readonly></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="cancel-modal-btn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save VPS</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -158,3 +158,18 @@ func (c *Client) ReloadSplit() (int, error) {
 	err := c.doJSON(http.MethodPost, "/v1/reload-split", nil, &resp)
 	return resp.CIDRs, err
 }
+
+// GenerateKey asks the daemon to create (or reuse) an ed25519 SSH keypair for name.
+func (c *Client) GenerateKey(name string) (keyFile, pubKey string, err error) {
+	var resp struct {
+		KeyFile string `json:"key_file"`
+		PubKey  string `json:"pub_key"`
+	}
+	err = c.doJSON(http.MethodPost, "/v1/vps/gen-key", map[string]string{"name": name}, &resp)
+	return resp.KeyFile, resp.PubKey, err
+}
+
+// Cleanup removes stale TUN/nftables artefacts when disconnected.
+func (c *Client) Cleanup() error {
+	return c.doJSON(http.MethodPost, "/v1/cleanup", nil, nil)
+}

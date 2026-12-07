@@ -42,7 +42,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.5.0-terminal"
+const version = "0.6.0-gui"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -52,6 +52,8 @@ func main() {
 	switch os.Args[1] {
 	case "ui", "tui":
 		cmdUI(os.Args[2:])
+	case "gui", "web":
+		cmdGUI(os.Args[2:])
 	case "daemon":
 		cmdDaemon(os.Args[2:])
 	case "vps":
@@ -84,6 +86,7 @@ func usage() {
 
 Interactive & Multi-VPS Commands:
   ui                                   launch interactive terminal UI
+  gui [--listen 127.0.0.1:18080]       launch local web GUI (app window)
   daemon [--socket ...] [--profiles .] run persistent multi-VPS control daemon
   vps <list|add|rm|test|pubkey>        manage saved VPS endpoints
   connect <name> [--mode proxy|tun]    connect (or hot-switch) to a VPS via daemon
