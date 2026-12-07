@@ -113,6 +113,47 @@ override the defaults.
 on the control socket but opens no tunnels until you run
 `sshvpn connect <name>` (or press Enter in the TUI).
 
+## Web GUI
+
+The same daemon can be driven from a browser. The GUI is an
+embedded web app (zero dependencies, served from the binary):
+
+```bash
+sudo sshvpn gui [--listen 127.0.0.1:18080] [--no-open]
+```
+
+It opens the browser automatically (Chrome/Chromium `--app`
+window, otherwise `xdg-open`) and shows: a connection switch with
+proxy/TUN mode toggle, live throughput chart, local endpoints and
+DNS stats, the SSH tunnel pool, the VPS table (add/test/connect/
+delete, with one-click ed25519 key generation), and logs plus a
+recovery button (cleanup of stale TUN/nft artefacts). It polls the
+daemon once a second.
+
+For everyday use, run it as a service instead:
+
+```bash
+sudo cp systemd/sshvpn-gui.service /etc/systemd/system/sshvpn-gui.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now sshvpn-gui
+```
+
+The service runs as root — that is required, because the daemon's
+control socket is root-only: a GUI started as an ordinary desktop
+user cannot reach the daemon. The desktop entry in
+`desktop/sshvpn.desktop` (install to
+`~/.local/share/applications/`) therefore does not start a GUI
+process; it just opens the browser to
+`http://127.0.0.1:18080`, and the root-run service provides the
+page. The service must be running before the icon works.
+
+The GUI listens on loopback only by default (a warning is printed
+for a non-loopback address), and mutating API calls require a
+loopback `Origin` (CSRF guard). To view the GUI of a remote
+machine, forward the port over SSH instead of exposing it:
+`ssh -L 18080:127.0.0.1:18080 <host>`, then open
+`http://127.0.0.1:18080` in a local browser.
+
 ## Add a VPS (tunnel endpoint)
 
 A "VPS" here is just an SSH endpoint: any Linux host with `sshd`

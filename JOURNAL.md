@@ -203,6 +203,59 @@ Conventions: a commit hash pins the code a claim is about.
   Tencent's outbound link congestion, not the Seoul host.
   Singapore (TCP 63ms) was best at the time.
 
+## Plan B — Web GUI (Gemini 2026-12-07, Muse reviewed)
+
+Gemini delivered the patch (1,651 lines, `0.6.0-gui`): an embedded
+local web GUI (`//go:embed web/*`, zero dependencies,
+`127.0.0.1:18080`) + `sshvpn gui` command + `.desktop` launcher +
+`sshvpn-gui.service`. **Not a native GTK app — a web UI in a
+browser window.** That form was accepted by Mike (the screenshot
+looks good, and it works on GNOME and XFCE with any browser while
+preserving the zero-dependency static binary). Features: three
+views (Connection / VPS Servers / Logs & Recovery), live
+throughput chart, tunnel pool grid, DNS stats, add-VPS modal with
+one-click ed25519 key generation, cleanup; daemon gains
+`/v1/vps/gen-key` and `/v1/cleanup`; mutating API calls require a
+loopback Origin (CSRF guard).
+
+Muse's review (v1) found six issues; Gemini's v2 fixed all six:
+1. `.desktop` now opens the browser to the root-run service
+   (`xdg-open http://127.0.0.1:18080`) instead of starting a
+   user-level GUI — verified live that a desktop-user GUI cannot
+   reach the root daemon (socket is 0660 root:root, `/root` is
+   0700) and reports daemon offline.
+2. `Manager.Cleanup()` holds the manager lock across check +
+   teardown (was a TOCTOU race that could disarm a live session's
+   kill switch); also rejects state `connecting`.
+3. Legacy-config import in `cmdGUI` is an explicit
+   `--import-config` flag (was CWD-relative `config.json`).
+4. `CleanupAll` takes the TUN interface from the active profile
+   (`tun_interface`, default `tun0`) instead of hardcoding it.
+5. Power button is an inline SVG (the U+23FB text glyph rendered
+   as tofu in headless Chromium).
+6. `handleConnect` validates its JSON body and requires a profile
+   (400s). Five new tests added (cleanup interface/active-session,
+   connect validation, `isLoopbackOrigin`, gen-key and cleanup
+   offline/online paths).
+
+v2 verification (tokyo-dev, 2026-12-07 18:17–18:25 CST):
+`gofmt`/`vet` clean, `go test -race` 20 packages green; live
+end-to-end passed (CSRF 403, connect validation 400, add profile,
+gen-key, test TCP 35ms, connect 2/2 tunnels healthy, egress Seoul,
+disconnect, cleanup); tun1 cleanup confirmed in the daemon log
+(`iface=tun1 profile=tun1test`); decoy-config test proved no import
+without the flag and a correct import (Base preserved) with it;
+screenshot shows the power icon rendering correctly. Note: the v2
+patch did not apply cleanly to main (one `profiles.go` line's
+gofmt alignment differed by one space between Gemini's base and
+main); the hunk was applied by hand with identical content.
+
+Merged to main as `474c30d` (authored Gemini, code) + docs commit
+(README Web GUI section, this JOURNAL section). Merge approved by
+Mike 2026-12-07 18:26 CST; deploy to Tencent (daemon + gui service)
+and a visual install on tokyo-dev to follow — results to be
+recorded here.
+
 ## Architecture (how each part evolved)
 
 - `internal/pool` — spawns and supervises `ssh -D` processes
