@@ -119,8 +119,8 @@ type tcpConn struct {
 	state int
 	mu    sync.Mutex // guards everything below
 
-	closed  bool
-	done    chan struct{}
+	closed      bool
+	done        chan struct{}
 	kISN        uint32
 	kSeq        uint32 // next expected seq from kernel
 	kWindow     uint32 // scaled peer receive window in bytes

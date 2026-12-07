@@ -29,7 +29,10 @@ func Totals() (tx, rx uint64) {
 }
 
 // copyCounted copies from src to dst using buf, updating counter on every
-// chunk so long-lived streams report live throughput.
+// chunk so long-lived streams report live throughput. A short write
+// (nw < nr with no error) ends the copy: silently continuing would drop
+// the unwritten tail and corrupt the stream, and net.Conn.Write only
+// short-writes with an error anyway (io.Copy reports ErrShortWrite).
 func copyCounted(dst io.Writer, src io.Reader, buf []byte, counter *atomic.Uint64) {
 	for {
 		nr, rerr := src.Read(buf)
@@ -38,7 +41,7 @@ func copyCounted(dst io.Writer, src io.Reader, buf []byte, counter *atomic.Uint6
 			if nw > 0 {
 				counter.Add(uint64(nw))
 			}
-			if werr != nil {
+			if werr != nil || nw < nr {
 				return
 			}
 		}

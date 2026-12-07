@@ -37,6 +37,15 @@ type Profile struct {
 	Notes      string   `json:"notes,omitempty"`
 	LastRTTMs  int64    `json:"last_rtt_ms,omitempty"`
 	LastTested string   `json:"last_tested,omitempty"`
+	// Base is the full runtime config this profile was imported from
+	// (a legacy config.json via ImportLegacyConfig). ToConfig starts
+	// from a clone of Base so non-default tunables — DNS upstreams,
+	// listen addresses, probe address, keepalives, max_conns, TUN
+	// interface/address/MTU — survive the profile round-trip instead
+	// of being silently reset to defaults. Profiles created by
+	// `vps add` have no Base and use the defaults. Only the
+	// endpoint/mode/split fields above override Base.
+	Base *config.Config `json:"base,omitempty"`
 }
 
 // Defaults fills in omitted fields on a Profile without mutating the receiver.
@@ -61,52 +70,74 @@ func (p Profile) Defaults() Profile {
 
 // ToConfig builds a complete runtime *config.Config from a VPS Profile.
 // modeOverride ("proxy" or "tun") overrides p.Mode when non-empty.
+// When the profile carries a Base config (imported from a legacy
+// config.json), ToConfig clones it and overrides only the
+// endpoint/mode/split fields, so the user's tunables survive; without
+// a Base it builds the standard defaults.
 func (p Profile) ToConfig(modeOverride string) *config.Config {
 	p = p.Defaults()
 	mode := p.Mode
 	if modeOverride == "proxy" || modeOverride == "tun" {
 		mode = modeOverride
 	}
-	blockIPv6 := true
-	return &config.Config{
-		Profile: p.Name,
-		SSH: config.SSHConfig{
-			Host:                  p.Host,
-			Port:                  p.Port,
-			User:                  p.User,
-			KeyFile:               p.KeyFile,
-			PoolSize:              p.PoolSize,
-			ServerAliveInterval:   10,
-			ServerAliveCountMax:   3,
-			ProbeAddr:             config.DefaultProbeAddr,
-			StrictHostKeyChecking: "accept-new",
-		},
-		SOCKS5: config.ListenConfig{Listen: "127.0.0.1:1080"},
-		HTTP:   config.ListenConfig{Listen: "127.0.0.1:8080"},
-		DNS: config.DNSConfig{
-			Listen:    "127.0.0.1:53",
-			Upstreams: []string{"1.1.1.1:53", "8.8.8.8:53"},
-			CacheSize: 1024,
-		},
-		Tun: config.TunConfig{
-			Enabled:    mode == "tun",
-			Interface:  "tun0",
-			Address:    "10.8.0.1/24",
-			MTU:        1500,
-			KillSwitch: p.KillSwitch || mode == "tun",
-			BlockIPv6:  &blockIPv6,
-		},
-		Split: config.SplitConfig{
-			Direct:     p.SplitCIDRs,
-			DirectFile: p.SplitFile,
-		},
-		UDP: config.UDPConfig{
-			Relay:     p.UDPRelay,
-			UdpgwAddr: "127.0.0.1:7300",
-		},
-		LogLevel: "info",
-		PIDFile:  config.DefaultPIDFile(p.Name),
+	var cfg *config.Config
+	if p.Base != nil {
+		cfg = cloneConfig(p.Base)
+	} else {
+		blockIPv6 := true
+		cfg = &config.Config{
+			SSH: config.SSHConfig{
+				ServerAliveInterval:   10,
+				ServerAliveCountMax:   3,
+				ProbeAddr:             config.DefaultProbeAddr,
+				StrictHostKeyChecking: "accept-new",
+			},
+			SOCKS5: config.ListenConfig{Listen: "127.0.0.1:1080"},
+			HTTP:   config.ListenConfig{Listen: "127.0.0.1:8080"},
+			DNS: config.DNSConfig{
+				Listen:    "127.0.0.1:53",
+				Upstreams: []string{"1.1.1.1:53", "8.8.8.8:53"},
+				CacheSize: 1024,
+			},
+			Tun: config.TunConfig{
+				Interface: "tun0",
+				Address:   "10.8.0.1/24",
+				MTU:       1500,
+				BlockIPv6: &blockIPv6,
+			},
+			UDP: config.UDPConfig{
+				UdpgwAddr: "127.0.0.1:7300",
+			},
+			LogLevel: "info",
+		}
 	}
+	cfg.Profile = p.Name
+	cfg.SSH.Host = p.Host
+	cfg.SSH.Port = p.Port
+	cfg.SSH.User = p.User
+	cfg.SSH.KeyFile = p.KeyFile
+	cfg.SSH.PoolSize = p.PoolSize
+	cfg.Tun.Enabled = mode == "tun"
+	cfg.Tun.KillSwitch = p.KillSwitch || mode == "tun"
+	cfg.Split.Direct = append([]string(nil), p.SplitCIDRs...)
+	cfg.Split.DirectFile = p.SplitFile
+	cfg.UDP.Relay = p.UDPRelay
+	cfg.PIDFile = config.DefaultPIDFile(p.Name)
+	return cfg
+}
+
+// cloneConfig deep-copies a config so ToConfig callers can mutate the
+// result without aliasing the stored profile's Base (slices and the
+// BlockIPv6 pointer are copied, not shared).
+func cloneConfig(c *config.Config) *config.Config {
+	out := *c
+	out.DNS.Upstreams = append([]string(nil), c.DNS.Upstreams...)
+	out.Split.Direct = append([]string(nil), c.Split.Direct...)
+	if c.Tun.BlockIPv6 != nil {
+		v := *c.Tun.BlockIPv6
+		out.Tun.BlockIPv6 = &v
+	}
+	return &out
 }
 
 type fileData struct {
@@ -193,6 +224,9 @@ func (s *Store) ImportLegacyConfig(cfgPath string) error {
 		UDPRelay:   cfg.UDP.Relay,
 		SplitFile:  cfg.Split.DirectFile,
 		SplitCIDRs: cfg.Split.Direct,
+		// Keep the whole loaded config as Base so ToConfig preserves
+		// its tunables (upstreams, listeners, probe, keepalives...).
+		Base: cfg,
 	})
 	s.data.Active = name
 	return s.saveLocked()

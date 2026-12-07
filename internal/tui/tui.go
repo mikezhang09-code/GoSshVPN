@@ -132,10 +132,14 @@ func Run(client *control.Client, store *profiles.Store) error {
 				fmt.Print(ansiAltOff)
 				restore()
 				app.runAddWizard()
-				restore, err = makeRaw(fd)
-				if err != nil {
-					return err
+				// Only replace restore on success: makeRaw returns a nil
+				// restore function on error, and the deferred cleanup
+				// would panic calling it.
+				newRestore, rerr := makeRaw(fd)
+				if rerr != nil {
+					return rerr
 				}
+				restore = newRestore
 				fmt.Print(ansiAltOn)
 				app.refresh()
 			}
