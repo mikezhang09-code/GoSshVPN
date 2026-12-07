@@ -3,7 +3,6 @@
 package tui
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -128,19 +127,12 @@ func Run(client *control.Client, store *profiles.Store) error {
 			case "r":
 				app.actionReloadSplit()
 			case "a":
-				// Temporarily leave raw/alt screen for clean line-input wizard.
-				fmt.Print(ansiAltOff)
-				restore()
-				app.runAddWizard()
-				// Only replace restore on success: makeRaw returns a nil
-				// restore function on error, and the deferred cleanup
-				// would panic calling it.
-				newRestore, rerr := makeRaw(fd)
-				if rerr != nil {
-					return rerr
-				}
-				restore = newRestore
-				fmt.Print(ansiAltOn)
+				// The wizard reads its line input from the same key
+				// channel as everything else: readKeys is the sole
+				// stdin reader, so no second reader can steal the
+				// typed lines (and the terminal never leaves raw
+				// mode). See runAddWizard.
+				app.runAddWizard(keyCh)
 				app.refresh()
 			}
 			app.render()
@@ -148,36 +140,70 @@ func Run(client *control.Client, store *profiles.Store) error {
 	}
 }
 
+// parseKeys extracts complete keys from the front of buf, returning the
+// keys and any leftover bytes (an incomplete escape sequence waiting for
+// more input). Keystrokes typed quickly (or pasted) can arrive coalesced
+// in a single Read, so parsing is byte-by-byte: every byte becomes a key
+// except the 3-byte arrow sequences, and a lone ESC is dropped once the
+// next byte proves it does not start a sequence.
+func parseKeys(buf []byte) (keys []string, rest []byte) {
+	pending := buf
+	for len(pending) > 0 {
+		b := pending[0]
+		switch {
+		case b == 3:
+			keys = append(keys, "ctrl+c")
+			pending = pending[1:]
+		case b == '\r' || b == '\n':
+			keys = append(keys, "enter")
+			pending = pending[1:]
+		case b == '\t':
+			keys = append(keys, "tab")
+			pending = pending[1:]
+		case b == 0x1b && len(pending) >= 3 && pending[1] == '[' && pending[2] == 'A':
+			keys = append(keys, "up")
+			pending = pending[3:]
+		case b == 0x1b && len(pending) >= 3 && pending[1] == '[' && pending[2] == 'B':
+			keys = append(keys, "down")
+			pending = pending[3:]
+		case b == 0x1b && len(pending) >= 3:
+			// Unknown escape sequence: drop it.
+			pending = pending[3:]
+		case b == 0x1b && len(pending) >= 2 && pending[1] != '[':
+			// ESC followed by a non-'[' byte: the ESC alone means
+			// nothing here, drop it and reprocess. (ESC+'[' with
+			// only 2 bytes so far is an incomplete sequence, not
+			// this case — it is held below.)
+			pending = pending[1:]
+		case b == 0x1b:
+			// Incomplete sequence: wait for more bytes.
+			return keys, pending
+		default:
+			keys = append(keys, string(b))
+			pending = pending[1:]
+		}
+	}
+	return keys, pending
+}
+
 func readKeys(out chan<- string, stop <-chan struct{}) {
 	buf := make([]byte, 8)
+	var pending []byte
 	for {
 		n, err := os.Stdin.Read(buf)
 		if err != nil || n == 0 {
 			close(out)
 			return
 		}
-		var key string
-		b := buf[:n]
-		switch {
-		case len(b) == 1 && b[0] == 3:
-			key = "ctrl+c"
-		case len(b) == 1 && (b[0] == '\r' || b[0] == '\n'):
-			key = "enter"
-		case len(b) == 1 && b[0] == '\t':
-			key = "tab"
-		case len(b) >= 3 && b[0] == 0x1b && b[1] == '[' && b[2] == 'A':
-			key = "up"
-		case len(b) >= 3 && b[0] == 0x1b && b[1] == '[' && b[2] == 'B':
-			key = "down"
-		case len(b) == 1:
-			key = string(b[0])
-		default:
-			continue
-		}
-		select {
-		case out <- key:
-		case <-stop:
-			return
+		pending = append(pending, buf[:n]...)
+		var keys []string
+		keys, pending = parseKeys(pending)
+		for _, key := range keys {
+			select {
+			case out <- key:
+			case <-stop:
+				return
+			}
 		}
 	}
 }
@@ -399,40 +425,105 @@ func (a *App) actionReloadSplit() {
 	a.refresh()
 }
 
-func (a *App) runAddWizard() {
-	reader := bufio.NewReader(os.Stdin)
-	ask := func(label, def string) string {
+// readLine reads one line of input from the TUI key channel and echoes
+// it. Printable characters append, backspace erases, Enter finishes the
+// line, Ctrl+C aborts (ok=false). The wizard must read from keyCh —
+// readKeys is the sole stdin reader, so a second reader on os.Stdin
+// would race it for the typed bytes: lines would randomly vanish into
+// readKeys (or land as stray keypresses that fire after the wizard
+// exits, e.g. a queued Enter connecting to a VPS).
+func readLine(keyCh <-chan string) (string, bool) {
+	var sb strings.Builder
+	for {
+		key, ok := <-keyCh
+		if !ok {
+			return "", false
+		}
+		switch key {
+		case "enter":
+			fmt.Print("\n")
+			return sb.String(), true
+		case "ctrl+c":
+			fmt.Print("\n")
+			return "", false
+		case "\x7f", "\b": // backspace
+			if sb.Len() > 0 {
+				s := sb.String()
+				sb.Reset()
+				sb.WriteString(s[:len(s)-1])
+				fmt.Print("\b \b")
+			}
+		default:
+			// Single printable characters are wizard input; named
+			// keys (arrows, tab, ...) are ignored while reading a
+			// line. Action bindings do not apply here — the main
+			// loop is blocked inside the wizard, so nothing else
+			// consumes keyCh.
+			if len(key) == 1 && key[0] >= 0x20 && key[0] <= 0x7e {
+				sb.WriteString(key)
+				fmt.Print(key)
+			}
+		}
+	}
+}
+
+func (a *App) runAddWizard(keyCh <-chan string) {
+	// Returns ("", false) when the user aborts with Ctrl+C.
+	ask := func(label, def string) (string, bool) {
 		if def != "" {
 			fmt.Printf("  %s [%s]: ", label, def)
 		} else {
 			fmt.Printf("  %s: ", label)
 		}
-		line, _ := reader.ReadString('\n')
+		line, ok := readLine(keyCh)
+		if !ok {
+			return "", false
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
-			return def
+			return def, true
 		}
-		return line
+		return line, true
 	}
 
-	fmt.Println("\n=== Add VPS Profile (leave Name blank to cancel) ===")
-	name := ask("Profile name (e.g. seoul)", "")
+	fmt.Println("\n=== Add VPS Profile (leave Name blank to cancel, Ctrl+C to abort) ===")
+	name, ok := ask("Profile name (e.g. seoul)", "")
+	if !ok {
+		a.setNotice("Add VPS cancelled", false)
+		return
+	}
 	if name == "" {
 		a.setNotice("Add VPS cancelled", false)
 		return
 	}
-	host := ask("VPS IP or hostname", "")
+	host, ok := ask("VPS IP or hostname", "")
+	if !ok {
+		a.setNotice("Add VPS cancelled", false)
+		return
+	}
 	if host == "" {
 		a.setNotice("Host is required", true)
 		return
 	}
-	portStr := ask("SSH port", "22")
+	portStr, ok := ask("SSH port", "22")
+	if !ok {
+		a.setNotice("Add VPS cancelled", false)
+		return
+	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 {
 		port = 22
 	}
-	user := ask("SSH user", "root")
-	keyFile := ask("SSH private key path (or type 'gen' to create ed25519 key)", "gen")
+	user, ok := ask("SSH user", "root")
+	if !ok {
+		a.setNotice("Add VPS cancelled", false)
+		return
+	}
+	keyFile, ok := ask("SSH private key path (or type 'gen' to create ed25519 key)", "gen")
+	if !ok {
+		a.setNotice("Add VPS cancelled", false)
+		return
+	}
 	var pubKey string
 	if strings.EqualFold(keyFile, "gen") {
 		priv, pub, gerr := profiles.GenerateKey(name)
@@ -440,13 +531,18 @@ func (a *App) runAddWizard() {
 			fmt.Printf("  Key generation failed: %v\n", gerr)
 			a.setNotice("Key generation failed: "+gerr.Error(), true)
 			fmt.Print("  Press Enter to return...")
-			_, _ = reader.ReadString('\n')
+			_, _ = readLine(keyCh)
 			return
 		}
 		keyFile = priv
 		pubKey = pub
 	}
-	mode := strings.ToLower(ask("Default mode (proxy / tun)", "proxy"))
+	mode, ok := ask("Default mode (proxy / tun)", "proxy")
+	if !ok {
+		a.setNotice("Add VPS cancelled", false)
+		return
+	}
+	mode = strings.ToLower(mode)
 	if mode != "tun" {
 		mode = "proxy"
 	}
@@ -475,7 +571,7 @@ func (a *App) runAddWizard() {
 		fmt.Println("  Add this public key to ~/.ssh/authorized_keys on your VPS:")
 		fmt.Printf("\n  %s\n\n", pubKey)
 		fmt.Print("  Press Enter to return to TUI...")
-		_, _ = reader.ReadString('\n')
+		_, _ = readLine(keyCh)
 	}
 	a.setNotice(fmt.Sprintf("Saved VPS %q (%s@%s:%d)", p.Name, p.User, p.Host, p.Port), false)
 }
