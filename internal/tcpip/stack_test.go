@@ -241,6 +241,23 @@ func TestSynAckGraceFastRefused(t *testing.T) {
 		if th.Flags&FlagRST == 0 {
 			t.Fatalf("unexpected outbound segment flags=%#x, want RST", th.Flags)
 		}
+		// The refusal RST must be the form a SYN-SENT peer accepts:
+		// RST|ACK, seq=0, ack=SYN seq+1. The established-connection
+		// form (seq=oNext(), RST only) is out of window before any
+		// SYN-ACK went out — a real kernel ignores it and the
+		// application times out instead of failing fast (verified
+		// live on tokyo-dev: curl exit 28, kernel kept
+		// retransmitting the SYN). Assert the wire form here, not
+		// just the presence of a RST.
+		if th.Flags&(FlagRST|FlagACK) != FlagRST|FlagACK {
+			t.Fatalf("refusal RST flags = %#x, want RST|ACK (%#x)", th.Flags, FlagRST|FlagACK)
+		}
+		if th.Seq != 0 {
+			t.Fatalf("refusal RST seq = %d, want 0", th.Seq)
+		}
+		if th.Ack != 1001 {
+			t.Fatalf("refusal RST ack = %d, want 1001 (SYN seq + 1)", th.Ack)
+		}
 		waitFor(t, "connection removal after refused dial", 5*time.Second, func() bool {
 			return connGone(s)
 		})

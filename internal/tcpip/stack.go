@@ -296,11 +296,20 @@ func (s *Stack) startDial(c *tcpConn) {
 		}
 		if err != nil {
 			c.dialFailed = true
-			// RST either way; whether a SYN-ACK preceded it depends
-			// on synAckSent (grace expired or not). Enqueue under the
-			// lock so the RST cannot slip ahead of a concurrent
-			// grace-timer SYN-ACK.
-			s.enqueue(s.rstPacketForLocked(c))
+			// RST either way; which form depends on whether a
+			// SYN-ACK preceded it. After a SYN-ACK the peer is
+			// established and expects seq=oNext(); before any
+			// SYN-ACK the peer is still in SYN-SENT and only
+			// accepts the refusal form (seq=0, ACK set, ack=kSeq)
+			// — the established form is ignored there and the
+			// application times out instead of failing fast.
+			// Enqueue under the lock so the RST cannot slip ahead
+			// of a concurrent grace-timer SYN-ACK.
+			if c.synAckSent {
+				s.enqueue(s.rstPacketForLocked(c))
+			} else {
+				s.enqueue(s.synRefusalRSTLocked(c))
+			}
 			c.mu.Unlock()
 			s.log.Debug("TUN dial failed, RST", "dst", dst, "err", err)
 			s.closeConn(c.flow)
@@ -673,6 +682,20 @@ func (s *Stack) rstPacketForLocked(c *tcpConn) []byte {
 }
 
 // sendRSTFor sends a RST for an existing connection (upstream failure).
+// synRefusalRSTLocked builds the RST sent when the upstream dial fails
+// before any SYN-ACK went out (D4-2). The kernel is still in SYN-SENT:
+// it has never seen our sequence numbers, so the established-connection
+// RST (seq=oNext()) is out of window and ignored — verified live, the
+// kernel kept retransmitting the SYN and curl timed out (exit 28)
+// instead of failing fast with ECONNREFUSED. A refusal RST carries
+// seq=0 with the ACK flag set and ack=kSeq (the SYN's sequence + 1):
+// the packet a kernel sends when it refuses a connection itself, and
+// the one a SYN-SENT peer accepts. Caller holds c.mu.
+func (s *Stack) synRefusalRSTLocked(c *tcpConn) []byte {
+	seg := BuildTCP(c.dstIP(), c.srcIP(), c.flow.dstPort, c.flow.srcPort, 0, c.kSeq, FlagRST|FlagACK, 0, nil, nil)
+	return BuildIPv4(c.dstIP(), c.srcIP(), 6, s.nextID(), seg)
+}
+
 func (s *Stack) sendRSTFor(c *tcpConn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
