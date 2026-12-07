@@ -42,7 +42,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.6.0-gui"
+const version = "0.7.0-ssh"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -60,6 +60,8 @@ func main() {
 		cmdVPS(os.Args[2:])
 	case "connect", "switch":
 		cmdConnect(os.Args[2:])
+	case "ssh", "shell":
+		cmdSSH(os.Args[2:])
 	case "disconnect":
 		cmdDisconnect(os.Args[2:])
 	case "logs":
@@ -91,6 +93,8 @@ Interactive & Multi-VPS Commands:
   vps <list|add|rm|test|pubkey>        manage saved VPS endpoints
   connect <name> [--mode proxy|tun]    connect (or hot-switch) to a VPS via daemon
   switch <name> [--mode proxy|tun]     alias for connect
+  ssh <name> [-- <command...>]         open an interactive shell on a VPS (or run one command)
+  shell <name> [-- <command...>]       alias for ssh
   disconnect                           disconnect active daemon session
   logs [-n 50]                         show recent daemon logs
 
