@@ -43,6 +43,20 @@ const (
 	sendBufCap = 256 * 1024
 )
 
+// synAckGrace is how long newConn holds the SYN-ACK while the upstream
+// dial proceeds. If the dial finishes inside the grace, a failure is
+// answered with a RST and no SYN-ACK ever goes out, so the kernel
+// reports ECONNREFUSED instead of letting connect() succeed and the
+// failure surface later as ECONNRESET. If the grace expires first, the
+// SYN-ACK goes out anyway (previous behaviour) and a later dial failure
+// RSTs the established connection. 500 ms is far above a healthy
+// SOCKS5 CONNECT through the established tunnel (tens of ms) and far
+// below the kernel's first SYN retransmit (~1 s) and the 20 s dial
+// timeout, so the common fast-refuse case is caught while a slow dial
+// costs the client at most half a second of handshake latency. Tests
+// override this variable with a shorter grace.
+var synAckGrace = 500 * time.Millisecond
+
 // flow identifies a TCP connection from the kernel side (source) to the
 // internet side (destination).
 type flow struct {
@@ -123,6 +137,15 @@ type tcpConn struct {
 	synAck       []byte      // stored SYN-ACK packet for retransmission
 	synAckAt     time.Time
 	synAckCount  int
+	// synAckSent reports whether the SYN-ACK has gone out. It stays
+	// false while the dial is inside the synAckGrace hold; dialDone /
+	// dialFailed record the dial outcome once startDial finishes.
+	// graceTimer fires synAckGrace after the SYN and sends the SYN-ACK
+	// if the dial is still pending.
+	synAckSent   bool
+	dialDone     bool
+	dialFailed   bool
+	graceTimer   *time.Timer
 	lastActivity time.Time
 }
 
@@ -159,10 +182,11 @@ func (s *Stack) HandlePacket(pkt []byte) {
 		s.conns[f] = c
 		s.mu.Unlock()
 		s.startDial(c)
-		// The SYN is fully processed by newConn (SYN-ACK already
-		// sent). Do not run it through handlePacket as well: its
-		// "retransmitted SYN" branch would send the SYN-ACK a
-		// second time for the original SYN.
+		// The SYN is fully processed by newConn (the SYN-ACK is held
+		// for the synAckGrace dial hold, or sent by the grace timer /
+		// the dial outcome). Do not run it through handlePacket as
+		// well: its "retransmitted SYN" branch would send the SYN-ACK
+		// a second time for the original SYN.
 		return
 	} else {
 		s.mu.Unlock()
@@ -179,8 +203,11 @@ func (s *Stack) HandlePacket(pkt []byte) {
 	}
 }
 
-// newConn creates a connection for an incoming SYN and returns the SYN-ACK
-// packet to send. Caller must hold s.mu.
+// newConn creates a connection for an incoming SYN, builds the SYN-ACK
+// packet, and arms the synAckGrace timer that sends it. The SYN-ACK is
+// NOT sent here: while the upstream dial proceeds, a fast failure is
+// answered with a RST and no SYN-ACK ever goes out (clean ECONNREFUSED
+// at the kernel). Caller must hold s.mu.
 func (s *Stack) newConn(f flow, ip *IPv4Header, th *TCPHeader, mss uint16) *tcpConn {
 	peerMSS := mss
 	if peerMSS == 0 || peerMSS > 1460 {
@@ -205,15 +232,49 @@ func (s *Stack) newConn(f flow, ip *IPv4Header, th *TCPHeader, mss uint16) *tcpC
 	c.oUna = c.oISN + 1
 	c.sendCond = sync.NewCond(&c.mu)
 	// SYN-ACK: seq=oISN, ack=kSeq, MSS option. Advertised window is the
-	// full inbound capacity (inBuf is empty).
+	// full inbound capacity (inBuf is empty). Built now, sent by
+	// sendSynAckLocked once the dial finishes or the grace expires.
 	seg := BuildTCP(ip.Dst, ip.Src, th.DstPort, th.SrcPort, c.oISN, c.kSeq, FlagSYN|FlagACK, c.advWindowLocked(), MSSOption(mssOffer), nil)
 	c.synAck = BuildIPv4(ip.Dst, ip.Src, 6, s.nextID(), seg)
-	c.synAckAt = time.Now()
-	s.enqueue(c.synAck)
+	c.graceTimer = time.AfterFunc(synAckGrace, func() { s.synAckGraceExpired(c) })
 	return c
 }
 
+// sendSynAckLocked sends the stored SYN-ACK and records it. Caller holds
+// c.mu. It is a no-op once the SYN-ACK has gone out or the connection
+// is closed, so the grace timer and the dial-success path can both call
+// it without racing a duplicate SYN-ACK.
+func (s *Stack) sendSynAckLocked(c *tcpConn) {
+	if c.synAckSent || c.closed {
+		return
+	}
+	c.synAckSent = true
+	c.synAckAt = time.Now()
+	s.enqueue(c.synAck)
+}
+
+// synAckGraceExpired runs when the SYN-ACK hold expires with the dial
+// still pending: the SYN-ACK goes out (previous behaviour) and a later
+// dial failure RSTs the connection through the existing startDial path.
+func (s *Stack) synAckGraceExpired(c *tcpConn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.synAckSent || c.dialFailed {
+		return
+	}
+	s.sendSynAckLocked(c)
+}
+
 // startDial opens the upstream SOCKS5 connection for a new connection.
+// The dial outcome decides the held SYN-ACK, all under c.mu so it
+// cannot race the grace timer:
+//   - success inside the grace: send the SYN-ACK now, then relay.
+//   - failure inside the grace: RST with no SYN-ACK ever sent, so the
+//     kernel reports ECONNREFUSED instead of a post-connect ECONNRESET.
+//   - failure after the grace: the SYN-ACK already went out, so this
+//     RST lands on the established connection (previous behaviour).
+//
+// The 20 s dial context is unchanged; only the SYN-ACK timing moves.
 func (s *Stack) startDial(c *tcpConn) {
 	go func() {
 		dst := net.JoinHostPort(net.IP(c.flow.dstIP[:]).String(), fmt.Sprintf("%d", c.flow.dstPort))
@@ -228,13 +289,27 @@ func (s *Stack) startDial(c *tcpConn) {
 			}
 			return
 		}
+		c.dialDone = true
+		if c.graceTimer != nil {
+			c.graceTimer.Stop()
+			c.graceTimer = nil
+		}
 		if err != nil {
+			c.dialFailed = true
+			// RST either way; whether a SYN-ACK preceded it depends
+			// on synAckSent (grace expired or not). Enqueue under the
+			// lock so the RST cannot slip ahead of a concurrent
+			// grace-timer SYN-ACK.
+			s.enqueue(s.rstPacketForLocked(c))
 			c.mu.Unlock()
 			s.log.Debug("TUN dial failed, RST", "dst", dst, "err", err)
-			s.sendRSTFor(c)
 			s.closeConn(c.flow)
 			return
 		}
+		// Success: if the grace has not fired yet, this is the moment
+		// the SYN-ACK goes out. If it already fired, sendSynAckLocked
+		// is a no-op.
+		s.sendSynAckLocked(c)
 		c.upstream = up
 		c.mu.Unlock()
 		go s.upstreamReader(c)
@@ -338,7 +413,17 @@ func (c *tcpConn) handlePacket(s *Stack, ip *IPv4Header, th *TCPHeader, data []b
 		return true
 	}
 	if th.Flags&FlagSYN != 0 && c.state == stateSynRcvd {
-		// Retransmitted SYN: resend SYN-ACK.
+		// Retransmitted SYN. If the SYN-ACK has not gone out yet the
+		// dial is still inside the synAckGrace hold: ignore the
+		// retransmission — sending now would defeat the hold, and
+		// re-arming it would let a retransmitting kernel stretch the
+		// grace indefinitely. The grace timer fires on its own
+		// schedule; if the dial already finished, the outcome's
+		// packet has gone out (SYN-ACK on success, RST + close on
+		// failure) or, if the grace already expired, resend below.
+		if !c.synAckSent {
+			return false
+		}
 		s.enqueue(c.synAck)
 		c.synAckAt = time.Now()
 		c.synAckCount++
@@ -580,6 +665,13 @@ func (s *Stack) sendRST(ip *IPv4Header, th *TCPHeader, data []byte) {
 	s.enqueue(BuildIPv4(ip.Dst, ip.Src, 6, s.nextID(), seg))
 }
 
+// rstPacketForLocked builds a RST segment for an existing connection.
+// Caller holds c.mu.
+func (s *Stack) rstPacketForLocked(c *tcpConn) []byte {
+	seg := BuildTCP(c.dstIP(), c.srcIP(), c.flow.dstPort, c.flow.srcPort, c.oNext(), c.kSeq, FlagRST, 0, nil, nil)
+	return BuildIPv4(c.dstIP(), c.srcIP(), 6, s.nextID(), seg)
+}
+
 // sendRSTFor sends a RST for an existing connection (upstream failure).
 func (s *Stack) sendRSTFor(c *tcpConn) {
 	c.mu.Lock()
@@ -587,8 +679,7 @@ func (s *Stack) sendRSTFor(c *tcpConn) {
 	if c.closed {
 		return
 	}
-	seg := BuildTCP(c.dstIP(), c.srcIP(), c.flow.dstPort, c.flow.srcPort, c.oNext(), c.kSeq, FlagRST, 0, nil, nil)
-	s.enqueue(BuildIPv4(c.dstIP(), c.srcIP(), 6, s.nextID(), seg))
+	s.enqueue(s.rstPacketForLocked(c))
 }
 
 // enqueue sends a packet to the outbound channel without blocking.
@@ -628,7 +719,16 @@ func (s *Stack) Tick() {
 			s.log.Debug("TUN connection idle timeout", "dst", net.IP(c.flow.dstIP[:]).String())
 			shouldClose = true
 		case c.state == stateSynRcvd:
-			if now.Sub(c.synAckAt) > time.Second {
+			// Only retransmit a SYN-ACK that has actually gone out:
+			// while the dial is inside the synAckGrace hold there is
+			// nothing to retransmit, and synAckAt is unset. A
+			// connection whose dial never completes is still reaped:
+			// the grace always fires and sends the SYN-ACK, after
+			// which the retransmit count below closes it; a dial
+			// that hangs past its 20 s context fails and closes the
+			// connection; and a client that goes away with no traffic
+			// at all is caught by the idleTimeout branch above.
+			if c.synAckSent && now.Sub(c.synAckAt) > time.Second {
 				if c.synAckCount >= maxSynRetrans {
 					shouldClose = true
 				} else {
@@ -691,6 +791,13 @@ func (s *Stack) closeConn(f flow) {
 		return
 	}
 	c.closed = true
+	// Stop the SYN-ACK grace timer: a fired timer would find c.closed
+	// and return anyway, but stopping it here keeps a reaped pending
+	// connection from holding a live timer until the grace expires.
+	if c.graceTimer != nil {
+		c.graceTimer.Stop()
+		c.graceTimer = nil
+	}
 	close(c.done)
 	// Wake an upstreamReader blocked in sendCond.Wait: it re-checks
 	// c.closed and returns instead of waiting for buffer space forever.
