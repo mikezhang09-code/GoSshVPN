@@ -39,8 +39,20 @@ const (
 	maxTotalConns       = 6               // reused TCP connections in total
 	maxQueriesPerConn   = 64              // queries per reused connection, then rotate
 	queryTimeout        = 5 * time.Second // ONE deadline per query, covering queueing + all upstream attempts
-	resolverFailStreak  = 3               // consecutive timeout/conn failures before an upstream is rested
-	resolverRestFor     = 30 * time.Second
+	// maxConnWait bounds how long getConn waits for a per-resolver
+	// pool slot to free up when the resolver is at its cap
+	// (maxConnsPerResolver) with no reusable connection, instead of
+	// failing at once with failNoWorker. A burst of parallel queries
+	// against a slow upstream used to SERVFAIL all but
+	// maxConnsPerResolver of them immediately (measured live: 6 of
+	// 60 answered); the queries already in flight free their
+	// connections within milliseconds, so a short wait lets the
+	// burst drain through the 2 connections. The wait never runs
+	// past the query's own context deadline (the 5s single deadline
+	// in handlePacket) — whichever comes first ends it.
+	maxConnWait        = 1 * time.Second
+	resolverFailStreak = 3 // consecutive timeout/conn failures before an upstream is rested
+	resolverRestFor    = 30 * time.Second
 	// pooledConnIdleTimeout is how long a reused TCP connection may sit
 	// idle in the pool before it is closed instead of handed out again.
 	// Tencent (Dec 2026) showed connections idle 30s+ on the lossy
@@ -117,6 +129,24 @@ type resolverState struct {
 	conns          []*pooledConn
 	consecFails    int
 	unhealthyUntil time.Time
+	// notify wakes goroutines waiting for a pool slot in getConn.
+	// It is closed and replaced (under mu) whenever a slot frees
+	// up — a connection released back to the pool, removed, or
+	// evicted — so a waiter that read the channel before the
+	// release still wakes: the close lands on the channel it
+	// already holds.
+	notify chan struct{}
+}
+
+// notifyWaitersLocked wakes goroutines waiting for a pool slot.
+// Callers hold rs.mu. It closes the current notify channel and
+// replaces it, so a waiter that already read the old channel wakes
+// on the close and a later waiter reads the fresh one.
+func (rs *resolverState) notifyWaitersLocked() {
+	if rs.notify != nil {
+		close(rs.notify)
+	}
+	rs.notify = make(chan struct{})
 }
 
 // Server is a UDP DNS listener that forwards over TCP.
@@ -534,7 +564,7 @@ func (s *Server) resolverState(up string) *resolverState {
 	defer s.resolversMu.Unlock()
 	rs, ok := s.resolvers[up]
 	if !ok {
-		rs = &resolverState{}
+		rs = &resolverState{notify: make(chan struct{})}
 		s.resolvers[up] = rs
 	}
 	return rs
@@ -747,67 +777,118 @@ func classifyDialErr(ctx context.Context, err error) failClass {
 // cap, an idle connection is evicted to make room instead of
 // refusing the dial: the stale retry must not fail for lack of a
 // slot while an idle connection sits in the pool.
+//
+// When the resolver is at its cap with no reusable connection,
+// getConn waits a bounded time (maxConnWait, never past the query's
+// own context deadline) for a slot to free up — a connection
+// released by another query, or a placeholder removed — instead of
+// failing at once with failNoWorker. A burst of parallel queries
+// against a slow upstream used to SERVFAIL all but
+// maxConnsPerResolver of them immediately; the wait lets the burst
+// drain through the 2 connections. Waiters sleep on rs.notify (see
+// notifyWaitersLocked): releaseConn, dropConn, eviction and stale
+// drops all wake them, and the loop re-scans on every wake, so a
+// missed or spurious wakeup only costs one more check. The fresh
+// path waits too, and re-attempts its idle eviction on each wake:
+// the retry still dials a fresh connection (never reuses), it just
+// waits briefly for an evictable slot instead of failing at once,
+// inside the same per-query deadline.
 func (s *Server) getConn(ctx context.Context, upstream string, fresh bool) (*pooledConn, error, failClass) {
 	rs := s.resolverState(upstream)
-	rs.mu.Lock()
-	if !fresh {
-		var reuse *pooledConn
-		var stale []*pooledConn
-		for _, pc := range rs.conns {
-			if pc.inUse || pc.closed {
-				continue
-			}
-			if !pc.lastUsed.IsZero() && time.Since(pc.lastUsed) > pooledConnIdleTimeout {
-				stale = append(stale, pc)
-				continue
-			}
-			if pc.used < maxQueriesPerConn && reuse == nil {
-				reuse = pc
-			}
-		}
-		// Drop the stale ones while still holding the lock, so no
-		// other goroutine can pick one up in between.
-		for _, dead := range stale {
-			s.removeConnLocked(rs, dead)
-			_ = dead.conn.Close()
-			s.releaseGlobal()
-		}
-		if reuse != nil {
-			reuse.inUse = true
-			rs.mu.Unlock()
-			return reuse, nil, ""
-		}
+	// How long a caller at the per-resolver cap waits for a slot to
+	// free up: maxConnWait, but never past the query's own
+	// deadline — a query that is already nearly expired must fail
+	// fast instead of waiting out the full second.
+	waitDeadline := time.Now().Add(maxConnWait)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(waitDeadline) {
+		waitDeadline = dl
 	}
-	if len(rs.conns) >= maxConnsPerResolver {
+	waitTimer := time.NewTimer(time.Until(waitDeadline))
+	defer waitTimer.Stop()
+	var ph *pooledConn
+	for {
+		rs.mu.Lock()
 		if !fresh {
-			rs.mu.Unlock()
-			return nil, fmt.Errorf("no worker connection for %s", upstream), failNoWorker
-		}
-		// fresh=true: evict one idle connection to make room for
-		// the retry dial instead of refusing it. Only an idle
-		// connection may be evicted — one in use belongs to a
-		// query still running, and a placeholder belongs to a
-		// dial still running (and has no conn to close).
-		var evict *pooledConn
-		for _, pc := range rs.conns {
-			if pc.inUse || pc.closed || pc.placeholder {
-				continue
+			var reuse *pooledConn
+			var stale []*pooledConn
+			for _, pc := range rs.conns {
+				if pc.inUse || pc.closed {
+					continue
+				}
+				if !pc.lastUsed.IsZero() && time.Since(pc.lastUsed) > pooledConnIdleTimeout {
+					stale = append(stale, pc)
+					continue
+				}
+				if pc.used < maxQueriesPerConn && reuse == nil {
+					reuse = pc
+				}
 			}
-			evict = pc
+			// Drop the stale ones while still holding the lock, so no
+			// other goroutine can pick one up in between.
+			for _, dead := range stale {
+				s.removeConnLocked(rs, dead)
+				_ = dead.conn.Close()
+				s.releaseGlobal()
+			}
+			if reuse != nil {
+				reuse.inUse = true
+				rs.mu.Unlock()
+				return reuse, nil, ""
+			}
+		}
+		if len(rs.conns) < maxConnsPerResolver {
+			// Reserve the per-resolver slot before dialing (see
+			// below).
+			ph = &pooledConn{inUse: true, placeholder: true}
+			rs.conns = append(rs.conns, ph)
+			rs.mu.Unlock()
 			break
 		}
-		if evict == nil {
+		// At the cap with no reusable connection.
+		if fresh {
+			// fresh=true: evict one idle connection to make room
+			// for the retry dial instead of refusing it. Only an
+			// idle connection may be evicted — one in use belongs
+			// to a query still running, and a placeholder belongs
+			// to a dial still running (and has no conn to close).
+			var evict *pooledConn
+			for _, pc := range rs.conns {
+				if pc.inUse || pc.closed || pc.placeholder {
+					continue
+				}
+				evict = pc
+				break
+			}
+			if evict != nil {
+				s.removeConnLocked(rs, evict)
+				_ = evict.conn.Close()
+				s.releaseGlobal()
+				rs.mu.Unlock()
+				continue // a slot is free now; re-check above
+			}
+			// No idle connection to evict: wait for one below,
+			// like the normal path, and re-attempt the eviction
+			// on each wake. The retry still dials fresh once a
+			// slot frees up — waiting only delays the dial, it
+			// never turns the retry into a reuse.
+		}
+		// Wait for a slot to free up (a connection released by
+		// another query, or a placeholder removed) instead of
+		// failing at once: a burst against a slow upstream
+		// SERVFAILed all but maxConnsPerResolver queries before
+		// this wait existed.
+		if !time.Now().Before(waitDeadline) || ctx.Err() != nil {
 			rs.mu.Unlock()
 			return nil, fmt.Errorf("no worker connection for %s", upstream), failNoWorker
 		}
-		s.removeConnLocked(rs, evict)
-		_ = evict.conn.Close()
-		s.releaseGlobal()
+		ch := rs.notify
+		rs.mu.Unlock()
+		select {
+		case <-ch:
+		case <-waitTimer.C:
+		case <-ctx.Done():
+		}
 	}
-	// Reserve the per-resolver slot before dialing (see above).
-	ph := &pooledConn{inUse: true, placeholder: true}
-	rs.conns = append(rs.conns, ph)
-	rs.mu.Unlock()
 
 	// Reserve a slot in the global pool before dialing.
 	if !s.reserveGlobal() {
@@ -943,6 +1024,11 @@ func (s *Server) releaseConn(upstream string, pc *pooledConn) {
 		s.totalConns--
 		s.resolversMu.Unlock()
 	}
+	// A released connection is a reusable slot even when it stays
+	// in the pool (no removal above): wake any getConn waiting for
+	// one. removeConnLocked already wakes on the rotation path; a
+	// second wake here is harmless (a fresh channel each time).
+	rs.notifyWaitersLocked()
 }
 
 // dropConn removes a broken connection from the pool and closes it.
@@ -965,9 +1051,12 @@ func (s *Server) removeConnLocked(rs *resolverState, pc *pooledConn) {
 	for i, c := range rs.conns {
 		if c == pc {
 			rs.conns = append(rs.conns[:i], rs.conns[i+1:]...)
-			return
+			break
 		}
 	}
+	// Removing a connection frees a per-resolver slot: wake any
+	// getConn waiting for one.
+	rs.notifyWaitersLocked()
 }
 
 func (s *Server) cacheGet(key string) ([]byte, bool) {

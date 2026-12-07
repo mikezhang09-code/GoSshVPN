@@ -1718,3 +1718,217 @@ func TestGetConnFreshRefusesWhenAllInUse(t *testing.T) {
 		t.Fatalf("totalConns after cleanup = %d, want 0", got)
 	}
 }
+
+// --- Sprint D, D4-1: bounded wait for a per-resolver pool slot ---
+
+func TestBurstWaitsForPoolSlot(t *testing.T) {
+	// D4-1: a burst of parallel queries against a slow-but-answering
+	// upstream used to SERVFAIL all but maxConnsPerResolver of them
+	// at once — getConn failed immediately when the 2-conn pool was
+	// full (measured live: 6 of 60 answered). With the bounded
+	// wait, the burst drains through the 2 connections instead:
+	// most queries succeed.
+	//
+	// Timing: 30 queries x 25ms upstream delay / 2 connections =
+	// ~375ms of connection time against the 1s wait — roughly 3x
+	// headroom. The floor is 2/3, not all 30: on a slow box (1.5
+	// CPUs, -race) scheduling stagger stretches the drain, and the
+	// point of the test is the contrast with the old behaviour (2
+	// successes), not a performance target — the same lesson as
+	// the 2e6b1ce fix for TestSocks5DialAfterFuncRace. Handlers run
+	// in-process (s.handle): this sandbox's UDP loopback is one-way
+	// broken, so no socket round-trip is attempted (see TestTCPQuery).
+	up := &fakeUpstream{handler: func(q []byte) []byte {
+		time.Sleep(25 * time.Millisecond)
+		return buildResponse(q)
+	}}
+	s := newTestServer([]string{"1.1.1.1:53"}, up.Dial)
+	const n = 30
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	results := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			q := buildQuery(t, uint16(i), fmt.Sprintf("burst%d.example.com", i))
+			results[i] = s.handle(q)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	ok := 0
+	for _, r := range results {
+		if rcode(r) == 0 {
+			ok++
+		}
+	}
+	t.Logf("burst: %d/%d succeeded (upstream 25ms, 2-conn pool)", ok, n)
+	if ok < 2*n/3 {
+		t.Fatalf("burst successes = %d/%d, want >= %d (most queries should drain through the wait, not SERVFAIL at once)", ok, n, 2*n/3)
+	}
+}
+
+func TestGetConnWaitRespectsContextDeadline(t *testing.T) {
+	// D4-1: the wait for a pool slot must never run past the
+	// query's own deadline. With both pooled connections held by
+	// other queries and only 200ms left on the context, getConn
+	// must fail at ~200ms — not after the full 1s maxConnWait.
+	tr := newConnTracker()
+	s := newTestServer([]string{"1.1.1.1:53"}, func(ctx context.Context, network, address string) (net.Conn, error) {
+		return tr.dial(address), nil
+	})
+	const up = "1.1.1.1:53"
+	ctx := context.Background()
+	pcA, err, _ := s.getConn(ctx, up, false)
+	if err != nil {
+		t.Fatalf("first getConn: err = %v", err)
+	}
+	pcB, err, _ := s.getConn(ctx, up, true)
+	if err != nil {
+		t.Fatalf("second getConn (fresh): err = %v", err)
+	}
+	// Both pooled connections are in use (held by this test); the
+	// third caller has nowhere to go but the wait.
+	wctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err, class := s.getConn(wctx, up, false)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("third getConn: unexpected success, want failNoWorker at the deadline")
+	}
+	if class != failNoWorker {
+		t.Fatalf("third getConn: class = %q, want %q", class, failNoWorker)
+	}
+	// It waited for the deadline (~200ms), not the full 1s
+	// maxConnWait — and it did not fail at once either (the old
+	// behaviour, which this lower bound rules out).
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("getConn failed after %v, want ~200ms (the context deadline, not an instant fail)", elapsed)
+	}
+	if elapsed > 900*time.Millisecond {
+		t.Fatalf("getConn failed after %v, want < 900ms (must not wait out the full 1s maxConnWait past a 200ms deadline)", elapsed)
+	}
+	s.dropConn(up, pcA)
+	s.dropConn(up, pcB)
+	if got := totalLiveConns(s); got != 0 {
+		t.Fatalf("totalConns after cleanup = %d, want 0", got)
+	}
+}
+
+func TestGetConnWaitsForReleasedConn(t *testing.T) {
+	// D4-1: a caller waiting for a pool slot must wake when another
+	// query releases its connection, and reuse it — no new dial.
+	tr := newConnTracker()
+	s := newTestServer([]string{"1.1.1.1:53"}, func(ctx context.Context, network, address string) (net.Conn, error) {
+		return tr.dial(address), nil
+	})
+	const up = "1.1.1.1:53"
+	ctx := context.Background()
+	pcA, err, _ := s.getConn(ctx, up, false)
+	if err != nil {
+		t.Fatalf("first getConn: err = %v", err)
+	}
+	pcB, err, _ := s.getConn(ctx, up, true)
+	if err != nil {
+		t.Fatalf("second getConn (fresh): err = %v", err)
+	}
+	// Both connections in use; the waiter below has no slot until
+	// one is released.
+	type result struct {
+		pc    *pooledConn
+		err   error
+		class failClass
+	}
+	res := make(chan result, 1)
+	go func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pc, err, class := s.getConn(c, up, false)
+		res <- result{pc, err, class}
+	}()
+	// Let the waiter reach the wait (it must not fail at once: the
+	// old code returned failNoWorker immediately).
+	time.Sleep(100 * time.Millisecond)
+	// Release one connection: the waiter must wake and reuse it.
+	s.releaseConn(up, pcA)
+	select {
+	case r := <-res:
+		if r.err != nil {
+			t.Fatalf("waiter: err = %v (class %q), want success on the released connection", r.err, r.class)
+		}
+		if r.pc != pcA {
+			t.Fatalf("waiter: got connection %p, want the released one %p (reuse, not a new dial)", r.pc, pcA)
+		}
+		s.dropConn(up, r.pc)
+		s.dropConn(up, pcB)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("waiter did not return within 2s of the release (wake missed?)")
+	}
+	if got := tr.dialedCount(up); got != 2 {
+		t.Fatalf("dials = %d, want 2 (waiter reused the released connection, no new dial)", got)
+	}
+	if got := totalLiveConns(s); got != 0 {
+		t.Fatalf("totalConns after cleanup = %d, want 0", got)
+	}
+}
+
+func TestGetConnFreshWaitsForEvictableSlot(t *testing.T) {
+	// D4-1: the fresh (stale-retry) path waits too — briefly — for
+	// an evictable slot instead of failing at once when every
+	// pooled connection is in use. When a connection is released
+	// mid-wait, the retry evicts it and dials fresh: the retry
+	// still never reuses an idle connection.
+	tr := newConnTracker()
+	s := newTestServer([]string{"1.1.1.1:53"}, func(ctx context.Context, network, address string) (net.Conn, error) {
+		return tr.dial(address), nil
+	})
+	const up = "1.1.1.1:53"
+	ctx := context.Background()
+	pcA, err, _ := s.getConn(ctx, up, false)
+	if err != nil {
+		t.Fatalf("first getConn: err = %v", err)
+	}
+	pcB, err, _ := s.getConn(ctx, up, true)
+	if err != nil {
+		t.Fatalf("second getConn (fresh): err = %v", err)
+	}
+	type result struct {
+		pc    *pooledConn
+		err   error
+		class failClass
+	}
+	res := make(chan result, 1)
+	go func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pc, err, class := s.getConn(c, up, true)
+		res <- result{pc, err, class}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	s.releaseConn(up, pcA)
+	select {
+	case r := <-res:
+		if r.err != nil {
+			t.Fatalf("fresh waiter: err = %v (class %q), want success via eviction", r.err, r.class)
+		}
+		if r.pc == pcA {
+			t.Fatalf("fresh waiter got the released connection itself, want a freshly dialed one (evict, not reuse)")
+		}
+		if !pcA.conn.(*trackConn).closed.Load() {
+			t.Fatalf("released connection was not closed (evicted) for the fresh dial")
+		}
+		s.dropConn(up, r.pc)
+		s.dropConn(up, pcB)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("fresh waiter did not return within 2s of the release")
+	}
+	if got := tr.dialedCount(up); got != 3 {
+		t.Fatalf("dials = %d, want 3 (A, B, plus the fresh retry dial)", got)
+	}
+	if got := totalLiveConns(s); got != 0 {
+		t.Fatalf("totalConns after cleanup = %d, want 0", got)
+	}
+}
