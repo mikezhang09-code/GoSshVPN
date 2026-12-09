@@ -173,8 +173,28 @@ replaces the `sshvpn` process, so job control, signals and the
 exit code behave exactly like plain `ssh`. It opens a fresh
 key-authenticated session — unlike Swift, it does not multiplex
 over an already-connected tunnel, because the Go tunnel pool
-runs `ssh -D` with no ControlMaster socket. No file transfer
-yet: that is a separate step, waiting on Swift's design.
+runs `ssh -D` with no ControlMaster socket.
+
+## File transfer (headless SFTP)
+
+The CLI copies files through a separate SSH/SFTP connection, so the VPN may
+be disconnected while a transfer runs. The complete source tree is scanned
+before anything is written. Existing names default to **skip**; use one of
+the flags below to choose a different answer for every conflict.
+
+```bash
+sudo sshvpn put seoul ./photo.jpg ./folder /home/root/inbox
+sudo sshvpn get seoul /home/root/inbox ./downloads
+sudo sshvpn put seoul ./folder /home/root/inbox --keep-both
+```
+
+`put` and `get` require the final argument to be an existing destination
+directory. Folders are copied recursively. New files and folders retain
+their permissions and modification times. An interrupted file is kept as a
+`.sshvpn-*.part` file and resumed by a later invocation; cancellation removes
+the partials. Without a conflict flag, an interactive terminal prompts once
+for `skip`, `replace`, `keep both`, or `cancel`. Non-interactive input uses
+skip. Use `--profiles <path>` to select a profile store.
 
 ## Add a VPS (tunnel endpoint)
 
@@ -233,7 +253,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status -c config.json` | Running or not; when running, shows profile, `user@host:port` (pool size), the three listen addresses, TUN settings, run ID and disconnect count. |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.7.0-ssh`). |
+| `sshvpn version` | Print the version (`0.8.0-files`). |
 
 Daemon / multi-VPS commands:
 
@@ -248,6 +268,8 @@ Daemon / multi-VPS commands:
 | `sshvpn vps pubkey <name>` | Print the profile's public key (to authorize on the VPS). |
 | `sshvpn connect <name> [--mode proxy\|tun]` (`switch` is an alias) | Connect (or hot-switch) to a VPS via the daemon. |
 | `sshvpn ssh <name> [-- <command...>]` (`shell` is an alias) | Open an interactive shell on a VPS, or run one remote command; `--print` shows the ssh command without connecting. |
+| `sshvpn put <name> <local-path...> <remote-dir>` | Upload files or folders over a separate SFTP connection; `--replace`, `--skip`, and `--keep-both` choose conflicts. |
+| `sshvpn get <name> <remote-path...> <local-dir>` | Download files or folders over a separate SFTP connection; conflict flags have the same meaning. |
 | `sshvpn disconnect` | Disconnect the active daemon session. |
 | `sshvpn logs [-n 50]` | Show recent daemon logs. |
 

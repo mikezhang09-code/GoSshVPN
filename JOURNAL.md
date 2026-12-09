@@ -5,6 +5,15 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-08 — Plan C2 file transfer
+
+- Added the stdlib-only `internal/filetransfer` SFTP v3 client and transfer
+  job, with scan-before-write conflicts, skip as the default, `.sshvpn-*.part`
+  resume files, reconnect handling, and the `sshvpn put` / `sshvpn get` CLI.
+- The transfer opens its own hardened `ssh -s ... sftp` process and does not
+  use or modify the tunnel pool, TUN, kill switch, or daemon session logic.
+- Version bumped to `0.8.0-files`; C3 GUI work remains intentionally deferred.
+
 Conventions: a commit hash pins the code a claim is about.
 "Live-verified" means observed on a real box (tokyo-dev
 `vpntest` netns and/or Tencent), not just unit tests.

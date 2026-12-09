@@ -23,20 +23,19 @@ package main
 // would change tunnel behaviour and is a separate decision, not smuggled
 // in here.
 //
-// File transfer (scp/sftp, dual-pane) is NOT part of C1: Swift's file
-// transfer is still in progress and unpushed (2026-12-07), so there is
-// nothing to copy yet. It lands as C3 once Swift's design exists.
+// The headless file-transfer commands live in cli_plan_c_files.go and use
+// the separate internal/filetransfer package. The GUI remains C3.
 
 import (
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"syscall"
 
 	"sshvpn/internal/profiles"
+	"sshvpn/internal/sshargs"
 )
 
 // buildSSHArgs builds the ssh argv (argv[0] is "ssh") for a profile.
@@ -45,50 +44,7 @@ import (
 // returns a short, copyable preview in the style of Swift's
 // shellCommandPreview (only -p when non-22, only -i when a key is set).
 func buildSSHArgs(p profiles.Profile, remote []string) (args []string, preview string) {
-	p = p.Defaults()
-	cfg := p.ToConfig("")
-	interval := cfg.SSH.ServerAliveInterval
-	if interval <= 0 {
-		interval = 10
-	}
-	countMax := cfg.SSH.ServerAliveCountMax
-	if countMax <= 0 {
-		countMax = 3
-	}
-	dest := fmt.Sprintf("%s@%s", p.User, p.Host)
-
-	args = []string{
-		"ssh",
-		"-F", "/dev/null",
-		"-p", strconv.Itoa(p.Port),
-		"-o", "StrictHostKeyChecking=" + cfg.SSH.StrictHostKeyCheckingMode(),
-		"-o", "IdentitiesOnly=yes",
-		"-o", fmt.Sprintf("ServerAliveInterval=%d", interval),
-		"-o", fmt.Sprintf("ServerAliveCountMax=%d", countMax),
-		"-o", "ConnectTimeout=15",
-		"-o", "TCPKeepAlive=yes",
-	}
-	if p.KeyFile != "" {
-		args = append(args, "-i", p.KeyFile)
-	}
-	if len(remote) == 0 {
-		args = append(args, "-t")
-	}
-	args = append(args, dest)
-	args = append(args, remote...)
-
-	previewParts := []string{"ssh"}
-	if p.Port != 22 {
-		previewParts = append(previewParts, "-p", strconv.Itoa(p.Port))
-	}
-	if p.KeyFile != "" {
-		previewParts = append(previewParts, "-i", shellQuote(p.KeyFile))
-	}
-	previewParts = append(previewParts, dest)
-	for _, w := range remote {
-		previewParts = append(previewParts, shellQuote(w))
-	}
-	return args, strings.Join(previewParts, " ")
+	return sshargs.Interactive(p, remote)
 }
 
 // shellQuote quotes one word for display/copy only (not for execution:

@@ -12,6 +12,8 @@
 //	sshvpn down [-c config.json]     stop a running instance
 //	sshvpn status [-c config.json]   show whether an instance is running
 //	sshvpn cleanup [-c config.json]  remove stale TUN/nft artefacts
+//	sshvpn put <name> <local...> <remote-dir>  upload files over SFTP
+//	sshvpn get <name> <remote...> <local-dir>  download files over SFTP
 //	sshvpn version                   print the version
 package main
 
@@ -42,7 +44,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.7.0-ssh"
+const version = "0.8.0-files"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -62,6 +64,10 @@ func main() {
 		cmdConnect(os.Args[2:])
 	case "ssh", "shell":
 		cmdSSH(os.Args[2:])
+	case "put":
+		cmdPut(os.Args[2:])
+	case "get":
+		cmdGet(os.Args[2:])
 	case "disconnect":
 		cmdDisconnect(os.Args[2:])
 	case "logs":
@@ -95,6 +101,8 @@ Interactive & Multi-VPS Commands:
   switch <name> [--mode proxy|tun]     alias for connect
   ssh <name> [-- <command...>]         open an interactive shell on a VPS (or run one command)
   shell <name> [-- <command...>]       alias for ssh
+  put <name> <local...> <remote-dir>   upload files/folders over SFTP
+  get <name> <remote...> <local-dir>   download files/folders over SFTP
   disconnect                           disconnect active daemon session
   logs [-n 50]                         show recent daemon logs
 
