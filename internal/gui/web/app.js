@@ -394,7 +394,10 @@
     const select = $("files-profile-select");
     if (!select) return;
     const signature = state.vps.map((p) => p.name + "@" + p.host).join("|") + "#" + (state.activeProfile || "");
-    if (signature === fileProfilesSignature && select.options.length) return;
+    if (signature === fileProfilesSignature && select.options.length) {
+      $("remote-pane-title").textContent = state.files.profile ? `${state.files.profile} files` : "VPS files";
+      return;
+    }
     fileProfilesSignature = signature;
     const previous = state.files.profile;
     select.innerHTML = state.vps.length
@@ -596,6 +599,7 @@
 
   $("files-profile-select").addEventListener("change", () => {
     state.files.profile = $("files-profile-select").value;
+    $("remote-pane-title").textContent = state.files.profile ? `${state.files.profile} files` : "VPS files";
     state.files.remote = { pathB64: "", path: "", parentPathB64: "", entries: [], selected: new Set(), loading: false };
     loadFileListing("remote");
   });
