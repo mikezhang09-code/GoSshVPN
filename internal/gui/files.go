@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -154,6 +155,19 @@ func listingJSON(path string, entries []filetransfer.Info) fileListingJSON {
 	}
 }
 
+// guiHomeDir is the local pane's starting folder. The systemd GUI
+// service runs without $HOME, so fall back to the passwd entry and
+// finally to the filesystem root rather than failing the listing.
+func guiHomeDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		return u.HomeDir
+	}
+	return "/"
+}
+
 func (s *Server) handleFilesLocal(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -165,11 +179,7 @@ func (s *Server) handleFilesLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "" {
-		path, err = os.UserHomeDir()
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not determine the GUI user's home directory: " + err.Error()})
-			return
-		}
+		path = guiHomeDir()
 	}
 	entries, err := (filetransfer.Local{}).List(r.Context(), path)
 	if err != nil {

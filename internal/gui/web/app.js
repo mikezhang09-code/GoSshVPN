@@ -420,6 +420,10 @@
       list.innerHTML = `<div class="file-empty">Reading folder…</div>`;
       return;
     }
+    if (data.error) {
+      list.innerHTML = `<div class="file-empty">Could not read this folder: ${esc(data.error)}</div>`;
+      return;
+    }
     if (!data.entries.length) {
       list.innerHTML = `<div class="file-empty">This folder is empty.</div>`;
       return;
@@ -476,10 +480,12 @@
       data.pathB64 = listing.path_b64 || "";
       data.parentPathB64 = listing.parent_path_b64 || "";
       data.entries = listing.entries || [];
+      data.error = "";
       data.selected.clear();
     } catch (e) {
       data.entries = [];
       data.path = "";
+      data.error = e.message;
       toast(`Could not read ${side} folder: ${e.message}`, true);
     } finally {
       data.loading = false;
