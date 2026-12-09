@@ -9,6 +9,13 @@
     rxHistory: new Array(60).fill(0),
     txHistory: new Array(60).fill(0),
     busy: false,
+    files: {
+      loaded: false,
+      profile: "",
+      local: { pathB64: "", path: "", parentPathB64: "", entries: [], selected: new Set(), loading: false },
+      remote: { pathB64: "", path: "", parentPathB64: "", entries: [], selected: new Set(), loading: false },
+      transfer: null,
+    },
   };
 
   let toastTimer = null;
@@ -63,6 +70,7 @@
       document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
       btn.classList.add("active");
       $("view-" + btn.dataset.view).classList.add("active");
+      if (btn.dataset.view === "files") loadFilesView();
     });
   });
 
@@ -311,6 +319,7 @@
   }
 
   function renderVPS() {
+    renderFileProfiles();
     // Update quick dropdown without losing selection
     const sel = $("vps-select");
     const prev = sel.value;
@@ -379,6 +388,221 @@
       });
     });
   }
+
+  function renderFileProfiles() {
+    const select = $("files-profile-select");
+    if (!select) return;
+    const previous = state.files.profile;
+    select.innerHTML = state.vps.length
+      ? state.vps.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} · ${esc(p.host)}</option>`).join("")
+      : `<option value="">No VPS profiles</option>`;
+    if (state.vps.some((p) => p.name === previous)) {
+      select.value = previous;
+    } else {
+      state.files.profile = state.activeProfile || (state.vps[0] && state.vps[0].name) || "";
+      select.value = state.files.profile;
+    }
+    $("remote-pane-title").textContent = select.value ? `${select.value} files` : "VPS files";
+  }
+
+  function fileSide(side) { return state.files[side]; }
+
+  function renderFilePane(side) {
+    const data = fileSide(side);
+    const prefix = side === "local" ? "local" : "remote";
+    $(prefix + "-file-path").textContent = data.path || "Loading…";
+    const list = $(prefix + "-file-list");
+    if (data.loading) {
+      list.innerHTML = `<div class="file-empty">Reading folder…</div>`;
+      return;
+    }
+    if (!data.entries.length) {
+      list.innerHTML = `<div class="file-empty">This folder is empty.</div>`;
+      return;
+    }
+    list.innerHTML = data.entries.map((entry, index) => {
+      const checked = data.selected.has(entry.path_b64);
+      const icon = entry.type === "folder" ? "▰" : entry.type === "link" ? "↗" : "·";
+      const detail = entry.type === "folder" || entry.type === "link"
+        ? entry.type
+        : `${fmtBytes(entry.size)} · ${entry.mod_time ? new Date(entry.mod_time).toLocaleString() : ""}`;
+      return `<div class="file-row ${checked ? "selected" : ""}" data-file-index="${index}">
+        <input class="file-check" type="checkbox" ${checked ? "checked" : ""} aria-label="Select ${esc(entry.name)}">
+        <span class="file-kind ${entry.type}">${icon}</span>
+        <span class="file-name" title="${esc(entry.name)}">${esc(entry.name)}</span>
+        <span class="file-detail">${esc(detail)}</span>
+      </div>`;
+    }).join("");
+    list.querySelectorAll(".file-row").forEach((row) => {
+      const entry = data.entries[Number(row.dataset.fileIndex)];
+      const toggle = () => {
+        if (data.selected.has(entry.path_b64)) data.selected.delete(entry.path_b64);
+        else data.selected.add(entry.path_b64);
+        renderFilePane(side);
+        renderFileButtons();
+      };
+      row.addEventListener("click", (event) => {
+        if (event.target instanceof HTMLInputElement) return;
+        toggle();
+      });
+      row.querySelector(".file-check").addEventListener("change", toggle);
+      row.addEventListener("dblclick", () => {
+        if (entry.type === "folder") loadFileListing(side, entry.path_b64);
+      });
+    });
+  }
+
+  function renderFileButtons() {
+    const busy = !!(state.files.transfer && state.files.transfer.running);
+    $("upload-files-btn").disabled = busy || !state.files.local.selected.size || !state.files.profile;
+    $("download-files-btn").disabled = busy || !state.files.remote.selected.size || !state.files.profile;
+  }
+
+  async function loadFileListing(side, pathB64 = "") {
+    const data = fileSide(side);
+    data.loading = true;
+    renderFilePane(side);
+    try {
+      let url = side === "local" ? "/api/files/local" : `/api/files/remote?profile=${encodeURIComponent(state.files.profile)}`;
+      if (side === "remote" && !state.files.profile) throw new Error("Choose a VPS profile first");
+      if (pathB64) url += `${url.includes("?") ? "&" : "?"}path=${encodeURIComponent(pathB64)}`;
+      const response = await api(url);
+      const listing = side === "remote" ? response.listing : response;
+      data.path = listing.path || "";
+      data.pathB64 = listing.path_b64 || "";
+      data.parentPathB64 = listing.parent_path_b64 || "";
+      data.entries = listing.entries || [];
+      data.selected.clear();
+    } catch (e) {
+      data.entries = [];
+      data.path = "";
+      toast(`Could not read ${side} folder: ${e.message}`, true);
+    } finally {
+      data.loading = false;
+      renderFilePane(side);
+      renderFileButtons();
+    }
+  }
+
+  async function loadFilesView() {
+    if (!state.files.profile) renderFileProfiles();
+    if (!state.files.loaded) {
+      state.files.loaded = true;
+      await Promise.all([loadFileListing("local"), state.files.profile ? loadFileListing("remote") : Promise.resolve()]);
+      await pollFileTransfer(true);
+    }
+  }
+
+  function startFileTransfer(direction) {
+    const sourceSide = direction === "upload" ? "local" : "remote";
+    const destSide = direction === "upload" ? "remote" : "local";
+    const source = fileSide(sourceSide);
+    const dest = fileSide(destSide);
+    const selected = source.entries.filter((entry) => source.selected.has(entry.path_b64));
+    if (!selected.length || !state.files.profile) return;
+    api("/api/files/transfer", {
+      method: "POST",
+      body: JSON.stringify({
+        profile: state.files.profile,
+        direction,
+        sources: selected.map((entry) => entry.path_b64),
+        dest_dir: dest.pathB64,
+      }),
+    }).then(() => {
+      source.selected.clear();
+      renderFilePane(sourceSide);
+      renderFileButtons();
+      toast(direction === "upload" ? "Upload started" : "Download started");
+      pollFileTransfer(true);
+    }).catch((e) => toast("Transfer could not start: " + e.message, true));
+  }
+
+  function renderTransferStatus(status) {
+    const previous = state.files.transfer;
+    const now = Date.now();
+    if (previous && previous.progress && status.progress && now > previous._polledAt) {
+      const seconds = (now - previous._polledAt) / 1000;
+      status.speed = Math.max(0, (status.progress.bytes_moved - previous.progress.bytes_moved) / seconds);
+    }
+    status._polledAt = now;
+    state.files.transfer = status;
+    $("file-transfer-card").classList.remove("hidden");
+    const progress = status.progress || {};
+    const phaseNames = {
+      connecting: "Connecting…", scanning: "Scanning…", "awaiting-conflicts": "Waiting for your choice",
+      copying: "Copying", reconnecting: "Reconnecting…", completed: "Complete", canceled: "Canceled", error: "Stopped",
+    };
+    $("file-transfer-phase").textContent = phaseNames[status.phase] || status.phase || "Ready";
+    $("file-transfer-current").textContent = progress.current_name || status.error || "Waiting";
+    $("file-transfer-count").textContent = progress.files_total ? `${progress.files_done || 0} / ${progress.files_total} files` : "";
+    $("file-transfer-bytes").textContent = progress.bytes_total ? `${fmtBytes(progress.bytes_done || 0)} / ${fmtBytes(progress.bytes_total)}` : "";
+    $("file-transfer-speed").textContent = status.speed ? `${fmtBytes(status.speed)}/s` : "";
+    const pct = progress.bytes_total ? Math.min(100, (progress.bytes_done * 100) / progress.bytes_total) : 0;
+    $("file-transfer-progress").style.width = `${pct}%`;
+    $("file-cancel-btn").classList.toggle("hidden", !status.running);
+    $("file-resume-btn").classList.toggle("hidden", !status.can_resume);
+    const summary = status.summary;
+    if (summary) {
+      const problems = (summary.problems || []).map((p) => `<li>${esc(p.name)} <span class="muted">${esc(p.reason)}</span></li>`).join("");
+      $("file-transfer-summary").innerHTML = `<strong>${summary.copied || 0} copied · ${summary.skipped || 0} skipped</strong>${problems ? `<ul>${problems}</ul>` : ""}`;
+    } else {
+      $("file-transfer-summary").textContent = status.error || "";
+    }
+    const conflicts = status.conflicts || [];
+    if (conflicts.length && status.running) {
+      $("file-conflict-list").innerHTML = conflicts.map((c) => `<div class="conflict-item"><span>${esc(c.name)}</span><span class="muted">${esc(c.existing.type || "existing")}</span></div>`).join("");
+      $("file-conflict-backdrop").classList.remove("hidden");
+    } else {
+      $("file-conflict-backdrop").classList.add("hidden");
+    }
+    renderFileButtons();
+  }
+
+  let filePollInFlight = false;
+  async function pollFileTransfer(force = false) {
+    if (filePollInFlight || (!force && (!state.files.transfer || !state.files.transfer.running))) return;
+    filePollInFlight = true;
+    try {
+      renderTransferStatus(await api("/api/files/transfer"));
+    } catch (e) {
+      if (force) toast("Could not read transfer status: " + e.message, true);
+    } finally {
+      filePollInFlight = false;
+    }
+  }
+
+  async function answerFileConflict(choice, cancel = false) {
+    try {
+      await api("/api/files/transfer/conflicts", { method: "POST", body: JSON.stringify({ choice, cancel }) });
+      await pollFileTransfer(true);
+    } catch (e) {
+      toast("Conflict answer failed: " + e.message, true);
+    }
+  }
+
+  $("files-profile-select").addEventListener("change", () => {
+    state.files.profile = $("files-profile-select").value;
+    state.files.remote = { pathB64: "", path: "", parentPathB64: "", entries: [], selected: new Set(), loading: false };
+    loadFileListing("remote");
+  });
+  $("local-up-btn").addEventListener("click", () => loadFileListing("local", state.files.local.parentPathB64));
+  $("local-refresh-btn").addEventListener("click", () => loadFileListing("local", state.files.local.pathB64));
+  $("remote-up-btn").addEventListener("click", () => loadFileListing("remote", state.files.remote.parentPathB64));
+  $("remote-refresh-btn").addEventListener("click", () => loadFileListing("remote", state.files.remote.pathB64));
+  $("upload-files-btn").addEventListener("click", () => startFileTransfer("upload"));
+  $("download-files-btn").addEventListener("click", () => startFileTransfer("download"));
+  $("file-cancel-btn").addEventListener("click", async () => {
+    try { await api("/api/files/transfer/cancel", { method: "POST" }); await pollFileTransfer(true); }
+    catch (e) { toast("Cancel failed: " + e.message, true); }
+  });
+  $("file-resume-btn").addEventListener("click", async () => {
+    try { await api("/api/files/transfer/resume", { method: "POST" }); await pollFileTransfer(true); }
+    catch (e) { toast("Resume failed: " + e.message, true); }
+  });
+  $("file-conflict-skip").addEventListener("click", () => answerFileConflict("skip"));
+  $("file-conflict-replace").addEventListener("click", () => answerFileConflict("replace"));
+  $("file-conflict-keep").addEventListener("click", () => answerFileConflict("keep-both"));
+  $("file-conflict-cancel").addEventListener("click", () => answerFileConflict("skip", true));
 
   function renderLogs() {
     const lvl = $("log-level-filter").value;
@@ -450,6 +674,7 @@
       renderVPS();
       renderLogs();
       drawChart();
+      await pollFileTransfer();
     } catch {
       // GUI server temporarily unreachable
     }

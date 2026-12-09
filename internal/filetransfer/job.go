@@ -588,7 +588,9 @@ func (j *Job) copyBytes(ctx context.Context, item *transferItem, r ReadAtCloser,
 	sem := make(chan struct{}, maxInFlight)
 	var errMu sync.Mutex
 	var firstErr error
+	ordered := newOrderedWriter(w, offset)
 	fail := func(err error) {
+		ordered.Fail(err)
 		errMu.Lock()
 		if firstErr == nil {
 			firstErr = err
@@ -611,7 +613,7 @@ func (j *Job) copyBytes(ctx context.Context, item *transferItem, r ReadAtCloser,
 				fail(err)
 				return
 			}
-			if _, err := w.WriteAt(buf, int64(pos)); err != nil {
+			if _, err := ordered.WriteAt(buf, int64(pos)); err != nil {
 				fail(err)
 				return
 			}
@@ -624,6 +626,60 @@ func (j *Job) copyBytes(ctx context.Context, item *transferItem, r ReadAtCloser,
 		return firstErr
 	}
 	return ctx.Err()
+}
+
+// orderedWriter keeps offset-addressed writes contiguous on the wire while
+// reads remain pipelined. A partial's length is the resume boundary, so an
+// out-of-order final write could otherwise leave a hole before that boundary
+// and repeating only the last resumeWindow bytes would not repair it.
+type orderedWriter struct {
+	w    WriteAtCloser
+	mu   sync.Mutex
+	cond *sync.Cond
+	next uint64
+	err  error
+}
+
+func newOrderedWriter(w WriteAtCloser, offset uint64) *orderedWriter {
+	ow := &orderedWriter{w: w, next: offset}
+	ow.cond = sync.NewCond(&ow.mu)
+	return ow
+}
+
+func (w *orderedWriter) WriteAt(p []byte, off int64) (int, error) {
+	w.mu.Lock()
+	for w.err == nil && uint64(off) != w.next {
+		w.cond.Wait()
+	}
+	if w.err != nil {
+		err := w.err
+		w.mu.Unlock()
+		return 0, err
+	}
+	n, err := w.w.WriteAt(p, off)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		w.err = err
+	} else {
+		w.next += uint64(n)
+	}
+	w.cond.Broadcast()
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *orderedWriter) Fail(err error) {
+	if err == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.err == nil {
+		w.err = err
+		w.cond.Broadcast()
+	}
+	w.mu.Unlock()
 }
 
 // copyUnsized copies a file whose size reads as zero but which may still

@@ -19,6 +19,7 @@
       <nav class="nav">
         <button class="nav-btn active" data-view="home">Connection</button>
         <button class="nav-btn" data-view="vps">VPS Servers</button>
+        <button class="nav-btn" data-view="files">Files</button>
         <button class="nav-btn" data-view="logs">Logs &amp; Recovery</button>
       </nav>
       <div class="sidebar-footer">
@@ -127,7 +128,60 @@
         </div>
       </section>
 
-      <!-- VIEW 3: LOGS & RECOVERY -->
+      <!-- VIEW 3: FILES -->
+      <section id="view-files" class="view">
+        <div class="section-head files-heading">
+          <div>
+            <h2>Files</h2>
+            <p class="muted">Move files between this machine and a VPS over a separate SFTP connection.</p>
+          </div>
+          <label class="file-profile-label">VPS
+            <select id="files-profile-select" aria-label="VPS profile for file browsing"></select>
+          </label>
+        </div>
+        <div class="files-workbench">
+          <div class="file-pane" id="local-file-pane">
+            <div class="file-pane-head">
+              <div><span class="pane-kicker">Local</span><h3>This machine</h3></div>
+              <div class="pane-actions">
+                <button id="local-up-btn" class="icon-btn" title="Up one level">↑</button>
+                <button id="local-refresh-btn" class="icon-btn" title="Refresh">↻</button>
+              </div>
+            </div>
+            <div id="local-file-path" class="file-path" title="Current local path"></div>
+            <div id="local-file-list" class="file-list" aria-label="Local files"></div>
+          </div>
+          <div class="file-transfer-rail">
+            <button id="upload-files-btn" class="transfer-arrow" title="Copy selected files to VPS" aria-label="Copy selected files to VPS">→</button>
+            <button id="download-files-btn" class="transfer-arrow" title="Copy selected files to this machine" aria-label="Copy selected files to this machine">←</button>
+          </div>
+          <div class="file-pane" id="remote-file-pane">
+            <div class="file-pane-head">
+              <div><span class="pane-kicker">Remote</span><h3 id="remote-pane-title">VPS files</h3></div>
+              <div class="pane-actions">
+                <button id="remote-up-btn" class="icon-btn" title="Up one level">↑</button>
+                <button id="remote-refresh-btn" class="icon-btn" title="Refresh">↻</button>
+              </div>
+            </div>
+            <div id="remote-file-path" class="file-path" title="Current remote path"></div>
+            <div id="remote-file-list" class="file-list" aria-label="Remote files"></div>
+          </div>
+        </div>
+        <div id="file-transfer-card" class="card transfer-card hidden">
+          <div class="card-head">
+            <div><h3>Transfer</h3><span id="file-transfer-phase" class="muted">Ready</span></div>
+            <div class="transfer-actions">
+              <button id="file-resume-btn" class="btn btn-primary hidden">Resume</button>
+              <button id="file-cancel-btn" class="btn btn-danger hidden">Cancel</button>
+            </div>
+          </div>
+          <div class="transfer-meta"><span id="file-transfer-current">Waiting</span><span id="file-transfer-count"></span><span id="file-transfer-bytes"></span><span id="file-transfer-speed"></span></div>
+          <div class="progress-track"><div id="file-transfer-progress" class="progress-fill"></div></div>
+          <div id="file-transfer-summary" class="transfer-summary"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: LOGS & RECOVERY -->
       <section id="view-logs" class="view">
         <div class="section-head">
           <h2>Logs &amp; Recovery</h2>
@@ -194,6 +248,22 @@
           <button type="submit" class="btn btn-primary">Save VPS</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- FILE CONFLICT MODAL -->
+  <div id="file-conflict-backdrop" class="modal-backdrop hidden">
+    <div class="modal conflict-modal">
+      <div class="modal-head">
+        <div><h3>Files already exist</h3><p class="muted">Choose one action for every conflict in this transfer.</p></div>
+      </div>
+      <div id="file-conflict-list" class="conflict-list"></div>
+      <div class="modal-actions conflict-actions">
+        <button id="file-conflict-cancel" class="btn btn-danger">Cancel transfer</button>
+        <button id="file-conflict-skip" class="btn btn-primary">Skip</button>
+        <button id="file-conflict-replace" class="btn">Replace</button>
+        <button id="file-conflict-keep" class="btn">Keep both</button>
+      </div>
     </div>
   </div>
 

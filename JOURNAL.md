@@ -5,6 +5,19 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-09 — Plan C3 web Files view (0.9.0-files-gui)
+
+- Added a loopback GUI Files view with local and independent VPS browsing in
+  two panes. Paths and names cross the HTTP boundary as base64 byte strings so
+  Linux filenames that are not UTF-8 survive round trips.
+- Added one server-owned background transfer with progress, one global
+  conflict decision, cancellation cleanup, reconnect error state, and resume.
+  The existing `internal/filetransfer` core remains the transfer authority;
+  CLI behavior and its semantics are unchanged.
+- Added CSRF protection through the existing mutation guard to every file
+  mutation endpoint and kept the browsing SFTP connection separate from
+  transfer connections.
+
 ## 2026-12-09 — Plan C2 file transfer (0.8.0-files)
 
 - Added the stdlib-only `internal/filetransfer` SFTP v3 client and transfer

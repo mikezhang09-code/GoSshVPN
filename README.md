@@ -84,6 +84,9 @@ sudo sshvpn disconnect        # disconnect the active session
 
 # Interactive UI (same profiles, same daemon)
 sudo sshvpn ui
+
+# Web UI (loopback only; opens the Files view as well)
+sudo sshvpn gui --no-open
 ```
 
 `vps add` options: `--user` (default `root`), `--port` (default
@@ -92,6 +95,14 @@ sudo sshvpn ui
 The latency column is filled in by `vps test` (or `t` in the TUI);
 connecting alone does not measure it, so an untested profile shows
 `-`.
+
+The web UI's **Files** view shows this machine and a selected VPS side by
+side. It browses through a separate SFTP connection, so file transfers work
+with the VPN disconnected, and keeps one transfer alive in the GUI service
+while the browser tab is closed. The view supports multi-select upload and
+download, progress, cancellation, reconnect resume, and one global choice
+for conflicts. The local pane is the filesystem visible to the GUI process;
+the GUI listens on loopback and keeps the existing local trust model.
 
 **TUI keys:** `1/2/3` switch views (VPS Servers / Dashboard /
 Logs), `↑/↓` or `j/k` select, `Enter` connect, `a` add VPS
@@ -254,7 +265,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status -c config.json` | Running or not; when running, shows profile, `user@host:port` (pool size), the three listen addresses, TUN settings, run ID and disconnect count. |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.8.0-files`). |
+| `sshvpn version` | Print the version (`0.9.0-files-gui`). |
 
 Daemon / multi-VPS commands:
 

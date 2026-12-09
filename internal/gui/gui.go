@@ -28,6 +28,7 @@ type Server struct {
 	addr    string
 	client  *control.Client
 	store   *profiles.Store
+	files   *fileManager
 	handler http.Handler
 }
 
@@ -37,6 +38,7 @@ func NewServer(addr string, client *control.Client, store *profiles.Store) *Serv
 		addr = "127.0.0.1:18080"
 	}
 	s := &Server{addr: addr, client: client, store: store}
+	s.files = newFileManager(store)
 	s.handler = s.routes()
 	return s
 }
@@ -63,6 +65,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/disconnect", s.guardMutate(s.handleDisconnect))
 	mux.HandleFunc("/api/reload-split", s.guardMutate(s.handleReloadSplit))
 	mux.HandleFunc("/api/cleanup", s.guardMutate(s.handleCleanup))
+	mux.HandleFunc("/api/files/local", s.handleFilesLocal)
+	mux.HandleFunc("/api/files/remote", s.handleFilesRemote)
+	mux.HandleFunc("/api/files/transfer", s.guardMutate(s.handleFilesTransfer))
+	mux.HandleFunc("/api/files/transfer/conflicts", s.guardMutate(s.handleFilesConflicts))
+	mux.HandleFunc("/api/files/transfer/cancel", s.guardMutate(s.handleFilesCancel))
+	mux.HandleFunc("/api/files/transfer/resume", s.guardMutate(s.handleFilesResume))
 	return mux
 }
 
