@@ -190,7 +190,8 @@ sudo sshvpn put seoul ./folder /home/root/inbox --keep-both
 
 `put` and `get` require the final argument to be an existing destination
 directory. Folders are copied recursively. New files and folders retain
-their permissions and modification times. An interrupted file is kept as a
+their permissions (setuid/setgid stripped) and modification times; a
+replaced file keeps the permissions it already had. An interrupted file is kept as a
 `.sshvpn-*.part` file and resumed by a later invocation; cancellation removes
 the partials. Without a conflict flag, an interactive terminal prompts once
 for `skip`, `replace`, `keep both`, or `cancel`. Non-interactive input uses

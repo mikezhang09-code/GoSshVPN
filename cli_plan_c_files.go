@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"sshvpn/internal/filetransfer"
 	"sshvpn/internal/profiles"
@@ -60,15 +61,24 @@ func cmdFileTransfer(dir filetransfer.Direction, args []string) {
 	sftpArgs := sshargs.SFTP(p)
 	launch := filetransfer.Launch{Executable: "/usr/bin/ssh", Args: sftpArgs[1:], Env: os.Environ()}
 	resolve := makeResolver(choice)
-	var last filetransfer.Progress
 	var lastAt time.Time
+	var lastMoved uint64
+	var speed float64
 	job := filetransfer.NewJob(dir, sources, dest, fmt.Sprintf("%s %s@%s:%d", p.Name, p.User, p.Host, p.Port), launch.Connect, resolve, func(pr filetransfer.Progress) {
-		last = pr
-		if time.Since(lastAt) < 150*time.Millisecond {
+		now := time.Now()
+		if !lastAt.IsZero() && now.Sub(lastAt) < 150*time.Millisecond {
 			return
 		}
-		lastAt = time.Now()
-		fmt.Fprintf(os.Stderr, "%s %s %d/%d files %s/%s\n", pr.Phase, pr.CurrentName, pr.FilesDone, pr.FilesTotal, formatBytes(pr.BytesDone), formatBytes(pr.BytesTotal))
+		if !lastAt.IsZero() && pr.BytesMoved >= lastMoved {
+			inst := float64(pr.BytesMoved-lastMoved) / now.Sub(lastAt).Seconds()
+			if speed == 0 {
+				speed = inst
+			} else {
+				speed = 0.7*speed + 0.3*inst
+			}
+		}
+		lastAt, lastMoved = now, pr.BytesMoved
+		fmt.Fprintf(os.Stderr, "%s %s %d/%d files %s/%s %s/s\n", pr.Phase, pr.CurrentName, pr.FilesDone, pr.FilesTotal, formatBytes(pr.BytesDone), formatBytes(pr.BytesTotal), formatBytes(uint64(speed)))
 	})
 	ctx, stop := signalContext()
 	defer stop()
@@ -89,7 +99,6 @@ func cmdFileTransfer(dir filetransfer.Direction, args []string) {
 	for _, p := range summary.Problems {
 		fmt.Fprintf(os.Stderr, "%s: %s\n", p.Name, p.Reason)
 	}
-	_ = last
 	if len(summary.Problems) > 0 {
 		os.Exit(1)
 	}
@@ -135,8 +144,7 @@ func makeResolver(flagChoice string) func([]filetransfer.Conflict) (map[int]file
 			}
 			return m, true
 		}
-		st, statErr := os.Stdin.Stat()
-		if statErr != nil || st.Mode()&os.ModeCharDevice == 0 {
+		if !stdinIsTerminal() {
 			for _, x := range cs {
 				m[x.ID] = filetransfer.Skip
 			}
@@ -166,6 +174,15 @@ func makeResolver(flagChoice string) func([]filetransfer.Conflict) (map[int]file
 		}
 		return m, true
 	}
+}
+
+// stdinIsTerminal reports whether stdin is a real terminal. A character
+// device check is not enough: /dev/null is one too, and prompting there
+// would read EOF and silently skip.
+func stdinIsTerminal() bool {
+	var termios [64]byte
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, os.Stdin.Fd(), 0x5401, uintptr(unsafe.Pointer(&termios[0])))
+	return errno == 0
 }
 
 func mustLocalDir(name string) error {

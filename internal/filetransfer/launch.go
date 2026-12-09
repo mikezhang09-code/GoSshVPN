@@ -47,7 +47,7 @@ func (l Launch) Connect(ctx context.Context) (*Conn, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, classifySSHError(err, nil)
 	}
-	transport := &processTransport{in: stdin, out: stdout, cmd: cmd, stderr: stderr, cleanup: l.Cleanup}
+	transport := &processTransport{in: stdin, out: stdout, cmd: cmd, stderr: stderr, cleanup: l.Cleanup, stderrDone: make(chan struct{})}
 	transport.startStderr()
 	result := make(chan struct {
 		conn *Conn
@@ -65,6 +65,13 @@ func (l Launch) Connect(ctx context.Context) (*Conn, error) {
 	select {
 	case res := <-result:
 		if res.err != nil {
+			// ssh writes its refusal ("Permission denied", host key,
+			// subsystem) to stderr and exits; the handshake fails as
+			// soon as stdout closes, possibly before stderr is read.
+			// Wait briefly for the process to finish so a rejected
+			// login is never misread as a dropped connection and
+			// retried into a server ban.
+			transport.waitStderr(time.Second)
 			_ = transport.Close()
 			return nil, classifySSHError(res.err, transport.stderrBytes())
 		}
@@ -80,25 +87,52 @@ func (l Launch) Connect(ctx context.Context) (*Conn, error) {
 }
 
 type processTransport struct {
-	in        io.WriteCloser
-	out       io.ReadCloser
-	cmd       *exec.Cmd
-	stderr    io.Reader
-	cleanup   func()
-	conn      *Conn
-	mu        sync.Mutex
-	closed    bool
-	stderrMu  sync.Mutex
-	stderrBuf bytes.Buffer
+	in         io.WriteCloser
+	out        io.ReadCloser
+	cmd        *exec.Cmd
+	stderr     io.Reader
+	cleanup    func()
+	conn       *Conn
+	mu         sync.Mutex
+	closed     bool
+	stderrMu   sync.Mutex
+	stderrBuf  bytes.Buffer
+	stderrDone chan struct{}
 }
 
+// startStderr drains ssh's stderr for the life of the process, keeping
+// only the last 8 KiB. Stopping at a limit would let the pipe fill and
+// block ssh mid-transfer.
 func (p *processTransport) startStderr() {
 	go func() {
-		b, _ := io.ReadAll(io.LimitReader(p.stderr, 8*1024))
-		p.stderrMu.Lock()
-		p.stderrBuf.Write(b)
-		p.stderrMu.Unlock()
+		defer close(p.stderrDone)
+		buf := make([]byte, 4096)
+		for {
+			n, err := p.stderr.Read(buf)
+			if n > 0 {
+				p.stderrMu.Lock()
+				p.stderrBuf.Write(buf[:n])
+				if p.stderrBuf.Len() > 8*1024 {
+					b := p.stderrBuf.Bytes()
+					p.stderrBuf.Reset()
+					p.stderrBuf.Write(b[len(b)-8*1024:])
+				}
+				p.stderrMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
+}
+
+func (p *processTransport) waitStderr(timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-p.stderrDone:
+	case <-timer.C:
+	}
 }
 
 func (p *processTransport) stderrBytes() []byte {

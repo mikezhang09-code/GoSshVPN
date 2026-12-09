@@ -7,12 +7,24 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// Job is a single transfer. Run may be called again after a connection error;
-// the partial files make the second run resume where the first stopped.
+const (
+	chunkSize     = 32 * 1024
+	maxInFlight   = 64 // chunks per file: 2 MiB in flight
+	maxParallel   = 6  // files at once
+	resumeWindow  = 2 * 1024 * 1024
+	reconnectSpan = 5 * time.Minute
+)
+
+// Job is a single transfer. The scan plan and per-file outcomes survive
+// reconnects: after a dropped connection only waiting files are copied,
+// resuming inside each file from its partial.
 type Job struct {
 	dir        Direction
 	sources    []string
@@ -24,7 +36,8 @@ type Job struct {
 
 	mu           sync.Mutex
 	partials     []partialRef
-	activeRemote *Remote
+	conn         *Conn
+	plan         *transferPlan
 	progress     Progress
 	lastProgress time.Time
 }
@@ -69,41 +82,88 @@ func (j *Job) Run(ctx context.Context) (Summary, error) {
 	if err != nil {
 		return Summary{}, err
 	}
-	first := false // the initial successful connection is eligible for reconnect
 	defer func() { _ = conn.Close() }()
+	j.setConn(conn)
+	// Cancelling must unblock in-flight SFTP requests, which only
+	// closing the connection does.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			j.mu.Lock()
+			c := j.conn
+			j.mu.Unlock()
+			if c != nil {
+				_ = c.Close()
+			}
+		case <-stopWatch:
+		}
+	}()
+
 	var total Summary
+	fruitless := 0
+	var movedAtLastDrop uint64
 	for {
-		if err := ctx.Err(); err != nil {
-			j.cleanupCurrent(ctx)
+		err := j.runOnce(ctx, conn, &total)
+		if err == nil {
+			return total, nil
+		}
+		if ctx.Err() != nil {
+			j.cleanupCurrent()
+			return total, ctx.Err()
+		}
+		if !errors.Is(err, ErrConnectionLost) || IsRejected(err) {
 			return total, err
 		}
+		// The connection dropped. Reconnect for up to five minutes and
+		// resume, but stop after five reconnects that move no bytes —
+		// something is systematically wrong, not merely flaky.
+		j.mu.Lock()
+		moved := j.progress.BytesMoved
+		j.mu.Unlock()
+		if moved == movedAtLastDrop {
+			fruitless++
+		} else {
+			fruitless = 0
+			movedAtLastDrop = moved
+		}
+		if fruitless >= 5 {
+			return total, errors.New("file transfer stopped after five reconnects without progress; run it again to resume")
+		}
+		conn, err = j.reconnect(ctx, conn)
+		if err == nil {
+			j.setConn(conn)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				j.cleanupCurrent()
+				return total, ctx.Err()
+			}
+			return total, err
+		}
+	}
+}
+
+// runOnce scans (first time only) and executes the plan on one connection.
+// A lost connection returns ErrConnectionLost with the plan intact.
+func (j *Job) runOnce(ctx context.Context, conn *Conn, total *Summary) error {
+	src, dst := j.sides(conn)
+	j.mu.Lock()
+	plan := j.plan
+	j.mu.Unlock()
+
+	if plan == nil {
 		j.setPhase("scanning", "")
-		src, dst := j.sides(conn)
-		if err := checkDestination(ctx, j.dir, j.destDir, dst); err != nil {
-			if errors.Is(err, ErrConnectionLost) {
-				conn, _, err = j.reconnect(ctx, conn, false)
-				if err == nil {
-					continue
-				}
-				return total, err
-			}
-			return total, err
+		if err := checkDestination(ctx, j.destDir, dst); err != nil {
+			return err
 		}
-		plan, scanErr := scanPlan(ctx, j.dir, j.sources, j.destDir, src, dst)
-		if scanErr != nil {
-			if errors.Is(scanErr, ErrConnectionLost) && !IsRejected(scanErr) && !first {
-				var ok bool
-				conn, ok, err = j.reconnect(ctx, conn, false)
-				if !ok {
-					return total, err
-				}
-				continue
-			}
-			return total, scanErr
+		scanned, err := scanPlan(ctx, j.dir, j.sources, j.destDir, src, dst)
+		if err != nil {
+			return err
 		}
-		for _, p := range plan.problems {
-			total.Problems = append(total.Problems, p)
-		}
+		plan = scanned
+		total.Problems = append(total.Problems, plan.problems...)
 		if len(plan.conflicts) > 0 {
 			j.setPhase("awaiting-conflicts", "")
 			choices, ok := map[int]ConflictChoice(nil), true
@@ -111,40 +171,31 @@ func (j *Job) Run(ctx context.Context) (Summary, error) {
 				choices, ok = j.resolve(plan.conflicts)
 			}
 			if !ok {
-				j.cleanupCurrent(ctx)
-				return total, errors.New("file transfer cancelled")
+				j.cleanupCurrent()
+				return fmt.Errorf("file transfer cancelled: %w", context.Canceled)
 			}
 			plan.resolve(choices)
 		}
 		j.mu.Lock()
-		j.activeRemote = &Remote{Conn: conn}
+		j.plan = plan
+		j.progress.FilesTotal = len(plan.items)
+		j.progress.BytesTotal = 0
+		for _, i := range plan.items {
+			if i.choice != Skip {
+				j.progress.BytesTotal += i.info.Size
+			}
+		}
+		p := j.progress
 		j.mu.Unlock()
-		j.setCounts(plan)
-		err = j.execute(ctx, conn, &plan, &total)
-		if err == nil {
-			j.mu.Lock()
-			j.activeRemote = nil
-			j.mu.Unlock()
-			return total, nil
-		}
-		if ctx.Err() != nil {
-			j.cleanupCurrent(ctx)
-			return total, ctx.Err()
-		}
-		if !errors.Is(err, ErrConnectionLost) || IsRejected(err) {
-			return total, err
-		}
-		if first {
-			return total, err
-		}
-		var ok bool
-		var recErr error
-		conn, ok, recErr = j.reconnect(ctx, conn, true)
-		if !ok {
-			return total, recErr
-		}
-		first = false
+		j.emit(p, true)
 	}
+	return j.execute(ctx, conn, plan, total)
+}
+
+func (j *Job) setConn(c *Conn) {
+	j.mu.Lock()
+	j.conn = c
+	j.mu.Unlock()
 }
 
 func (j *Job) sides(conn *Conn) (Side, Side) {
@@ -156,9 +207,12 @@ func (j *Job) sides(conn *Conn) (Side, Side) {
 	return remote, local
 }
 
-func checkDestination(ctx context.Context, dir Direction, name string, dst Side) error {
+func checkDestination(ctx context.Context, name string, dst Side) error {
 	i, err := dst.Info(ctx, name)
 	if err != nil {
+		if errors.Is(err, ErrConnectionLost) {
+			return err
+		}
 		return fmt.Errorf("destination directory: %w", err)
 	}
 	if !i.IsDir() {
@@ -167,63 +221,44 @@ func checkDestination(ctx context.Context, dir Direction, name string, dst Side)
 	return nil
 }
 
-func (j *Job) reconnect(ctx context.Context, old *Conn, progress bool) (*Conn, bool, error) {
+func (j *Job) reconnect(ctx context.Context, old *Conn) (*Conn, error) {
 	_ = old.Close()
-	start := time.Now()
 	delays := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second}
-	attempts := 0
-	lastMoved := j.progress.BytesMoved
-	for time.Since(start) < 5*time.Minute && attempts < 30 {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
-		}
-		d := delays[attempts%len(delays)]
+	deadline := time.Now().Add(reconnectSpan)
+	for attempt := 0; ; attempt++ {
+		d := delays[min(attempt, len(delays)-1)]
 		timer := time.NewTimer(d)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, false, ctx.Err()
+			return nil, ctx.Err()
 		case <-timer.C:
 		}
-		attempts++
 		j.setPhase("reconnecting", "")
 		c, err := j.connect(ctx)
 		if err == nil {
-			if progress && j.progress.BytesMoved == lastMoved {
-				if attempts >= 5 {
-					return nil, false, errors.New("file transfer stopped after five reconnects without progress")
-				}
-			}
-			return c, true, nil
+			return c, nil
 		}
 		if IsRejected(err) {
-			return nil, false, err
+			return nil, err
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("file transfer could not reconnect within five minutes: %w", err)
 		}
 	}
-	return nil, false, errors.New("file transfer could not reconnect within five minutes")
 }
 
 func (j *Job) setPhase(phase, name string) {
 	j.mu.Lock()
 	j.progress.Phase = phase
-	j.progress.CurrentName = name
-	p := j.progress
-	j.mu.Unlock()
-	j.emit(p, true)
-}
-func (j *Job) setCounts(plan transferPlan) {
-	j.mu.Lock()
-	j.progress.FilesTotal = len(plan.items)
-	j.progress.BytesTotal = 0
-	for _, i := range plan.items {
-		if i.choice != Skip {
-			j.progress.BytesTotal += i.info.Size
-		}
+	if name != "" {
+		j.progress.CurrentName = name
 	}
 	p := j.progress
 	j.mu.Unlock()
 	j.emit(p, true)
 }
+
 func (j *Job) emit(p Progress, force bool) {
 	if j.onProgress == nil {
 		return
@@ -237,11 +272,24 @@ func (j *Job) emit(p Progress, force bool) {
 	j.mu.Unlock()
 	j.onProgress(p)
 }
-func (j *Job) progressAdd(done, moved uint64, name string) {
+
+// progressMoved records bytes actually written and the item's done count.
+func (j *Job) progressMoved(item *transferItem, doneBytes, moved uint64) {
 	j.mu.Lock()
-	j.progress.BytesDone = done
+	if doneBytes > item.doneBytes {
+		item.doneBytes = doneBytes
+	}
 	j.progress.BytesMoved += moved
-	j.progress.CurrentName = name
+	if j.plan != nil {
+		var done uint64
+		for i := range j.plan.items {
+			if j.plan.items[i].choice != Skip {
+				done += j.plan.items[i].doneBytes
+			}
+		}
+		j.progress.BytesDone = done
+	}
+	j.progress.CurrentName = item.name
 	p := j.progress
 	j.mu.Unlock()
 	j.emit(p, false)
@@ -250,108 +298,210 @@ func (j *Job) progressAdd(done, moved uint64, name string) {
 func (j *Job) execute(ctx context.Context, conn *Conn, plan *transferPlan, total *Summary) error {
 	j.setPhase("copying", "")
 	_, dst := j.sides(conn)
-	for _, folder := range plan.folders {
-		if folder.choice == Skip {
-			total.Skipped++
+	if err := j.ensureFolders(ctx, plan, dst, total); err != nil {
+		return err
+	}
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxParallel)
+	var errMu sync.Mutex
+	var lostErr error
+	for i := range plan.items {
+		item := &plan.items[i]
+		if item.done {
 			continue
 		}
-		if err := ensureFolder(ctx, j.dir, folder.dest, folder.info.Mode, dst); err != nil {
-			if errors.Is(err, ErrConnectionLost) {
-				return err
-			}
-			total.Problems = append(total.Problems, Problem{Name: folder.name, Reason: err.Error()})
-		}
-	}
-	done := uint64(0)
-	for _, item := range plan.items {
 		if item.choice == Skip {
+			item.done = true
 			total.Skipped++
+			j.fileFinished()
 			continue
 		}
-		j.setPhase("copying", item.name)
-		n, err := j.copyOne(ctx, conn, item, done)
-		if err != nil {
-			if errors.Is(err, ErrConnectionLost) {
-				return err
+		wg.Add(1)
+		go func(item *transferItem) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
 			}
-			total.Problems = append(total.Problems, Problem{Name: item.name, Reason: err.Error()})
-			continue
-		}
-		done += n
-		j.mu.Lock()
-		j.progress.FilesDone++
-		p := j.progress
-		j.mu.Unlock()
-		j.emit(p, true)
-		total.Copied++
+			err := j.copyOne(ctx, conn, item)
+			switch {
+			case err == nil:
+				item.done = true
+				errMu.Lock()
+				total.Copied++
+				errMu.Unlock()
+				j.fileFinished()
+			case errors.Is(err, ErrConnectionLost):
+				errMu.Lock()
+				if lostErr == nil {
+					lostErr = err
+				}
+				errMu.Unlock()
+			case ctx.Err() != nil:
+				// Cancelled mid-file; Run cleans up partials.
+			default:
+				item.done = true
+				errMu.Lock()
+				total.Problems = append(total.Problems, Problem{Name: item.name, Reason: err.Error()})
+				errMu.Unlock()
+				j.fileFinished()
+			}
+		}(item)
 	}
-	for _, folder := range plan.folders {
-		if folder.choice == Skip {
+	wg.Wait()
+	if lostErr != nil {
+		return lostErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Folder attributes last, so creating children does not dirty the
+	// modification times. Only folders this job created are stamped;
+	// merged existing folders keep theirs. Failures are not fatal: the
+	// contents are already complete.
+	for i := range plan.folders {
+		folder := &plan.folders[i]
+		if folder.choice == Skip || folder.existing != nil {
 			continue
 		}
-		if err := dst.SetInfo(ctx, folder.dest, fileModeFor(folder.info, true), folder.info.ModTime); err != nil {
-			if errors.Is(err, ErrConnectionLost) {
-				return err
-			}
-			total.Problems = append(total.Problems, Problem{Name: folder.name, Reason: err.Error()})
-		}
+		_ = dst.SetInfo(ctx, folder.dest, fileModeFor(folder.info, true), folder.info.ModTime)
 	}
 	return nil
 }
 
-func ensureFolder(ctx context.Context, dir Direction, name string, mode os.FileMode, sidesv Side) error {
-	if name == "." || name == "/" || name == "" {
-		return nil
+func (j *Job) fileFinished() {
+	j.mu.Lock()
+	j.progress.FilesDone++
+	p := j.progress
+	j.mu.Unlock()
+	j.emit(p, true)
+}
+
+// ensureFolders creates destination folders depth by depth, in parallel
+// within a depth, so parents exist before children are attempted.
+func (j *Job) ensureFolders(ctx context.Context, plan *transferPlan, dst Side, total *Summary) error {
+	folders := make([]*transferItem, 0, len(plan.folders))
+	for i := range plan.folders {
+		folders = append(folders, &plan.folders[i])
 	}
-	if i, err := sidesv.Info(ctx, name); err == nil {
+	sort.SliceStable(folders, func(a, b int) bool {
+		return strings.Count(folders[a].dest, "/") < strings.Count(folders[b].dest, "/")
+	})
+	for start := 0; start < len(folders); {
+		depth := strings.Count(folders[start].dest, "/")
+		end := start
+		for end < len(folders) && strings.Count(folders[end].dest, "/") == depth {
+			end++
+		}
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 16)
+		var errMu sync.Mutex
+		var lostErr error
+		for _, folder := range folders[start:end] {
+			if folder.done || folder.choice == Skip {
+				continue
+			}
+			wg.Add(1)
+			go func(folder *transferItem) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				err := ensureFolder(ctx, folder, dst)
+				switch {
+				case err == nil:
+					folder.done = true
+				case errors.Is(err, ErrConnectionLost):
+					errMu.Lock()
+					if lostErr == nil {
+						lostErr = err
+					}
+					errMu.Unlock()
+				case ctx.Err() != nil:
+				default:
+					folder.done = true
+					errMu.Lock()
+					total.Problems = append(total.Problems, Problem{Name: folder.name, Reason: err.Error()})
+					errMu.Unlock()
+				}
+			}(folder)
+		}
+		wg.Wait()
+		if lostErr != nil {
+			return lostErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start = end
+	}
+	return nil
+}
+
+func ensureFolder(ctx context.Context, folder *transferItem, dst Side) error {
+	if folder.existing != nil {
+		return nil // merged into the folder that was already there
+	}
+	if i, err := dst.Info(ctx, folder.dest); err == nil {
 		if i.IsDir() {
+			folder.existing = &i
 			return nil
 		}
 		return errors.New("destination path is a file")
 	} else if errors.Is(err, ErrConnectionLost) {
 		return err
 	}
-	parent := filepath.Dir(name)
-	if parent != name {
-		if err := ensureFolder(ctx, dir, parent, mode, sidesv); err != nil {
-			return err
+	err := dst.Mkdir(ctx, folder.dest, fileModeFor(folder.info, true))
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "exist") {
+		if i, ierr := dst.Info(ctx, folder.dest); ierr == nil && i.IsDir() {
+			folder.existing = &i
+			return nil
 		}
 	}
-	err := sidesv.Mkdir(ctx, name, fileModeFor(Info{Mode: mode}, true))
-	if err != nil && !isNotExist(err) && !stringsContains(err.Error(), "exists") {
-		return err
-	}
-	return nil
-}
-func stringsContains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
+	return err
 }
 
-func (j *Job) copyOne(ctx context.Context, conn *Conn, item transferItem, priorDone uint64) (uint64, error) {
+// copyOne copies one file through its partial. A lost connection keeps the
+// partial for resume; any other failure removes it.
+func (j *Job) copyOne(ctx context.Context, conn *Conn, item *transferItem) error {
 	src, dst := j.sides(conn)
 	destDir := filepath.Dir(item.dest)
 	partial := pathJoin(j.dir, destDir, partialName(j.dir, j.serverName, item.source, item.info))
-	remotePartial := j.dir == Upload
-	j.trackPartial(partial, remotePartial)
+	j.trackPartial(partial, j.dir == Upload)
+
 	finalName := item.dest
-	if final, err := dst.Info(ctx, item.dest); err == nil {
-		if final.Size == item.info.Size && !final.ModTime.IsZero() && !item.info.ModTime.IsZero() && final.ModTime.Unix() == item.info.ModTime.Unix() {
-			_ = dst.Remove(ctx, partial)
-			j.progressAdd(priorDone+item.info.Size, 0, item.name)
-			j.untrackPartial(partial)
-			return item.info.Size, nil
-		}
-		if item.choice == Replace && final.IsSymlink() {
-			if target, realErr := dst.RealPath(ctx, item.dest); realErr == nil {
+	finalMode := fileModeFor(item.info, false)
+	if item.choice == Replace && item.existing != nil {
+		// A replaced file keeps the permissions it already had.
+		finalMode = item.existing.Mode.Perm()
+		if item.existing.IsSymlink() {
+			// Replace the link's target and keep the link itself.
+			if target, err := dst.RealPath(ctx, item.dest); err == nil {
 				finalName = target
 			}
 		}
 	}
+
+	if item.renamed {
+		// A previous attempt renamed the partial and then the
+		// connection dropped before confirmation. If the destination
+		// already matches the source, the file is complete.
+		if final, err := dst.Info(ctx, finalName); err == nil &&
+			final.Size == item.info.Size && final.ModTime.Unix() == item.info.ModTime.Unix() {
+			_ = dst.Remove(ctx, partial)
+			j.untrackPartial(partial)
+			j.progressMoved(item, item.info.Size, 0)
+			return nil
+		}
+	}
+
 	partSize := uint64(0)
 	if pi, err := dst.Info(ctx, partial); err == nil {
 		if !pi.IsRegular() || pi.Size > item.info.Size {
@@ -359,101 +509,186 @@ func (j *Job) copyOne(ctx context.Context, conn *Conn, item transferItem, priorD
 		} else {
 			partSize = pi.Size
 		}
+	} else if errors.Is(err, ErrConnectionLost) {
+		return err
 	}
+
 	offset := uint64(0)
 	resume := false
-	if partSize > 2*1024*1024 {
-		offset = partSize - 2*1024*1024
+	if partSize > resumeWindow {
+		// Continue inside the file, repeating the last window in case
+		// its tail never reached the disk.
+		offset = partSize - resumeWindow
 		resume = true
 	} else if partSize > 0 {
 		_ = dst.Remove(ctx, partial)
 		partSize = 0
 	}
+
 	r, err := src.OpenRead(ctx, item.source)
 	if err != nil {
-		return 0, err
+		return j.failCopy(ctx, dst, partial, err)
 	}
 	defer r.Close()
-	w, err := dst.OpenWrite(ctx, partial, resume, fileModeFor(item.info, false))
+	w, err := dst.OpenWrite(ctx, partial, resume, finalMode)
+	if err != nil && resume && !errors.Is(err, ErrConnectionLost) {
+		// The partial vanished between sizing and opening; start over.
+		offset, resume = 0, false
+		w, err = dst.OpenWrite(ctx, partial, false, finalMode)
+	}
 	if err != nil {
-		if resume {
-			_ = dst.Remove(ctx, partial)
-			offset = 0
-			w, err = dst.OpenWrite(ctx, partial, false, fileModeFor(item.info, false))
-		}
-		if err != nil {
-			return 0, err
-		}
+		return j.failCopy(ctx, dst, partial, err)
 	}
-	startDone := offset
-	if partSize > 0 {
-		j.progressAdd(priorDone+partSize, 0, item.name)
+	j.progressMoved(item, offset, 0)
+
+	if err := j.copyBytes(ctx, item, r, w, offset); err != nil {
+		_ = w.Close()
+		return j.failCopy(ctx, dst, partial, err)
 	}
-	buf := make([]byte, 32*1024)
-	pos := offset
-	for pos < item.info.Size || item.info.Size == 0 {
+	// Attributes are best-effort: the contents are complete either way.
+	_ = w.SetInfo(finalMode, item.info.ModTime)
+	if err := w.Close(); err != nil && errors.Is(err, ErrConnectionLost) {
+		return err
+	}
+	if err := dst.Move(ctx, partial, finalName, item.choice == Replace); err != nil {
+		if errors.Is(err, ErrConnectionLost) {
+			item.renamed = true
+			return err
+		}
+		return j.failCopy(ctx, dst, partial, err)
+	}
+	item.renamed = true
+	_ = dst.SetInfo(ctx, finalName, finalMode, item.info.ModTime)
+	j.untrackPartial(partial)
+	j.progressMoved(item, item.info.Size, 0)
+	return nil
+}
+
+// failCopy removes the partial for a definitive failure and keeps it when
+// the connection dropped or the user cancelled (Run removes those).
+func (j *Job) failCopy(ctx context.Context, dst Side, partial string, err error) error {
+	if errors.Is(err, ErrConnectionLost) || ctx.Err() != nil {
+		return err
+	}
+	_ = dst.Remove(context.Background(), partial)
+	j.untrackPartial(partial)
+	return err
+}
+
+// copyBytes moves the file contents with up to maxInFlight chunks in
+// flight. Offset-addressed reads and writes make chunk order irrelevant.
+func (j *Job) copyBytes(ctx context.Context, item *transferItem, r ReadAtCloser, w WriteAtCloser, offset uint64) error {
+	if item.info.Size == 0 {
+		return j.copyUnsized(ctx, item, r, w)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var written atomic.Uint64
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxInFlight)
+	var errMu sync.Mutex
+	var firstErr error
+	fail := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancel()
+	}
+	for pos := offset; pos < item.info.Size; pos += chunkSize {
+		if ctx.Err() != nil {
+			break
+		}
+		want := min(uint64(chunkSize), item.info.Size-pos)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(pos, want uint64) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			buf := make([]byte, want)
+			if err := readFullAt(r, buf, int64(pos)); err != nil {
+				fail(err)
+				return
+			}
+			if _, err := w.WriteAt(buf, int64(pos)); err != nil {
+				fail(err)
+				return
+			}
+			done := written.Add(want)
+			j.progressMoved(item, offset+done, want)
+		}(pos, want)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
+// copyUnsized copies a file whose size reads as zero but which may still
+// produce bytes (for example /proc entries), until EOF.
+func (j *Job) copyUnsized(ctx context.Context, item *transferItem, r ReadAtCloser, w WriteAtCloser) error {
+	buf := make([]byte, chunkSize)
+	var pos uint64
+	for {
 		if err := ctx.Err(); err != nil {
-			_ = w.Close()
-			return 0, err
+			return err
 		}
-		want := len(buf)
-		if item.info.Size > 0 && item.info.Size-pos < uint64(want) {
-			want = int(item.info.Size - pos)
-		}
-		n, re := r.ReadAt(buf[:want], int64(pos))
+		n, re := r.ReadAt(buf, int64(pos))
 		if n > 0 {
-			if _, we := w.WriteAt(buf[:n], int64(pos)); we != nil {
-				_ = w.Close()
-				return 0, we
+			if _, err := w.WriteAt(buf[:n], int64(pos)); err != nil {
+				return err
 			}
 			pos += uint64(n)
-			j.progressAdd(priorDone+partSize+pos-startDone, uint64(n), item.name)
+			j.progressMoved(item, pos, uint64(n))
 		}
 		if re != nil {
 			if re == io.EOF {
-				if item.info.Size == 0 {
-					break
-				}
-				if pos >= item.info.Size {
-					break
-				}
-				_ = w.Close()
-				return 0, io.ErrUnexpectedEOF
+				return nil
 			}
-			_ = w.Close()
-			return 0, re
+			return re
 		}
 		if n == 0 {
-			break
+			return io.ErrUnexpectedEOF
 		}
 	}
-	if err := w.SetInfo(fileModeFor(item.info, false), item.info.ModTime); err != nil {
-		_ = w.Close()
-		return 0, err
+}
+
+// readFullAt fills buf from offset pos. A short DATA reply is normal in
+// SFTP; only EOF before the buffer is full means the file shrank.
+func readFullAt(r io.ReaderAt, buf []byte, pos int64) error {
+	got := 0
+	for got < len(buf) {
+		n, err := r.ReadAt(buf[got:], pos+int64(got))
+		got += n
+		if err != nil {
+			if err == io.EOF && got == len(buf) {
+				return nil
+			}
+			if err == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
 	}
-	if err := w.Close(); err != nil {
-		return 0, err
-	}
-	if err := dst.Move(ctx, partial, finalName, item.choice == Replace); err != nil {
-		return 0, err
-	}
-	if err := dst.SetInfo(ctx, item.dest, fileModeFor(item.info, false), item.info.ModTime); err != nil {
-		return 0, err
-	}
-	j.untrackPartial(partial)
-	return item.info.Size, nil
+	return nil
 }
 
 func (j *Job) trackPartial(path string, remote bool) {
 	j.mu.Lock()
+	defer j.mu.Unlock()
 	for _, p := range j.partials {
 		if p.path == path {
 			return
 		}
 	}
 	j.partials = append(j.partials, partialRef{path: path, remote: remote})
-	j.mu.Unlock()
 }
+
 func (j *Job) untrackPartial(path string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -464,16 +699,24 @@ func (j *Job) untrackPartial(path string) {
 		}
 	}
 }
-func (j *Job) cleanupCurrent(ctx context.Context) {
-	j.mu.Lock()
-	r := j.activeRemote
-	j.mu.Unlock()
-	if ctx.Err() != nil {
-		ctx = context.Background()
+
+// cleanupCurrent removes this job's partials after a cancel. Upload
+// partials live on the server and the transfer connection is already
+// closed to unblock requests, so removal uses a fresh connection.
+func (j *Job) cleanupCurrent() {
+	if j.dir != Upload {
+		j.RemovePartials(context.Background(), nil)
+		return
 	}
-	if j.dir == Upload {
-		j.RemovePartials(ctx, r)
-	} else {
-		j.RemovePartials(ctx, nil)
+	if !j.HasPartials() {
+		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := j.connect(ctx)
+	if err != nil {
+		return // partial stays; a later run resumes or replaces it
+	}
+	defer conn.Close()
+	j.RemovePartials(ctx, &Remote{Conn: conn})
 }

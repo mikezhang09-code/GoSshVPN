@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -86,8 +85,12 @@ func localInfo(name, stored string) (Info, error) {
 			i.ModTime = resolved.ModTime()
 		} else if statErr == nil && resolved.IsDir() {
 			i.Mode = os.ModeDir | os.ModeSymlink
-		} else if statErr != nil {
+			i.ModTime = resolved.ModTime()
+		} else {
+			// Broken link (or a link to a device/pipe): clear the target
+			// so the scanner records it as a problem instead of a file.
 			i.Mode = os.ModeSymlink
+			i.LinkTarget = ""
 		}
 	}
 	return i, nil
@@ -122,9 +125,16 @@ func (Local) Move(ctx context.Context, oldName, newName string, replace bool) er
 		return err
 	}
 	if replace {
-		_ = os.Remove(newName)
+		// POSIX rename replaces the destination atomically: readers see
+		// the old file or the complete new one, never an absent name.
+		return os.Rename(oldName, newName)
 	}
-	return os.Rename(oldName, newName)
+	// No-replace: hard-link claims the name atomically and fails if it
+	// was taken after the scan; then drop the partial name.
+	if err := os.Link(oldName, newName); err != nil {
+		return err
+	}
+	return os.Remove(oldName)
 }
 func (Local) OpenRead(ctx context.Context, name string) (ReadAtCloser, error) {
 	if err := ctx.Err(); err != nil {
@@ -136,9 +146,12 @@ func (Local) OpenWrite(ctx context.Context, name string, resume bool, mode os.Fi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	flags := os.O_WRONLY | os.O_CREATE
+	// Fresh partial: create exclusively. Resume: the partial must still
+	// exist — creating a new empty file at a resume offset would leave
+	// a zero-filled hole that looks complete. Mirrors the SFTP flags.
+	flags := os.O_WRONLY
 	if !resume {
-		flags |= os.O_EXCL
+		flags |= os.O_CREATE | os.O_EXCL
 	}
 	f, err := os.OpenFile(name, flags, 0600)
 	if err != nil {
@@ -239,14 +252,15 @@ func rawBase(path string) string {
 	}
 	return b
 }
-func pathJoin(side Direction, dir, name string) string {
-	if side == Upload {
-		return filepath.Join(dir, name)
+
+// pathJoin joins a destination directory and one entry name. Upload
+// destinations are remote (slash paths, no cleaning); download
+// destinations are local.
+func pathJoin(dir Direction, destDir, name string) string {
+	if dir == Download {
+		return filepath.Join(destDir, name)
 	}
-	if dir == "/" {
-		return "/" + name
-	}
-	return strings.TrimRight(dir, "/") + "/" + name
+	return joinRemote(destDir, name)
 }
 
 var _ Side = Local{}

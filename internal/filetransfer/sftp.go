@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,9 +110,11 @@ type sftpPacket struct {
 	data []byte
 }
 
-// Reply is a pipelined SFTP reply. It is intentionally small and useful for
-// tests as well as the file copier.
+// Reply is a pipelined SFTP reply. Packet is the reply body after the
+// packet type: request ID (4 bytes) followed by the type-specific payload.
+// Typ is the SFTP packet type (HANDLE, DATA, NAME, ATTRS, STATUS...).
 type Reply struct {
+	Typ    byte
 	Packet []byte
 	Err    error
 }
@@ -178,11 +180,17 @@ func (c *Conn) HasExtension(name string) bool {
 }
 
 func (c *Conn) Close() error {
+	return c.shutdown(ErrConnectionLost)
+}
+
+// shutdown marks the connection dead exactly once: future sends fail fast
+// instead of registering a request nobody will answer.
+func (c *Conn) shutdown(pendingErr error) error {
 	var err error
 	c.closeOnce.Do(func() {
 		close(c.done)
 		err = c.rwc.Close()
-		c.failPending(ErrConnectionLost)
+		c.failPending(pendingErr)
 	})
 	return err
 }
@@ -194,20 +202,19 @@ func (c *Conn) readLoop() {
 			if !errors.Is(err, os.ErrClosed) {
 				c.readErr.Store(err)
 			}
-			c.failPending(fmt.Errorf("%w: %v", ErrConnectionLost, err))
+			_ = c.shutdown(fmt.Errorf("%w: %v", ErrConnectionLost, err))
 			return
 		}
-		if p.typ == sshFilexferStatus && len(p.data) >= 4 {
-			id := binary.BigEndian.Uint32(p.data[:4])
-			c.deliver(id, Reply{Packet: p.data, Err: decodeStatus(p.data[4:])})
-			continue
-		}
 		if len(p.data) < 4 {
-			c.failPending(errors.New("SFTP protocol error: reply without request ID"))
+			_ = c.shutdown(fmt.Errorf("%w: SFTP protocol error: reply without request ID", ErrConnectionLost))
 			return
 		}
 		id := binary.BigEndian.Uint32(p.data[:4])
-		c.deliver(id, Reply{Packet: p.data})
+		reply := Reply{Typ: p.typ, Packet: p.data}
+		if p.typ == sshFilexferStatus {
+			reply.Err = decodeStatus(p.data[4:])
+		}
+		c.deliver(id, reply)
 	}
 }
 
@@ -326,7 +333,7 @@ func (c *Conn) handle(reply Reply) (string, error) {
 	if reply.Err != nil {
 		return "", reply.Err
 	}
-	if len(reply.Packet) == 0 || reply.Packet[0] != sshFilexferHandle {
+	if reply.Typ != sshFilexferHandle {
 		return "", errors.New("SFTP protocol error: expected HANDLE")
 	}
 	r := newDecoder(reply.Packet[4:])
@@ -350,7 +357,9 @@ func (c *Conn) OpenRead(name string) (*RemoteFile, error) {
 
 // OpenWrite opens a remote file. New partials use EXCL and 0600; a resume
 // uses WRITE only and therefore retains the partial's existing length.
-func (c *Conn) OpenWrite(name string, resume bool, mode os.FileMode) (*RemoteFile, error) {
+// The mode argument is the final file mode; the partial itself is always
+// created 0600 and only widened by SetInfo just before the rename.
+func (c *Conn) OpenWrite(name string, resume bool, _ os.FileMode) (*RemoteFile, error) {
 	flags := uint32(sshFXFWrite)
 	if !resume {
 		flags |= sshFXFCreat | sshFXFExcl
@@ -361,8 +370,6 @@ func (c *Conn) OpenWrite(name string, resume bool, mode os.FileMode) (*RemoteFil
 	if err != nil {
 		return nil, err
 	}
-	// The OPEN packet ends with attrs. A server accepts an empty attrs set;
-	// send mode in a separate FSETSTAT so the partial is always 0600.
 	h, err := c.handle(r)
 	if err != nil {
 		return nil, err
@@ -374,7 +381,6 @@ func (c *Conn) OpenWrite(name string, resume bool, mode os.FileMode) (*RemoteFil
 			return nil, err
 		}
 	}
-	_ = mode
 	return f, nil
 }
 
@@ -401,7 +407,7 @@ func (f *RemoteFile) ReadAt(p []byte, off int64) (int, error) {
 		}
 		return 0, err
 	}
-	if len(r.Packet) == 0 || r.Packet[0] != sshFilexferData {
+	if r.Typ != sshFilexferData {
 		return 0, errors.New("SFTP protocol error: expected DATA")
 	}
 	d := newDecoder(r.Packet[4:])
@@ -451,7 +457,7 @@ func (c *Conn) stat(name string, lstat bool) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
-	if len(r.Packet) == 0 || r.Packet[0] != sshFilexferAttrs {
+	if r.Typ != sshFilexferAttrs {
 		return Info{}, errors.New("SFTP protocol error: expected ATTRS")
 	}
 	info, err := decodeAttrs(r.Packet[4:])
@@ -490,7 +496,7 @@ func (c *Conn) List(name string) ([]Info, error) {
 			}
 			return nil, err
 		}
-		if len(r.Packet) == 0 || r.Packet[0] != sshFilexferName {
+		if r.Typ != sshFilexferName {
 			return nil, errors.New("SFTP protocol error: expected NAME")
 		}
 		d := newDecoder(r.Packet[4:])
@@ -508,6 +514,12 @@ func (c *Conn) List(name string) ([]Info, error) {
 			info, err := decodeAttrs(attrsData)
 			if err != nil {
 				return nil, err
+			}
+			if !isSafeName(fn) {
+				// sftp-server returns "." and ".."; a name with a slash
+				// would escape the folder being listed. Neither is a
+				// real entry to copy or browse.
+				continue
 			}
 			info.Name = fn
 			info.Path = joinRemote(name, fn)
@@ -529,7 +541,7 @@ func (c *Conn) RealPath(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(r.Packet) == 0 || r.Packet[0] != sshFilexferName {
+	if r.Typ != sshFilexferName {
 		return "", errors.New("SFTP protocol error: expected REALPATH NAME")
 	}
 	d := newDecoder(r.Packet[4:])
@@ -570,11 +582,20 @@ func (c *Conn) SetInfo(name string, mode os.FileMode, modTime time.Time) error {
 	return err
 }
 
+// joinRemote appends one name to a remote directory without cleaning:
+// path.Join would resolve ".." and duplicate slashes lexically, changing
+// which file the server opens when a component is a symlink.
 func joinRemote(dir, name string) string {
 	if dir == "/" {
 		return "/" + name
 	}
-	return path.Join(dir, name)
+	return strings.TrimRight(dir, "/") + "/" + name
+}
+
+// isSafeName reports whether a listing entry is a plain name inside the
+// listed folder, not "." / ".." or a path escaping it.
+func isSafeName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.Contains(name, "/")
 }
 
 func modeToPerm(mode os.FileMode) uint32 {
@@ -673,6 +694,8 @@ func fileModeFromPerm(p uint32) os.FileMode {
 		mode |= os.ModeNamedPipe
 	case 0020000, 0060000:
 		mode |= os.ModeDevice
+	case 0140000:
+		mode |= os.ModeSocket
 	case 0100000:
 		mode |= 0
 	}
@@ -769,6 +792,3 @@ func u32(v uint32) []byte      { var b [4]byte; binary.BigEndian.PutUint32(b[:],
 func u64(v uint64) []byte      { var b [8]byte; binary.BigEndian.PutUint64(b[:], v); return b[:] }
 func str(s string) []byte      { return append(u32(uint32(len(s))), []byte(s)...) }
 func strBytes(b []byte) []byte { return append(u32(uint32(len(b))), b...) }
-
-// Keep bytes imported in builds where a test uses bytes.Buffer as a transport;
-// this also documents that packet assembly never relies on text encoding.

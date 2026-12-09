@@ -5,14 +5,29 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
-## 2026-12-08 — Plan C2 file transfer
+## 2026-12-09 — Plan C2 file transfer (0.8.0-files)
 
 - Added the stdlib-only `internal/filetransfer` SFTP v3 client and transfer
   job, with scan-before-write conflicts, skip as the default, `.sshvpn-*.part`
   resume files, reconnect handling, and the `sshvpn put` / `sshvpn get` CLI.
+  Profile-to-ssh argument construction moved to `internal/sshargs`, shared by
+  `sshvpn ssh` and the SFTP launch.
 - The transfer opens its own hardened `ssh -s ... sftp` process and does not
   use or modify the tunnel pool, TUN, kill switch, or daemon session logic.
-- Version bumped to `0.8.0-files`; C3 GUI work remains intentionally deferred.
+- First patch (Croli Sol) never transferred a byte: reply packet type checks
+  read the request-ID byte instead of the type, and only unit tests existed.
+  Review fixes: correct packet typing, "." / ".." listing filter, pipelined
+  chunks (2 MiB in flight, 6 files at once), plan and outcomes kept across
+  reconnects (five fruitless reconnects stop), replaced files keep their
+  permissions, atomic local rename, ssh stderr drained and awaited before
+  classifying a rejected login, cancel unblocks in-flight requests and
+  removes partials.
+- Verified against a real sftp-server (round trip, conflicts, symlinks,
+  connection cut mid-file with resume, rejected login not retried, cancel)
+  and live tokyo-dev <-> Seoul: 201 files / 50.9 MiB up and down with
+  matching checksums, ssh killed at 36 MiB of 200 MiB resumed to an identical
+  file, Ctrl+C left no partial or final file, transfer works with the VPN
+  disconnected. C3 GUI dual-pane remains deferred.
 
 Conventions: a commit hash pins the code a claim is about.
 "Live-verified" means observed on a real box (tokyo-dev
