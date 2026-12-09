@@ -21,7 +21,12 @@ import (
 const defaultFilePhase = "idle"
 
 type fileManager struct {
-	mu sync.Mutex
+	// mu guards transfer state and is only held for short critical
+	// sections. browseMu serializes the browsing connection and is
+	// held across network round trips, so browsing a slow VPS never
+	// blocks transfer status, conflict answers, or cancel.
+	mu       sync.Mutex
+	browseMu sync.Mutex
 
 	store *profiles.Store
 
@@ -95,6 +100,7 @@ type fileInfoJSON struct {
 	Size          uint64 `json:"size"`
 	Mode          uint64 `json:"mode"`
 	Type          string `json:"type"`
+	IsDir         bool   `json:"is_dir"`
 	ModTime       string `json:"mod_time"`
 	LinkTarget    string `json:"link_target"`
 	LinkTargetB64 string `json:"link_target_b64"`
@@ -118,6 +124,7 @@ func infoJSON(info filetransfer.Info) fileInfoJSON {
 		Size:          info.Size,
 		Mode:          uint64(info.Mode),
 		Type:          typ,
+		IsDir:         info.IsDir(),
 		ModTime:       info.ModTime.Format(time.RFC3339Nano),
 		LinkTarget:    string(info.LinkTarget),
 		LinkTargetB64: pathB64(info.LinkTarget),
@@ -224,8 +231,8 @@ func (fm *fileManager) browseConnectLocked(ctx context.Context, p profiles.Profi
 }
 
 func (fm *fileManager) remoteList(ctx context.Context, p profiles.Profile, path string) (string, []filetransfer.Info, error) {
-	fm.mu.Lock()
-	defer fm.mu.Unlock()
+	fm.browseMu.Lock()
+	defer fm.browseMu.Unlock()
 	conn, err := fm.browseConnectLocked(ctx, p)
 	if err != nil {
 		return "", nil, err
@@ -404,6 +411,7 @@ func (fm *fileManager) runTransfer(ts *fileTransferState) {
 	ts.running = false
 	ts.cancel = nil
 	ts.answer = nil
+	ts.conflicts = nil
 }
 
 func (fm *fileManager) resolve(ts *fileTransferState, conflicts []filetransfer.Conflict) (map[int]filetransfer.ConflictChoice, bool) {
@@ -435,6 +443,10 @@ func (fm *fileManager) resolve(ts *fileTransferState, conflicts []filetransfer.C
 		}
 		return choices, true
 	case <-ctx.Done():
+		fm.mu.Lock()
+		ts.conflicts = nil
+		ts.answer = nil
+		fm.mu.Unlock()
 		return nil, false
 	}
 }

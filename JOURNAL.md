@@ -12,11 +12,18 @@ the history behind it.
   Linux filenames that are not UTF-8 survive round trips.
 - Added one server-owned background transfer with progress, one global
   conflict decision, cancellation cleanup, reconnect error state, and resume.
-  The existing `internal/filetransfer` core remains the transfer authority;
-  CLI behavior and its semantics are unchanged.
+  The existing `internal/filetransfer` core remains the transfer authority.
 - Added CSRF protection through the existing mutation guard to every file
   mutation endpoint and kept the browsing SFTP connection separate from
   transfer connections.
+- Review found a real C2 bug the first patch tried to fix too expensively:
+  pipelined chunk writes issued out of order can extend a partial past a
+  zero hole that resume (last 2 MiB only) cannot repair. The shipped fix
+  issues SFTP writes in offset order asynchronously (64 in flight, replies
+  awaited outside the ordering lock), keeping partials contiguous without
+  the 60x upload slowdown of waiting for each chunk's ack. Browsing no
+  longer blocks transfer status/cancel, and the panes refresh when a
+  transfer finishes.
 
 ## 2026-12-09 — Plan C2 file transfer (0.8.0-files)
 

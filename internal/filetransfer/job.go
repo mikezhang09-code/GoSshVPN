@@ -628,16 +628,27 @@ func (j *Job) copyBytes(ctx context.Context, item *transferItem, r ReadAtCloser,
 	return ctx.Err()
 }
 
-// orderedWriter keeps offset-addressed writes contiguous on the wire while
-// reads remain pipelined. A partial's length is the resume boundary, so an
-// out-of-order final write could otherwise leave a hole before that boundary
-// and repeating only the last resumeWindow bytes would not repair it.
+// orderedWriter issues offset-addressed writes in offset order while
+// reads remain pipelined. A partial's length is the resume boundary, so
+// an out-of-order write could otherwise extend the file past a hole and
+// repeating only the last resumeWindow bytes would not repair it.
+//
+// Order is enforced at issue time, not completion time: an async writer
+// (SFTP) sends its packet, releases the turn, and waits for the reply
+// outside the lock, so up to maxInFlight writes stay in flight. The
+// server applies requests in arrival order, keeping the partial
+// contiguous. A synchronous writer (local file) writes under the lock;
+// that is a local syscall, not a round trip.
 type orderedWriter struct {
 	w    WriteAtCloser
 	mu   sync.Mutex
 	cond *sync.Cond
 	next uint64
 	err  error
+}
+
+type asyncWriter interface {
+	WriteAtAsync(p []byte, off int64) (<-chan Reply, error)
 }
 
 func newOrderedWriter(w WriteAtCloser, offset uint64) *orderedWriter {
@@ -655,6 +666,24 @@ func (w *orderedWriter) WriteAt(p []byte, off int64) (int, error) {
 		err := w.err
 		w.mu.Unlock()
 		return 0, err
+	}
+	if aw, ok := w.w.(asyncWriter); ok {
+		ch, err := aw.WriteAtAsync(p, off)
+		if err != nil {
+			w.err = err
+			w.cond.Broadcast()
+			w.mu.Unlock()
+			return 0, err
+		}
+		w.next += uint64(len(p))
+		w.cond.Broadcast()
+		w.mu.Unlock()
+		r := <-ch
+		if r.Err != nil {
+			w.Fail(r.Err)
+			return 0, r.Err
+		}
+		return len(p), nil
 	}
 	n, err := w.w.WriteAt(p, off)
 	if err == nil && n != len(p) {

@@ -423,16 +423,33 @@ func (f *RemoteFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (f *RemoteFile) WriteAt(p []byte, off int64) (int, error) {
-	if !f.writable {
-		return 0, errors.New("SFTP handle is not writable")
-	}
-	payload := append(str(f.handle), u64(uint64(off))...)
-	payload = append(payload, strBytes(p)...)
-	_, err := f.conn.request(sshFilexferWrite, payload)
+	ch, err := f.WriteAtAsync(p, off)
 	if err != nil {
 		return 0, err
 	}
-	return len(p), nil
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return 0, r.Err
+		}
+		return len(p), nil
+	case <-f.conn.done:
+		return 0, ErrConnectionLost
+	}
+}
+
+// WriteAtAsync issues one WRITE request and returns its reply channel
+// without waiting for the server. Issuing writes in offset order while
+// many are in flight keeps the partial file contiguous (the server
+// applies requests in arrival order) without paying a round trip per
+// chunk. The caller must eventually receive from the channel.
+func (f *RemoteFile) WriteAtAsync(p []byte, off int64) (<-chan Reply, error) {
+	if !f.writable {
+		return nil, errors.New("SFTP handle is not writable")
+	}
+	payload := append(str(f.handle), u64(uint64(off))...)
+	payload = append(payload, strBytes(p)...)
+	return f.conn.send(sshFilexferWrite, payload)
 }
 
 func (f *RemoteFile) SetInfo(mode os.FileMode, modTime time.Time) error {

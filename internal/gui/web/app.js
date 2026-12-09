@@ -389,9 +389,13 @@
     });
   }
 
+  let fileProfilesSignature = "";
   function renderFileProfiles() {
     const select = $("files-profile-select");
     if (!select) return;
+    const signature = state.vps.map((p) => p.name + "@" + p.host).join("|") + "#" + (state.activeProfile || "");
+    if (signature === fileProfilesSignature && select.options.length) return;
+    fileProfilesSignature = signature;
     const previous = state.files.profile;
     select.innerHTML = state.vps.length
       ? state.vps.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} · ${esc(p.host)}</option>`).join("")
@@ -447,7 +451,7 @@
       });
       row.querySelector(".file-check").addEventListener("change", toggle);
       row.addEventListener("dblclick", () => {
-        if (entry.type === "folder") loadFileListing(side, entry.path_b64);
+        if (entry.type === "folder" || (entry.type === "link" && entry.is_dir)) loadFileListing(side, entry.path_b64);
       });
     });
   }
@@ -526,7 +530,11 @@
     }
     status._polledAt = now;
     state.files.transfer = status;
-    $("file-transfer-card").classList.remove("hidden");
+    if (previous && previous.running && !status.running && state.files.loaded) {
+      loadFileListing("local", state.files.local.pathB64);
+      if (state.files.profile) loadFileListing("remote", state.files.remote.pathB64);
+    }
+    $("file-transfer-card").classList.toggle("hidden", status.phase === "idle" && !status.summary && !status.error);
     const progress = status.progress || {};
     const phaseNames = {
       connecting: "Connecting…", scanning: "Scanning…", "awaiting-conflicts": "Waiting for your choice",
