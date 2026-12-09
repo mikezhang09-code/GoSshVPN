@@ -2,6 +2,7 @@ package filetransfer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,6 +93,9 @@ func scanPlan(ctx context.Context, dir Direction, sources []string, dest string,
 		}
 		info, err := src.Info(ctx, source)
 		if err != nil {
+			if errors.Is(err, ErrConnectionLost) {
+				return p, err // reconnect and rescan; not a per-file problem
+			}
 			p.problems = append(p.problems, Problem{Name: source, Reason: err.Error()})
 			continue
 		}
@@ -172,6 +176,9 @@ func (p *transferPlan) scanNode(ctx context.Context, dir Direction, source, dest
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, ErrConnectionLost) {
+				return err
 			}
 			p.addProblem(name, err.Error())
 			return nil

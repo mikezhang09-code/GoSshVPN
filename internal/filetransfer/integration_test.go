@@ -389,3 +389,35 @@ func (s *shortReader) ReadAt(p []byte, off int64) (int, error) {
 	copy(p, s.data[off:off+int64(n)])
 	return n, nil
 }
+
+func TestScanConnectionCutReconnects(t *testing.T) {
+	serverPath := sftpServerPath(t)
+	remote := t.TempDir()
+	back := t.TempDir()
+	data := writeRandom(t, filepath.Join(remote, "a.txt"), 4096, 5)
+
+	var calls atomic.Int32
+	connect := func(ctx context.Context) (*Conn, error) {
+		if calls.Add(1) == 1 {
+			// Hand back a dead connection: the scan's first remote
+			// request fails as connection-lost and must reconnect
+			// and rescan, not record a per-file problem.
+			conn, err := startSftp(serverPath, func(c *cutTransport) io.ReadWriteCloser { return c })
+			if err != nil {
+				return nil, err
+			}
+			_ = conn.Close()
+			return conn, nil
+		}
+		return startSftp(serverPath, func(c *cutTransport) io.ReadWriteCloser { return c })
+	}
+	job := NewJob(Download, []string{filepath.Join(remote, "a.txt")}, back, "test", connect, nil, nil)
+	summary, err := job.Run(context.Background())
+	if err != nil {
+		t.Fatalf("download with scan cut: %v", err)
+	}
+	if summary.Copied != 1 || len(summary.Problems) != 0 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	assertSameFile(t, filepath.Join(back, "a.txt"), data)
+}
