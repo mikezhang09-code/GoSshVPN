@@ -37,6 +37,7 @@ const (
 	tabVPS tabID = iota
 	tabDashboard
 	tabLogs
+	tabFiles
 )
 
 // App holds the state of the interactive terminal UI.
@@ -55,6 +56,7 @@ type App struct {
 	notice       string
 	noticeIsErr  bool
 	busy         string
+	files        *filesState
 }
 
 // Run launches the interactive terminal UI until the user presses q or Ctrl+C.
@@ -64,6 +66,8 @@ func Run(client *control.Client, store *profiles.Store) error {
 		store:  store,
 		tab:    tabVPS,
 	}
+	app.files = newFilesState(app)
+	defer app.files.close()
 	app.refresh()
 
 	fd := int(os.Stdin.Fd())
@@ -97,6 +101,19 @@ func Run(client *control.Client, store *profiles.Store) error {
 			if !ok {
 				return nil
 			}
+			app.mu.Lock()
+			curTab := app.tab
+			app.mu.Unlock()
+			if curTab == tabFiles && key != "q" && key != "ctrl+c" &&
+				key != "1" && key != "2" && key != "3" && key != "4" {
+				if key == "esc" {
+					app.setTab(tabVPS)
+				} else {
+					app.files.handleKey(key)
+				}
+				app.render()
+				continue
+			}
 			switch key {
 			case "q", "ctrl+c":
 				return nil
@@ -106,10 +123,17 @@ func Run(client *control.Client, store *profiles.Store) error {
 				app.setTab(tabDashboard)
 			case "3":
 				app.setTab(tabLogs)
+			case "4", "f":
+				app.setTab(tabFiles)
+				app.files.open()
 			case "tab":
 				app.mu.Lock()
-				app.tab = (app.tab + 1) % 3
+				app.tab = (app.tab + 1) % 4
+				next := app.tab
 				app.mu.Unlock()
+				if next == tabFiles {
+					app.files.open()
+				}
 			case "up", "k":
 				app.moveCursor(-1)
 			case "down", "j":
@@ -166,14 +190,21 @@ func parseKeys(buf []byte) (keys []string, rest []byte) {
 		case b == 0x1b && len(pending) >= 3 && pending[1] == '[' && pending[2] == 'B':
 			keys = append(keys, "down")
 			pending = pending[3:]
+		case b == 0x1b && len(pending) >= 3 && pending[1] == '[' && pending[2] == 'C':
+			keys = append(keys, "right")
+			pending = pending[3:]
+		case b == 0x1b && len(pending) >= 3 && pending[1] == '[' && pending[2] == 'D':
+			keys = append(keys, "left")
+			pending = pending[3:]
 		case b == 0x1b && len(pending) >= 3:
 			// Unknown escape sequence: drop it.
 			pending = pending[3:]
 		case b == 0x1b && len(pending) >= 2 && pending[1] != '[':
-			// ESC followed by a non-'[' byte: the ESC alone means
-			// nothing here, drop it and reprocess. (ESC+'[' with
+			// ESC followed by a non-'[' byte is a bare Escape key;
+			// emit it and reprocess the next byte. (ESC+'[' with
 			// only 2 bytes so far is an incomplete sequence, not
 			// this case — it is held below.)
+			keys = append(keys, "esc")
 			pending = pending[1:]
 		case b == 0x1b:
 			// Incomplete sequence: wait for more bytes.
@@ -608,10 +639,11 @@ func (a *App) render() {
 	b.WriteString(header + ansiClrEOL + "\n")
 
 	// Tabs
-	b.WriteString(fmt.Sprintf(" %s  %s  %s%s\n",
+	b.WriteString(fmt.Sprintf(" %s  %s  %s  %s%s\n",
 		renderTab("1 VPS Servers", tab == tabVPS),
 		renderTab("2 Dashboard", tab == tabDashboard),
 		renderTab("3 Logs", tab == tabLogs),
+		renderTab("4 Files", tab == tabFiles),
 		ansiClrEOL,
 	))
 	b.WriteString(" " + strings.Repeat("─", cols-2) + ansiClrEOL + "\n")
@@ -624,6 +656,8 @@ func (a *App) render() {
 		renderDashboardTab(&b, st, online)
 	case tabLogs:
 		renderLogsTab(&b, logs, rows-7)
+	case tabFiles:
+		a.files.renderFilesTab(&b, cols, rows)
 	}
 
 	// Notice / feedback line
@@ -642,12 +676,23 @@ func (a *App) render() {
 
 	// Footer keybindings
 	b.WriteString(" " + strings.Repeat("─", cols-2) + ansiClrEOL + "\n")
-	b.WriteString(fmt.Sprintf(" %s[1-3]%s Views  %s[↑/↓]%s Select  %s[Enter]%s Connect  %s[a]%s Add VPS  %s[t]%s Test  %s[d]%s Del  %s[m]%s Mode  %s[x]%s Disconnect  %s[q]%s Quit%s",
-		ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-		ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-		ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-		ansiClrEnd,
-	))
+	if tab == tabFiles {
+		b.WriteString(fmt.Sprintf(" %s[Tab/←→]%s Pane  %s[↑/↓]%s Select  %s[Enter]%s Open/Send  %s[Space]%s Mark  %s[u]%s Upload  %s[g]%s Download  %s[h]%s Up dir  %s[r]%s Refresh  %s[Esc]%s Back  %s[q]%s Quit%s",
+			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
+			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
+			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
+			ansiBold, ansiReset,
+			ansiClrEnd,
+		))
+	} else {
+		b.WriteString(fmt.Sprintf(" %s[1-4]%s Views  %s[↑/↓]%s Select  %s[Enter]%s Connect  %s[a]%s Add VPS  %s[f]%s Files  %s[t]%s Test  %s[d]%s Del  %s[m]%s Mode  %s[x]%s Disconnect  %s[q]%s Quit%s",
+			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
+			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
+			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
+			ansiBold, ansiReset,
+			ansiClrEnd,
+		))
+	}
 
 	_, _ = os.Stdout.WriteString(b.String())
 }

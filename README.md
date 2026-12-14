@@ -104,10 +104,23 @@ download, progress, cancellation, reconnect resume, and one global choice
 for conflicts. The local pane is the filesystem visible to the GUI process;
 the GUI listens on loopback and keeps the existing local trust model.
 
-**TUI keys:** `1/2/3` switch views (VPS Servers / Dashboard /
-Logs), `↑/↓` or `j/k` select, `Enter` connect, `a` add VPS
-(wizard: name → host → port → user → key → mode), `t` test,
-`d` delete, `m` toggle proxy/tun mode, `x` disconnect, `q` quit.
+**TUI keys:** `1/2/3/4` switch views (VPS Servers / Dashboard /
+Logs / Files), `↑/↓` or `j/k` select, `Enter` connect, `a` add VPS
+(wizard: name → host → port → user → key → mode), `f` Files,
+`t` test, `d` delete, `m` toggle proxy/tun mode, `x` disconnect,
+`q` quit.
+
+The TUI **Files** view (`4` or `f`, bound to the selected VPS) is a
+dual-pane browser — this machine on the left, the VPS on the right —
+over the same SFTP engine as `put`/`get` and the web GUI, so it works
+with the VPN disconnected. `Tab`/`←`/`→` switch pane, `↑/↓` select,
+`Enter` opens a directory (on a file: sends it to the other pane),
+`h`/`Backspace` goes to the parent directory, `Space` marks entries
+for multi-select, `u` uploads marked/cursor local entries into the
+remote folder, `g` downloads marked/cursor remote entries into the
+local folder, `r` refreshes, `x` cancels a running transfer, `Esc`
+returns to the VPS view. Progress and conflicts (`s` skip / `r`
+replace / `k` keep both / `c` cancel) are shown under the panes.
 
 **Daemon flags:** `--socket` (default: `/run/sshvpn/control.sock`
 as root, `$XDG_RUNTIME_DIR/sshvpn.sock` otherwise),
