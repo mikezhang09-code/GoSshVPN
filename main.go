@@ -44,7 +44,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.10.0-files-tui"
+const version = "0.10.1-arm64"
 
 func main() {
 	if len(os.Args) < 2 {

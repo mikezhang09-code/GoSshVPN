@@ -314,23 +314,9 @@ const (
 	pollOut = 0x4 // POLLOUT: ready to write
 )
 
-// pollOnce wraps poll(2): it waits up to timeout for events on fds and
-// returns the number of entries with nonzero revents (0 on timeout).
-// Unlike syscall.Select it has no FD_SETSIZE ceiling — Select panics
-// with an index out of range when the fd is >= 1024 (FdSet.Bits is
-// [16]int64), which the old Read could hit if the process had many
-// open fds. The TUN fd is opened early and is normally a low number,
-// so the panic was unlikely in practice, but poll removes the limit
-// entirely. Timeout is truncated to whole milliseconds.
-func pollOnce(fds []pollFd, timeout time.Duration) (int, error) {
-	ms := int(timeout / time.Millisecond)
-	n, _, errno := syscall.Syscall(syscall.SYS_POLL,
-		uintptr(unsafe.Pointer(&fds[0])), uintptr(len(fds)), uintptr(ms))
-	if errno != 0 {
-		return 0, errno
-	}
-	return int(n), nil
-}
+// pollOnce (poll_linux_poll.go / poll_linux_ppoll.go) waits up to a
+// timeout for events on pollFds; arm64/riscv64/loong64 have no poll
+// syscall, so those use ppoll with identical behaviour.
 
 // Read reads one packet from the TUN device, waiting up to readTimeout
 // for data before re-checking for Close. It returns errDeviceClosed
