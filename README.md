@@ -118,10 +118,15 @@ Profiles saved before this setting existed stay VPN profiles.
 
 **TUI keys:** `1/2/3/4` switch views (VPS Servers / Dashboard /
 Logs / Files), `↑/↓` or `j/k` select, `Enter` connect, `a` add VPS
-(wizard: name → host → port → user → key → use as VPN → mode),
-`s` SSH terminal (shell on the selected VPS, back to the TUI on exit),
-`f` Files, `t` test, `d` delete, `m` toggle proxy/tun mode,
-`v` toggle SSH and files only, `x` disconnect, `q` quit.
+(wizard: name → host → port → user → key → use as VPN → mode → pool
+size), `e` edit the selected VPS (the same wizard with every answer
+pre-filled — Enter keeps it; the name is fixed, and fields the wizard
+does not ask about such as notes and the split list are kept),
+`d` delete (asks `y/N` first), `s` SSH terminal (shell on the
+selected VPS, back to the TUI on exit), `f` Files, `t` test, `m`
+toggle proxy/tun mode, `v` toggle SSH and files only, `x` disconnect,
+`q` quit. The VPN in use cannot be edited or deleted (from any client)
+until you disconnect.
 
 The TUI **Files** view (`4` or `f`, bound to the selected VPS) is a
 dual-pane browser — this machine on the left, the VPS on the right —
@@ -300,7 +305,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status -c config.json` | Running or not; when running, shows profile, `user@host:port` (pool size), the three listen addresses, TUN settings, run ID and disconnect count. |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.12.0-tui-ssh`). |
+| `sshvpn version` | Print the version (`0.13.0-tui-edit`). |
 
 Daemon / multi-VPS commands:
 

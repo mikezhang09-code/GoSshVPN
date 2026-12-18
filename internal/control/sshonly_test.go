@@ -87,6 +87,25 @@ func TestSetSSHOnlyRefusesProfileInUse(t *testing.T) {
 	if err := mgr.SetSSHOnly("files", false); err != nil {
 		t.Fatalf("SetSSHOnly(files, false): %v", err)
 	}
+	// Editing or deleting the VPS in use is refused; other VPS are fine.
+	if err := mgr.UpsertProfile(profiles.Profile{Name: "vpn1", Host: "198.51.100.1", KeyFile: "/k"}); err == nil {
+		t.Fatalf("UpsertProfile(vpn1 in use): want error")
+	}
+	if p, _ := store.Get("vpn1"); p.Host != "192.0.2.1" {
+		t.Fatalf("vpn1 edited while in use: host=%s", p.Host)
+	}
+	if err := mgr.RemoveProfile("vpn1"); err == nil {
+		t.Fatalf("RemoveProfile(vpn1 in use): want error")
+	}
+	if err := mgr.UpsertProfile(profiles.Profile{Name: "files", Host: "198.51.100.2", KeyFile: "/k"}); err != nil {
+		t.Fatalf("UpsertProfile(files idle): %v", err)
+	}
+	if err := mgr.UpsertProfile(profiles.Profile{Name: "new", Host: "198.51.100.3", KeyFile: "/k"}); err != nil {
+		t.Fatalf("UpsertProfile(new): %v", err)
+	}
+	if err := mgr.RemoveProfile("new"); err != nil {
+		t.Fatalf("RemoveProfile(new): %v", err)
+	}
 
 	// A profile still connecting counts as in use.
 	mgr.mu.Lock()

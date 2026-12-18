@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +59,15 @@ type App struct {
 	// suspended is set while ssh owns the terminal ([s]); render is a
 	// no-op then, so background updates cannot draw over the session.
 	suspended bool
+	// confirm, when set, is a yes/no question shown on the notice line;
+	// the next key answers it (y runs yes, anything else cancels).
+	confirm *confirmPrompt
+}
+
+type confirmPrompt struct {
+	question string
+	yes      func()
+	no       string // notice shown when the answer is not y
 }
 
 // Run launches the interactive terminal UI until the user presses q or Ctrl+C.
@@ -107,7 +115,18 @@ func Run(client *control.Client, store *profiles.Store) error {
 			}
 			app.mu.Lock()
 			curTab := app.tab
+			pending := app.confirm
+			app.confirm = nil
 			app.mu.Unlock()
+			if pending != nil {
+				if key == "y" || key == "Y" {
+					pending.yes()
+				} else {
+					app.setNotice(pending.no, false)
+				}
+				app.render()
+				continue
+			}
 			if curTab == tabFiles && key != "q" && key != "ctrl+c" &&
 				key != "1" && key != "2" && key != "3" && key != "4" {
 				if key == "esc" {
@@ -163,8 +182,16 @@ func Run(client *control.Client, store *profiles.Store) error {
 				// channel as everything else: keyReader is the sole
 				// stdin reader, so no second reader can steal the
 				// typed lines (and the terminal never leaves raw
-				// mode). See runAddWizard.
-				app.runAddWizard(keyCh)
+				// mode). See runProfileWizard.
+				app.mu.Lock()
+				onVPS := app.tab == tabVPS
+				app.mu.Unlock()
+				if onVPS {
+					app.runProfileWizard(keyCh, nil)
+					app.refresh()
+				}
+			case "e":
+				app.actionEditSelected(keyCh)
 				app.refresh()
 			}
 			app.render()
@@ -430,18 +457,30 @@ func (a *App) actionDeleteSelected() {
 	if !ok {
 		return
 	}
-	var err error
-	if online {
-		err = a.client.RemoveVPS(p.Name)
-	} else {
-		err = a.store.Remove(p.Name)
-	}
-	if err != nil {
-		a.setNotice("Delete failed: "+err.Error(), true)
+	if a.inUse(p.Name) {
+		a.setNotice(fmt.Sprintf("%s is the VPN in use; disconnect ([x]) before deleting it", p.Name), true)
 		return
 	}
-	a.setNotice(fmt.Sprintf("Removed VPS %q", p.Name), false)
-	a.refresh()
+	a.mu.Lock()
+	a.confirm = &confirmPrompt{
+		question: fmt.Sprintf("Delete VPS %q (%s@%s:%d)? [y/N]", p.Name, p.User, p.Host, p.Port),
+		no:       "Delete cancelled",
+		yes: func() {
+			var err error
+			if online {
+				err = a.client.RemoveVPS(p.Name)
+			} else {
+				err = a.store.Remove(p.Name)
+			}
+			if err != nil {
+				a.setNotice("Delete failed: "+err.Error(), true)
+				return
+			}
+			a.setNotice(fmt.Sprintf("Removed VPS %q", p.Name), false)
+			a.refresh()
+		},
+	}
+	a.mu.Unlock()
 }
 
 func (a *App) actionToggleMode() {
@@ -526,125 +565,6 @@ func readLine(keyCh <-chan string) (string, bool) {
 	}
 }
 
-func (a *App) runAddWizard(keyCh <-chan string) {
-	// Returns ("", false) when the user aborts with Ctrl+C.
-	ask := func(label, def string) (string, bool) {
-		if def != "" {
-			fmt.Printf("  %s [%s]: ", label, def)
-		} else {
-			fmt.Printf("  %s: ", label)
-		}
-		line, ok := readLine(keyCh)
-		if !ok {
-			return "", false
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			return def, true
-		}
-		return line, true
-	}
-
-	fmt.Println("\n=== Add VPS Profile (leave Name blank to cancel, Ctrl+C to abort) ===")
-	name, ok := ask("Profile name (e.g. seoul)", "")
-	if !ok {
-		a.setNotice("Add VPS cancelled", false)
-		return
-	}
-	if name == "" {
-		a.setNotice("Add VPS cancelled", false)
-		return
-	}
-	host, ok := ask("VPS IP or hostname", "")
-	if !ok {
-		a.setNotice("Add VPS cancelled", false)
-		return
-	}
-	if host == "" {
-		a.setNotice("Host is required", true)
-		return
-	}
-	portStr, ok := ask("SSH port", "22")
-	if !ok {
-		a.setNotice("Add VPS cancelled", false)
-		return
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port <= 0 {
-		port = 22
-	}
-	user, ok := ask("SSH user", "root")
-	if !ok {
-		a.setNotice("Add VPS cancelled", false)
-		return
-	}
-	keyFile, ok := ask("SSH private key path (or type 'gen' to create ed25519 key)", "gen")
-	if !ok {
-		a.setNotice("Add VPS cancelled", false)
-		return
-	}
-	var pubKey string
-	if strings.EqualFold(keyFile, "gen") {
-		priv, pub, gerr := profiles.GenerateKey(name)
-		if gerr != nil {
-			fmt.Printf("  Key generation failed: %v\n", gerr)
-			a.setNotice("Key generation failed: "+gerr.Error(), true)
-			fmt.Print("  Press Enter to return...")
-			_, _ = readLine(keyCh)
-			return
-		}
-		keyFile = priv
-		pubKey = pub
-	}
-	useVPN, ok := ask("Use as VPN? (y = VPN, n = SSH and files only)", "y")
-	if !ok {
-		a.setNotice("Add VPS cancelled", false)
-		return
-	}
-	sshOnly := strings.HasPrefix(strings.ToLower(useVPN), "n")
-	mode := "proxy"
-	if !sshOnly {
-		mode, ok = ask("Default mode (proxy / tun)", "proxy")
-		if !ok {
-			a.setNotice("Add VPS cancelled", false)
-			return
-		}
-		mode = strings.ToLower(mode)
-		if mode != "tun" {
-			mode = "proxy"
-		}
-	}
-
-	p := profiles.Profile{
-		Name:       name,
-		Host:       host,
-		Port:       port,
-		User:       user,
-		KeyFile:    keyFile,
-		PoolSize:   2,
-		Mode:       mode,
-		KillSwitch: mode == "tun",
-		SSHOnly:    sshOnly,
-	}
-	if a.client.Ping() {
-		err = a.client.UpsertVPS(p)
-	} else {
-		err = a.store.Upsert(p)
-	}
-	if err != nil {
-		a.setNotice("Save failed: "+err.Error(), true)
-		return
-	}
-	if pubKey != "" {
-		fmt.Println("\n  Generated SSH key:", keyFile)
-		fmt.Println("  Add this public key to ~/.ssh/authorized_keys on your VPS:")
-		fmt.Printf("\n  %s\n\n", pubKey)
-		fmt.Print("  Press Enter to return to TUI...")
-		_, _ = readLine(keyCh)
-	}
-	a.setNotice(fmt.Sprintf("Saved VPS %q (%s@%s:%d)", p.Name, p.User, p.Host, p.Port), false)
-}
-
 func (a *App) render() {
 	a.mu.Lock()
 	if a.suspended {
@@ -659,6 +579,7 @@ func (a *App) render() {
 	logs := append([]string(nil), a.logs...)
 	notice := a.notice
 	noticeErr := a.noticeIsErr
+	confirm := a.confirm
 	a.mu.Unlock()
 
 	cols, rows := termSize(int(os.Stdout.Fd()))
@@ -704,7 +625,9 @@ func (a *App) render() {
 
 	// Notice / feedback line
 	b.WriteString(ansiClrEOL + "\n")
-	if notice != "" {
+	if confirm != nil {
+		b.WriteString(fmt.Sprintf(" %s%s%s%s%s\n", ansiYellow, ansiBold, confirm.question, ansiReset, ansiClrEOL))
+	} else if notice != "" {
 		color := ansiGreen
 		if noticeErr {
 			color = ansiRed
@@ -727,55 +650,63 @@ func (a *App) render() {
 	_, _ = os.Stdout.WriteString(b.String())
 }
 
-// footerKey is one key hint: the key, its label and a shorter label for
-// narrow terminals ("" drops the hint there).
-type footerKey struct{ key, label, short string }
+// footerKey is one key hint: the key, its label, a shorter label for
+// narrow terminals and a priority (lower is dropped first when even the
+// short footer does not fit).
+type footerKey struct {
+	key, label, short string
+	prio              int
+}
 
 var mainFooter = []footerKey{
-	{"1-4", "Views", "Views"}, {"↑/↓", "Select", ""}, {"Enter", "Connect", "Conn"},
-	{"s", "SSH", "SSH"}, {"a", "Add VPS", "Add"}, {"f", "Files", "Files"},
-	{"t", "Test", "Test"}, {"d", "Del", "Del"}, {"m", "Mode", "Mode"},
-	{"v", "SSH-only", "SSH-only"}, {"x", "Disconnect", "Disc"}, {"q", "Quit", "Quit"},
+	{"1-4", "Views", "Views", 2}, {"↑/↓", "Select", "", 0}, {"Enter", "Connect", "Conn", 9},
+	{"s", "SSH", "SSH", 8}, {"a", "Add", "Add", 7}, {"e", "Edit", "Edit", 7}, {"d", "Del", "Del", 7},
+	{"f", "Files", "Files", 6}, {"t", "Test", "Test", 3}, {"m", "Mode", "Mode", 4},
+	{"v", "SSH-only", "SSH-only", 5}, {"x", "Disconnect", "Disc", 8}, {"q", "Quit", "Quit", 10},
 }
 
 var filesFooter = []footerKey{
-	{"Tab/←→", "Pane", "Pane"}, {"↑/↓", "Select", ""}, {"Enter", "Open/Send", "Open"},
-	{"Space", "Mark", "Mark"}, {"u", "Upload", "Up"}, {"g", "Download", "Down"},
-	{"h", "Up dir", "Parent"}, {"r", "Refresh", ""}, {"Esc", "Back", "Back"}, {"q", "Quit", "Quit"},
+	{"Tab/←→", "Pane", "Pane", 8}, {"↑/↓", "Select", "", 0}, {"Enter", "Open/Send", "Open", 7},
+	{"Space", "Mark", "Mark", 6}, {"u", "Upload", "Up", 9}, {"g", "Download", "Down", 9},
+	{"h", "Up dir", "Parent", 5}, {"r", "Refresh", "Refresh", 3}, {"Esc", "Back", "Back", 9}, {"q", "Quit", "Quit", 10},
 }
 
-// footerLine renders the key hints on one line of at most cols-1
-// visible columns, falling back to short labels so the footer never
-// wraps (a wrapped last line scrolls the whole screen).
+// footerLine renders the key hints on one line narrower than cols, so
+// the footer never wraps (a wrapped last line scrolls the whole screen):
+// full labels if they fit, else short labels, else short labels with the
+// lowest-priority hints dropped.
 func footerLine(keys []footerKey, cols int) string {
-	build := func(short bool) (string, int) {
+	build := func(short bool, minPrio int) (string, int) {
 		var b strings.Builder
 		width := 0
+		sep := "  "
+		if short {
+			sep = " "
+		}
 		for _, k := range keys {
 			label := k.label
 			if short {
-				if k.short == "" {
+				if k.short == "" || k.prio < minPrio {
 					continue
 				}
 				label = k.short
 			}
-			b.WriteString(fmt.Sprintf(" %s[%s]%s %s ", ansiBold, k.key, ansiReset, label))
-			width += len([]rune(k.key)) + len([]rune(label)) + 5
+			if width > 0 {
+				b.WriteString(sep)
+				width += len(sep)
+			}
+			b.WriteString(fmt.Sprintf("%s[%s]%s %s", ansiBold, k.key, ansiReset, label))
+			width += len([]rune(k.key)) + len([]rune(label)) + 3
 		}
-		return b.String(), width
+		return " " + b.String(), width + 1
 	}
-	line, width := build(false)
-	if width < cols {
+	if line, width := build(false, 0); width < cols {
 		return line
 	}
-	line, width = build(true)
-	if width < cols {
-		return line
-	}
-	// Still too wide: drop hints from the end until it fits.
-	for n := len(keys) - 1; n > 0; n-- {
-		keys = keys[:n]
-		if line, width = build(true); width < cols {
+	var line string
+	for minPrio := 0; minPrio <= 10; minPrio++ {
+		var width int
+		if line, width = build(true, minPrio); width < cols {
 			return line
 		}
 	}
