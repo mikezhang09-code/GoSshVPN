@@ -5,6 +5,35 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-18 — TUI SSH terminal (0.12.0-tui-ssh)
+
+- `s` on the VPS Servers view opens a shell on the selected VPS in the
+  same terminal and returns to the TUI when ssh exits: Swift's SSH
+  Terminal button, TUI side. It runs `sshargs.Interactive` (the
+  `sshvpn ssh` command) as a child, not via exec, so the TUI survives.
+  Works for VPN and SSH-only profiles, daemon online or offline.
+- Handoff: the stdin reader became `keyReader`, which reads only after
+  ppoll reports input and checks for a pause between reads. `pause()`
+  waits for its acknowledgement (also while it is blocked handing a key
+  to the main loop), so it cannot steal ssh's first keystrokes. The
+  terminal goes back to cooked mode and the main screen for ssh;
+  `App.suspended` keeps background goroutines (connect/test/transfer
+  callbacks) from rendering over the session. SIGINT/SIGQUIT are caught,
+  not ignored (ignored dispositions survive exec and would reach ssh), so
+  a Ctrl-C while ssh is connecting kills ssh but not the TUI.
+- Exit 255 (ssh's own failure) keeps the error on screen until Enter;
+  any other exit returns straight to the TUI with a notice. The footer
+  now picks full or short labels to fit the width instead of wrapping
+  (it already wrapped below ~130 columns).
+- Verified: unit tests for the reader handoff and footer width; vet,
+  gofmt, `go test -race ./...` all 21 packages green; builds for 9 Linux
+  architectures. Drove the TUI through a pty against a throwaway
+  user-level sshd (real OpenSSH both ends): remote command output, exit
+  back to the TUI, refused port with the Enter prompt, Ctrl-C during a
+  hanging connect, keys working afterwards. GUI SSH terminal deferred
+  (needs a pty, a hand-written WebSocket and a browser terminal
+  emulator; xterm.js would be the first third-party code).
+
 ## 2026-12-18 — SSH and files only profiles (0.11.0-ssh-only)
 
 - Ported SwiftSshVPN sprint 19 ("Use as VPN" off). Profiles gain

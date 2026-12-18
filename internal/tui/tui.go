@@ -57,6 +57,9 @@ type App struct {
 	noticeIsErr  bool
 	busy         string
 	files        *filesState
+	// suspended is set while ssh owns the terminal ([s]); render is a
+	// no-op then, so background updates cannot draw over the session.
+	suspended bool
 }
 
 // Run launches the interactive terminal UI until the user presses q or Ctrl+C.
@@ -86,7 +89,8 @@ func Run(client *control.Client, store *profiles.Store) error {
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 
-	go readKeys(keyCh, stopCh)
+	reader := newKeyReader(fd, keyCh, stopCh)
+	go reader.run()
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -148,13 +152,15 @@ func Run(client *control.Client, store *profiles.Store) error {
 				app.actionDeleteSelected()
 			case "m":
 				app.actionToggleMode()
+			case "s":
+				app.actionSSHSelected(reader, restore, fd)
 			case "v":
 				app.actionToggleVPNSelected()
 			case "r":
 				app.actionReloadSplit()
 			case "a":
 				// The wizard reads its line input from the same key
-				// channel as everything else: readKeys is the sole
+				// channel as everything else: keyReader is the sole
 				// stdin reader, so no second reader can steal the
 				// typed lines (and the terminal never leaves raw
 				// mode). See runAddWizard.
@@ -217,28 +223,6 @@ func parseKeys(buf []byte) (keys []string, rest []byte) {
 		}
 	}
 	return keys, pending
-}
-
-func readKeys(out chan<- string, stop <-chan struct{}) {
-	buf := make([]byte, 8)
-	var pending []byte
-	for {
-		n, err := os.Stdin.Read(buf)
-		if err != nil || n == 0 {
-			close(out)
-			return
-		}
-		pending = append(pending, buf[:n]...)
-		var keys []string
-		keys, pending = parseKeys(pending)
-		for _, key := range keys {
-			select {
-			case out <- key:
-			case <-stop:
-				return
-			}
-		}
-	}
 }
 
 func (a *App) setTab(t tabID) {
@@ -350,7 +334,7 @@ func (a *App) actionConnectSelected() {
 
 // sshOnlyNotice is shown when Enter is pressed on an SSH-only profile.
 func sshOnlyNotice(name string) string {
-	return fmt.Sprintf("%s is %s — [f] Files, or run: sudo sshvpn ssh %s. [v] turns Use as VPN back on.", name, profiles.SSHOnlyLabel, name)
+	return fmt.Sprintf("%s is %s — [s] SSH terminal, [f] Files. [v] turns Use as VPN back on.", name, profiles.SSHOnlyLabel)
 }
 
 // actionToggleVPNSelected flips "Use as VPN" (SSH-only) on the selected
@@ -503,9 +487,9 @@ func (a *App) actionReloadSplit() {
 // readLine reads one line of input from the TUI key channel and echoes
 // it. Printable characters append, backspace erases, Enter finishes the
 // line, Ctrl+C aborts (ok=false). The wizard must read from keyCh —
-// readKeys is the sole stdin reader, so a second reader on os.Stdin
+// keyReader is the sole stdin reader, so a second reader on os.Stdin
 // would race it for the typed bytes: lines would randomly vanish into
-// readKeys (or land as stray keypresses that fire after the wizard
+// keyReader (or land as stray keypresses that fire after the wizard
 // exits, e.g. a queued Enter connecting to a VPS).
 func readLine(keyCh <-chan string) (string, bool) {
 	var sb strings.Builder
@@ -663,6 +647,10 @@ func (a *App) runAddWizard(keyCh <-chan string) {
 
 func (a *App) render() {
 	a.mu.Lock()
+	if a.suspended {
+		a.mu.Unlock()
+		return
+	}
 	tab := a.tab
 	cursor := a.cursor
 	online := a.daemonOnline
@@ -731,24 +719,67 @@ func (a *App) render() {
 	// Footer keybindings
 	b.WriteString(" " + strings.Repeat("─", cols-2) + ansiClrEOL + "\n")
 	if tab == tabFiles {
-		b.WriteString(fmt.Sprintf(" %s[Tab/←→]%s Pane  %s[↑/↓]%s Select  %s[Enter]%s Open/Send  %s[Space]%s Mark  %s[u]%s Upload  %s[g]%s Download  %s[h]%s Up dir  %s[r]%s Refresh  %s[Esc]%s Back  %s[q]%s Quit%s",
-			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-			ansiBold, ansiReset,
-			ansiClrEnd,
-		))
+		b.WriteString(footerLine(filesFooter, cols) + ansiClrEnd)
 	} else {
-		b.WriteString(fmt.Sprintf(" %s[1-4]%s Views  %s[↑/↓]%s Select  %s[Enter]%s Connect  %s[a]%s Add VPS  %s[f]%s Files  %s[t]%s Test  %s[d]%s Del  %s[m]%s Mode  %s[v]%s SSH-only  %s[x]%s Disconnect  %s[q]%s Quit%s",
-			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-			ansiBold, ansiReset, ansiBold, ansiReset,
-			ansiClrEnd,
-		))
+		b.WriteString(footerLine(mainFooter, cols) + ansiClrEnd)
 	}
 
 	_, _ = os.Stdout.WriteString(b.String())
+}
+
+// footerKey is one key hint: the key, its label and a shorter label for
+// narrow terminals ("" drops the hint there).
+type footerKey struct{ key, label, short string }
+
+var mainFooter = []footerKey{
+	{"1-4", "Views", "Views"}, {"↑/↓", "Select", ""}, {"Enter", "Connect", "Conn"},
+	{"s", "SSH", "SSH"}, {"a", "Add VPS", "Add"}, {"f", "Files", "Files"},
+	{"t", "Test", "Test"}, {"d", "Del", "Del"}, {"m", "Mode", "Mode"},
+	{"v", "SSH-only", "SSH-only"}, {"x", "Disconnect", "Disc"}, {"q", "Quit", "Quit"},
+}
+
+var filesFooter = []footerKey{
+	{"Tab/←→", "Pane", "Pane"}, {"↑/↓", "Select", ""}, {"Enter", "Open/Send", "Open"},
+	{"Space", "Mark", "Mark"}, {"u", "Upload", "Up"}, {"g", "Download", "Down"},
+	{"h", "Up dir", "Parent"}, {"r", "Refresh", ""}, {"Esc", "Back", "Back"}, {"q", "Quit", "Quit"},
+}
+
+// footerLine renders the key hints on one line of at most cols-1
+// visible columns, falling back to short labels so the footer never
+// wraps (a wrapped last line scrolls the whole screen).
+func footerLine(keys []footerKey, cols int) string {
+	build := func(short bool) (string, int) {
+		var b strings.Builder
+		width := 0
+		for _, k := range keys {
+			label := k.label
+			if short {
+				if k.short == "" {
+					continue
+				}
+				label = k.short
+			}
+			b.WriteString(fmt.Sprintf(" %s[%s]%s %s ", ansiBold, k.key, ansiReset, label))
+			width += len([]rune(k.key)) + len([]rune(label)) + 5
+		}
+		return b.String(), width
+	}
+	line, width := build(false)
+	if width < cols {
+		return line
+	}
+	line, width = build(true)
+	if width < cols {
+		return line
+	}
+	// Still too wide: drop hints from the end until it fits.
+	for n := len(keys) - 1; n > 0; n-- {
+		keys = keys[:n]
+		if line, width = build(true); width < cols {
+			return line
+		}
+	}
+	return line
 }
 
 func renderTab(label string, active bool) string {

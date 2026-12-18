@@ -54,7 +54,7 @@ Entry point: `main.go` dispatches subcommands. The legacy single-config commands
 - `filetransfer` is a stdlib SFTP v3 client over its own `ssh -s sftp` process, so it works with the VPN disconnected. It scans the whole tree before writing anything; skip is the default conflict answer; partials go to `.sshvpn-*.part` files and resume on reconnect. Writes are issued **in offset order** (async, 64 in flight) so partials stay contiguous, which resume depends on. The CLI, the GUI Files view (`gui/files.go`) and the TUI Files tab (`tui/files.go`) all drive this same engine. Each uses a separate browsing connection from its transfer connection.
 - `gui` serves `gui/web/*` through `go:embed` and listens on loopback. Mutating endpoints require a loopback `Origin` (CSRF guard). Paths cross the HTTP boundary as base64 so filenames that are not UTF-8 survive.
 - **SSH-only profiles** (`Profile.SSHOnly`, "Use as VPN" off) are enforced in one place, `control.Manager.Connect`, which refuses them before tearing down the running session. `SetSSHOnly` and `UpsertProfile` refuse to flag the connected or connecting profile. Any new connect path must go through `Manager.Connect`.
-- `tui` uses raw termios with a single stdin reader feeding `keyCh`. Everything, including the add-VPS wizard, must read keys from that channel.
+- `tui` uses raw termios with a single stdin reader (`keyReader` in `tui/sshterm.go`) feeding `keyCh`. Everything, including the add-VPS wizard, must read keys from that channel. Anything that hands the terminal to another program (the `s` SSH terminal) must `pause()` the reader first and set `App.suspended` so `render()` stays quiet.
 
 ## Repo conventions
 

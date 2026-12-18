@@ -111,14 +111,15 @@ turned off: `sudo sshvpn vps ssh-only <name> on` (or `vps add
 in the web UI). Such a profile is listed as `SSH-ONLY` and is never
 connected as a VPN or proxy: `connect` refuses it (exit code 1), as do
 the TUI, the web UI and `daemon --connect`, and a VPN already running on
-another VPS is left alone. `sshvpn ssh`, `put` / `get` and the Files
-views work as before. The VPS in use cannot be made SSH-only until you
+another VPS is left alone. `sshvpn ssh` (and `s` in the TUI), `put` /
+`get` and the Files views work as before. The VPS in use cannot be made SSH-only until you
 disconnect; `vps ssh-only <name> off` turns it back into a VPN profile.
 Profiles saved before this setting existed stay VPN profiles.
 
 **TUI keys:** `1/2/3/4` switch views (VPS Servers / Dashboard /
 Logs / Files), `↑/↓` or `j/k` select, `Enter` connect, `a` add VPS
 (wizard: name → host → port → user → key → use as VPN → mode),
+`s` SSH terminal (shell on the selected VPS, back to the TUI on exit),
 `f` Files, `t` test, `d` delete, `m` toggle proxy/tun mode,
 `v` toggle SSH and files only, `x` disconnect, `q` quit.
 
@@ -211,6 +212,15 @@ key-authenticated session — unlike Swift, it does not multiplex
 over an already-connected tunnel, because the Go tunnel pool
 runs `ssh -D` with no ControlMaster socket.
 
+**From the TUI:** press `s` on a VPS (VPN or SSH-only) in the VPS
+Servers view. The TUI steps aside and the same ssh command runs in
+the same terminal window; when the shell exits (`exit`, Ctrl-D, or the
+connection drops) the TUI comes back with a "SSH session ended" line.
+The daemon and any running VPN are not touched. If ssh itself fails
+(connection refused, key rejected, host key changed — exit code 255),
+its error stays on screen until you press Enter. A Ctrl-C while ssh is
+still connecting stops ssh, not the TUI.
+
 ## File transfer (headless SFTP)
 
 The CLI copies files through a separate SSH/SFTP connection, so the VPN may
@@ -290,7 +300,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status -c config.json` | Running or not; when running, shows profile, `user@host:port` (pool size), the three listen addresses, TUN settings, run ID and disconnect count. |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.11.0-ssh-only`). |
+| `sshvpn version` | Print the version (`0.12.0-tui-ssh`). |
 
 Daemon / multi-VPS commands:
 

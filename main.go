@@ -44,7 +44,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.11.0-ssh-only"
+const version = "0.12.0-tui-ssh"
 
 func main() {
 	if len(os.Args) < 2 {
