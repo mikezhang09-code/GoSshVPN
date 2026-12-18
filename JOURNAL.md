@@ -5,6 +5,34 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-18 — TUI VPS edit, delete confirm, vps list alignment (0.13.0-tui-edit)
+
+- `e` edits the selected VPS with the add wizard (`internal/tui/wizard.go`)
+  pre-filled from the stored profile; Enter keeps a value, invalid
+  answers are asked again, a summary is confirmed before saving. Edits
+  start from the stored profile, so fields the wizard does not ask about
+  (notes, split list, UDP relay, imported `Base` tunables) survive; a
+  changed endpoint clears the stale latency. The wizard gained a pool
+  size question, `a` refuses an existing name (pointing to `e`), and the
+  wizard suspends background renders like the SSH terminal does.
+- `d` now asks `y/N` on the notice line before deleting (it deleted on
+  the keypress before).
+- Daemon: `UpsertProfile` and the new `RemoveProfile` refuse the
+  connected or connecting profile ("disconnect first"), for every client
+  (CLI `vps add` overwrite, TUI, GUI), following Swift's rule that the VPS
+  in use cannot be edited. Before, a running session silently kept stale
+  settings and a delete left it running on a missing profile.
+- `vps list` columns now come from `text/tabwriter`, so a long
+  `user@host:port` no longer pushes rows out of line. The TUI footer
+  drops the lowest-priority hints first when even short labels do not
+  fit (Quit, Connect, SSH, Disconnect stay longest).
+- Verified: unit tests for the wizard's profile building/parsers, the
+  daemon guards and the table; `go test -race ./...` 21 packages green.
+  Drove the TUI through a pty against a test daemon: pre-filled edit with
+  an invalid pool answer re-asked, notes and split file kept, duplicate
+  add refused, delete n cancels / y deletes. The in-use refusal is unit
+  tested only (a live session needs root for DNS :53).
+
 ## 2026-12-18 — TUI SSH terminal (0.12.0-tui-ssh)
 
 - `s` on the VPS Servers view opens a shell on the selected VPS in the

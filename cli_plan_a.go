@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"sshvpn/internal/control"
@@ -146,7 +148,14 @@ func cmdVPSList(args []string) {
 		fmt.Println("No VPS profiles configured. Add one with: sshvpn vps add <name> --host <ip> --gen-key")
 		return
 	}
-	fmt.Printf("%-16s %-28s %-8s %-8s %s\n", "NAME", "ENDPOINT", "MODE", "RTT", "ACTIVE")
+	writeVPSTable(os.Stdout, list, active)
+}
+
+// writeVPSTable prints the profiles as a table whose columns fit their
+// widest entry, so a long user@host:port does not push a row out of line.
+func writeVPSTable(out io.Writer, list []profiles.Profile, active string) {
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tENDPOINT\tMODE\tRTT\tACTIVE")
 	for _, p := range list {
 		rtt := "-"
 		if p.LastRTTMs > 0 {
@@ -156,9 +165,10 @@ func cmdVPSList(args []string) {
 		if p.Name == active {
 			mark = "*"
 		}
-		fmt.Printf("%-16s %-28s %-8s %-8s %s\n",
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
 			p.Name, fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port), strings.ToUpper(p.ModeLabel()), rtt, mark)
 	}
+	_ = w.Flush()
 }
 
 // cmdVPSSSHOnly turns a profile's SSH-only setting ("Use as VPN" off)

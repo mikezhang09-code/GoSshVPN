@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"regexp"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -108,8 +109,16 @@ func TestFooterLineFitsWidth(t *testing.T) {
 			}
 		}
 	}
-	if line := footerLine(mainFooter, 200); !regexp.MustCompile(`\[s\]\S* SSH `).MatchString(ansiRE.ReplaceAllString(line, "")) {
-		t.Fatalf("wide footer lacks [s] SSH: %q", line)
+	if plain := ansiRE.ReplaceAllString(footerLine(mainFooter, 60), ""); !strings.Contains(plain, "[q] Quit") {
+		t.Fatalf("cols=60: footer lacks [q] Quit: %q", plain)
+	}
+	for _, cols := range []int{80, 120, 200} {
+		plain := ansiRE.ReplaceAllString(footerLine(mainFooter, cols), "")
+		for _, must := range []string{"[q] Quit", "[e] Edit", "[d] Del", "[s] SSH"} {
+			if !strings.Contains(plain, must) {
+				t.Fatalf("cols=%d: footer lacks %q: %q", cols, must, plain)
+			}
+		}
 	}
 }
 

@@ -250,14 +250,29 @@ func (m *Manager) SetSSHOnly(name string, on bool) error {
 	return nil
 }
 
-// UpsertProfile saves a profile, with the same in-use guard as SetSSHOnly.
+// UpsertProfile adds a profile or replaces a saved one. The VPS in use
+// cannot be replaced (edited) until it is disconnected: the running
+// session would keep its old settings, and an edit could make it
+// SSH-only under itself.
 func (m *Manager) UpsertProfile(p profiles.Profile) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p.SSHOnly && m.inUseLocked(strings.TrimSpace(p.Name)) {
-		return fmt.Errorf("%s is the VPN in use; disconnect before setting it to %s", p.Name, profiles.SSHOnlyLabel)
+	name := strings.TrimSpace(p.Name)
+	if m.inUseLocked(name) {
+		return fmt.Errorf("%s is the VPN in use; disconnect before editing it", name)
 	}
 	return m.store.Upsert(p)
+}
+
+// RemoveProfile deletes a saved profile; the VPS in use cannot be
+// deleted until it is disconnected.
+func (m *Manager) RemoveProfile(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inUseLocked(name) {
+		return fmt.Errorf("%s is the VPN in use; disconnect before deleting it", name)
+	}
+	return m.store.Remove(name)
 }
 
 // Disconnect tears down the active VPN session cleanly.
@@ -603,8 +618,12 @@ func (s *Server) handleVPS(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing name query param"})
 			return
 		}
-		if err := s.mgr.store.Remove(name); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		if err := s.mgr.RemoveProfile(name); err != nil {
+			code := http.StatusNotFound
+			if !strings.Contains(err.Error(), "not found") {
+				code = http.StatusConflict
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
