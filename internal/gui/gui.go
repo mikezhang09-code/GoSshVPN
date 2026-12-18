@@ -61,6 +61,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/vps", s.guardMutate(s.handleVPS))
 	mux.HandleFunc("/api/vps/test", s.guardMutate(s.handleVPSTest))
 	mux.HandleFunc("/api/vps/gen-key", s.guardMutate(s.handleVPSGenKey))
+	mux.HandleFunc("/api/vps/ssh-only", s.guardMutate(s.handleVPSSSHOnly))
 	mux.HandleFunc("/api/connect", s.guardMutate(s.handleConnect))
 	mux.HandleFunc("/api/disconnect", s.guardMutate(s.handleDisconnect))
 	mux.HandleFunc("/api/reload-split", s.guardMutate(s.handleReloadSplit))
@@ -296,6 +297,40 @@ func (s *Server) handleVPSGenKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"key_file": priv, "pub_key": pub})
+}
+
+// handleVPSSSHOnly turns a profile's SSH-only setting ("Use as VPN" off)
+// on or off. With the daemon online it decides (and refuses the VPS in
+// use); offline nothing is connected, so the store is changed directly.
+func (s *Server) handleVPSSSHOnly(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Name    string `json:"name"`
+		SSHOnly bool   `json:"ssh_only"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	var err error
+	if s.client.Ping() {
+		err = s.client.SetSSHOnly(req.Name, req.SSHOnly)
+	} else {
+		err = s.store.SetSSHOnly(req.Name, req.SSHOnly)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {

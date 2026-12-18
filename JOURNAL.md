@@ -5,6 +5,38 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-18 — SSH and files only profiles (0.11.0-ssh-only)
+
+- Ported SwiftSshVPN sprint 19 ("Use as VPN" off). Profiles gain
+  `ssh_only` (omitted = false, so profiles saved earlier stay VPN
+  profiles). An SSH-only VPS is never connected as a VPN or proxy:
+  `Manager.Connect` refuses it before stopping the current session, so a
+  VPN on another VPS stays up, and every path goes through it (`connect`
+  exit 1, TUI Enter, web GUI, `daemon --connect`, `Connect("")` on an
+  SSH-only active profile). `sshvpn ssh`, `put`/`get` and both Files
+  views read profiles directly and are unchanged.
+- Like Swift's "cannot edit the VPS in use", the daemon refuses to make
+  the connected or connecting profile SSH-only (`SetSSHOnly` and
+  `UpsertProfile` check `m.connecting` / the session under `m.mu`, and
+  `Connect` now reads the profile under the same lock, so the flag cannot
+  flip between the check and the session start). Failover has no Go
+  counterpart, so Swift's failover-skip rule has nothing to apply to.
+- Surfaces: `vps add --ssh-only`, `vps ssh-only <name> on|off`, `SSH-ONLY`
+  in `vps list`; TUI `v` toggle, wizard "Use as VPN?" step (skips the
+  mode question), Enter shows how to use Files / `sshvpn ssh` instead;
+  web GUI "Use as VPN" checkbox in Add VPS (disables mode and pool),
+  `SSH ONLY` badge, Files and Use as VPN / SSH only row buttons, and the
+  Active VPS dropdown lists only VPN profiles. New endpoints
+  `/v1/vps/ssh-only` and `/api/vps/ssh-only` (CSRF-guarded).
+- Verified on a1-ubuntu (arm64, Go 1.22.12): vet/gofmt clean,
+  `go test -race ./...` all 21 packages green, amd64 cross-build OK.
+  Ran a real daemon on a temp socket (no tunnels): CLI refusal and toggles,
+  web GUI driven in headless Chromium (toggle, Add VPS with Use as VPN
+  off, Files button), TUI driven through a pty (marker, Enter refusal, `v`,
+  wizard). Not live-verified with a connected VPN on a real VPS.
+  `TestIsSSHVPNProcessLive` failed once in the baseline run before any
+  change and passed afterwards: flaky on this box, unrelated.
+
 ## 2026-12-09 — Plan C3 web Files view (0.9.0-files-gui)
 
 - Added a loopback GUI Files view with local and independent VPS browsing in

@@ -86,3 +86,12 @@ func TestParseKeysArrowsAndSplitSequence(t *testing.T) {
 		t.Fatalf("keys = %v rest = %q, want [up] and empty rest", keys, rest)
 	}
 }
+
+func TestPadRightIgnoresANSI(t *testing.T) {
+	if got := padRight(ansiDim+"SSH"+ansiReset, 6); got != ansiDim+"SSH"+ansiReset+"   " {
+		t.Fatalf("padRight = %q", got)
+	}
+	if got := padRight("SSH-ONLY", 8); got != "SSH-ONLY" {
+		t.Fatalf("padRight full width = %q", got)
+	}
+}

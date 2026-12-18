@@ -95,6 +95,9 @@ type Manager struct {
 	state     string
 	lastError string
 	session   *activeSession
+	// connecting is the profile Connect is starting (outside m.mu),
+	// so SetSSHOnly can refuse it.
+	connecting string
 	// cleanupFn executes the actual route/nft teardown; defaults to
 	// tun.CleanupAll + killswitch.Disarm and is overridable in tests.
 	cleanupFn func(iface, profile string)
@@ -169,25 +172,37 @@ func (m *Manager) rawByteTotals() (tx, rx uint64) {
 	return ptx, prx
 }
 
-// Connect starts (or switches to) the named VPS profile.
+// Connect starts (or switches to) the named VPS profile. An SSH-only
+// profile is refused before anything is torn down, so a VPN running on
+// another VPS stays up.
 func (m *Manager) Connect(profileName, modeOverride string) error {
+	m.mu.Lock()
 	if profileName == "" {
 		profileName = m.store.Active()
 	}
 	if profileName == "" {
+		m.mu.Unlock()
 		return fmt.Errorf("no VPS profile specified and no active profile set")
 	}
+	// Read the profile under m.mu: SetSSHOnly and UpsertProfile check
+	// m.connecting under the same lock, so a profile cannot be turned
+	// SSH-only between this check and the session start.
 	prof, ok := m.store.Get(profileName)
 	if !ok {
+		m.mu.Unlock()
 		return fmt.Errorf("VPS profile %q not found", profileName)
 	}
+	if reason := prof.VPNRefusal(); reason != "" {
+		m.mu.Unlock()
+		m.log.Warn("connect refused", "profile", prof.Name, "reason", "ssh-only")
+		return errors.New(reason)
+	}
 	cfg := prof.ToConfig(modeOverride)
-
-	m.mu.Lock()
 	if m.session != nil {
 		m.stopSessionLocked()
 	}
 	m.state = "connecting"
+	m.connecting = prof.Name
 	m.lastError = ""
 	m.mu.Unlock()
 
@@ -196,6 +211,7 @@ func (m *Manager) Connect(profileName, modeOverride string) error {
 	if err != nil {
 		m.mu.Lock()
 		m.state = "error"
+		m.connecting = ""
 		m.lastError = err.Error()
 		m.mu.Unlock()
 		m.log.Error("connect failed", "profile", prof.Name, "err", err)
@@ -206,10 +222,42 @@ func (m *Manager) Connect(profileName, modeOverride string) error {
 	m.mu.Lock()
 	m.session = sess
 	m.state = "connected"
+	m.connecting = ""
 	m.lastError = ""
 	m.mu.Unlock()
 	m.log.Info("connected to VPS", "profile", prof.Name, "host", prof.Host, "tun", cfg.Tun.Enabled)
 	return nil
+}
+
+// inUseLocked reports whether name is the connected or connecting
+// profile. Caller holds m.mu.
+func (m *Manager) inUseLocked(name string) bool {
+	return m.connecting == name || (m.session != nil && m.session.profile.Name == name)
+}
+
+// SetSSHOnly turns SSH-only on or off for a saved profile. A profile in
+// use as the VPN cannot be made SSH-only under itself: disconnect first.
+func (m *Manager) SetSSHOnly(name string, on bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if on && m.inUseLocked(name) {
+		return fmt.Errorf("%s is the VPN in use; disconnect before setting it to %s", name, profiles.SSHOnlyLabel)
+	}
+	if err := m.store.SetSSHOnly(name, on); err != nil {
+		return err
+	}
+	m.log.Info("VPS use changed", "profile", name, "ssh_only", on)
+	return nil
+}
+
+// UpsertProfile saves a profile, with the same in-use guard as SetSSHOnly.
+func (m *Manager) UpsertProfile(p profiles.Profile) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p.SSHOnly && m.inUseLocked(strings.TrimSpace(p.Name)) {
+		return fmt.Errorf("%s is the VPN in use; disconnect before setting it to %s", p.Name, profiles.SSHOnlyLabel)
+	}
+	return m.store.Upsert(p)
 }
 
 // Disconnect tears down the active VPN session cleanly.
@@ -467,6 +515,7 @@ func NewServer(sockPath string, mgr *Manager) *Server {
 	mux.HandleFunc("/v1/vps", s.handleVPS)
 	mux.HandleFunc("/v1/vps/test", s.handleVPSTest)
 	mux.HandleFunc("/v1/vps/gen-key", s.handleVPSGenKey)
+	mux.HandleFunc("/v1/vps/ssh-only", s.handleVPSSSHOnly)
 	mux.HandleFunc("/v1/connect", s.handleConnect)
 	mux.HandleFunc("/v1/switch", s.handleConnect)
 	mux.HandleFunc("/v1/disconnect", s.handleDisconnect)
@@ -543,7 +592,7 @@ func (s *Server) handleVPS(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := s.mgr.store.Upsert(p); err != nil {
+		if err := s.mgr.UpsertProfile(p); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -586,6 +635,26 @@ func (s *Server) handleVPSTest(w http.ResponseWriter, r *http.Request) {
 		_ = s.mgr.store.UpdateRTT(p.Name, res.TCPRTTMs)
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleVPSSSHOnly(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Name    string `json:"name"`
+		SSHOnly bool   `json:"ssh_only"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.mgr.SetSSHOnly(strings.TrimSpace(req.Name), req.SSHOnly); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {

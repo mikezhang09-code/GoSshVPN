@@ -1,0 +1,63 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`sshvpn` (Go module `sshvpn`, repo GoSshVPN) is a Linux SSH VPN client. It keeps a pool of OpenSSH `ssh -D` tunnels to any host running `sshd` and serves local SOCKS5 (`:1080`), HTTP proxy (`:8080`) and DNS-over-TCP (`:53`) on top of them, with an optional TUN full-VPN mode (default route via `tun0`, split-tunnel CIDRs, nft kill switch). On top of that sit a multi-VPS daemon, a terminal UI, an embedded web GUI, an `ssh` shell launcher and an SFTP file-transfer engine.
+
+- `README.md` is the user manual (commands, config fields, systemd, deploy).
+- `JOURNAL.md` is the development history. Read its **"Findings from verification"** section before touching TUN, routing or the kill switch, and "Known gaps and deferred decisions" before proposing a design change.
+
+## Hard constraints
+
+- **Stdlib only, no third-party dependencies.** `go.mod` has no requirements, and that is deliberate. gVisor was rejected for this reason. Netlink, SFTP, the TCP stack, termios and the web UI are all hand-written. Do not add modules.
+- **Static Linux binary.** Build with `CGO_ENABLED=0`. It runs on Linux only; TUN polling is split by architecture with build tags (`internal/tun/poll_linux_poll.go` and `poll_linux_ppoll.go`, the latter for arm64/riscv64/loong64, which lack `poll`). A new syscall path must build for both sets.
+- **Version string.** Every feature or fix commit bumps `const version` in `main.go`, using a `X.Y.Z-tag` suffix (e.g. `0.10.1-arm64`), and puts the same string in the commit subject. (The version shown in the README's Commands table lags behind.)
+
+## Commands
+
+```bash
+CGO_ENABLED=0 go build -o sshvpn .        # build (binary must be named exactly "sshvpn", see below)
+GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null .   # check the ppoll build path
+go vet ./... && gofmt -l .                 # what "clean" means in JOURNAL entries
+go test -race ./...                        # full suite (the standard used in JOURNAL entries)
+go test -race -run TestName ./internal/pool/   # one test
+go test -tags netns -run TestNetNSRouteBatch ./internal/tun/   # real `ip -batch` in an unshare -rn netns; skips if unshare is unavailable
+```
+
+There is no Go toolchain on this workspace machine (`go` isn't on PATH), so building and testing happen on a box that has Go, such as tokyo-dev per JOURNAL.
+
+Test notes:
+- SFTP integration tests (`internal/filetransfer`, `internal/gui/files_test.go`) need an OpenSSH `sftp-server` binary; set `SSHVPN_TEST_SFTP_SERVER=/path/to/sftp-server` if it isn't found automatically, otherwise they skip.
+- Pool tests re-exec the test binary as a fake `ssh` (`GO_TEST_FAKE_SSH*` env vars, put on `PATH`). Follow that pattern rather than mocking `exec`.
+- This VM has about 1.5 CPUs and one-way-broken UDP loopback. Timing tests must use time budgets, never fixed success floors. Tests that need a UDP round trip must call handlers in-process.
+- `proc.IsSSHVPNProcess` requires argv[0]'s basename to be `sshvpn`, so pidfile and liveness checks only work with a binary of that name.
+- Never test TUN mode in the management session's own network namespace, because it replaces the default route. Live verification uses a `vpntest` netns (see JOURNAL). Start sshvpn there with `< /dev/null`.
+
+## Architecture
+
+Entry point: `main.go` dispatches subcommands. The legacy single-config commands (`up/down/status/cleanup`) are in `main.go` itself. Later features are in `cli_plan_a.go` (daemon, `ui`, `vps`, `connect`, `logs`), `cli_plan_b.go` (`gui`), `cli_plan_c.go` (`ssh`) and `cli_plan_c_files.go` (`put/get`). The "Plan A/B/C" names match the JOURNAL sections.
+
+**Data path (shared by both run modes):**
+- `pool` spawns and supervises `ssh -D 127.0.0.1:<ephemeral>` children (own process group + `Pdeathsig`, so nothing is orphaned), health-probes each tunnel and hands out the least-loaded healthy one. Failures are classified local/remote (`classify.go`). Only remote faults back off and mark a tunnel unhealthy. A per-tunnel generation counter discards stale probe results.
+- `socks5`, `httpproxy` and `dns` are listeners that dial through the pool (`relay` does the half-close copy). `split` decides direct-vs-tunnel per destination.
+- TUN mode: `tun` (raw-syscall `/dev/net/tun`, because Go's poller can't read it; routes via `ip -batch`; gateway state in `/run/sshvpn-tun-gateway`; network-change watcher) → `tunmode` (packet loop: TCP into `tcpip`'s userspace TCP stack, UDP/53 into DNS, other UDP into `udpgw`) → pool. `killswitch` owns the nft `inet sshvpn` table.
+- TUN invariants from JOURNAL: the main default route points at the TUN device, with explicit exception routes (fwmark policy routing does not work here and was removed). `killswitch.Arm` is one atomic `nft -f` transaction and is verified after applying. The kill switch is armed before the normal route is restored, and any error after arming fails closed (`sshvpn cleanup` recovers).
+
+**Two ways to run, same ports (they can't coexist):**
+- Legacy: `sshvpn up -c config.json`. `main.go` wires the services directly from `config`.
+- Daemon: `control.Manager` holds at most one active session built from a `profiles` entry. `Connect` hot-switches by stopping the old session and starting a new one. `control.Server` exposes it as HTTP over a Unix socket (`/run/sshvpn/control.sock` as root). The CLI, `tui` and `gui` are all clients of that socket via `control/client.go`. A profile stores the whole loaded `config.Config` as `Base`, so non-default tunables survive `--import-config`.
+
+**Side channels that do not touch the pool or the session:**
+- `sshargs` builds the hardened `ssh` argv (`-F /dev/null`, explicit `-i`, `IdentitiesOnly`, the profile's host-key policy and keepalives). It is shared by `sshvpn ssh` and the SFTP launch.
+- `filetransfer` is a stdlib SFTP v3 client over its own `ssh -s sftp` process, so it works with the VPN disconnected. It scans the whole tree before writing anything; skip is the default conflict answer; partials go to `.sshvpn-*.part` files and resume on reconnect. Writes are issued **in offset order** (async, 64 in flight) so partials stay contiguous, which resume depends on. The CLI, the GUI Files view (`gui/files.go`) and the TUI Files tab (`tui/files.go`) all drive this same engine. Each uses a separate browsing connection from its transfer connection.
+- `gui` serves `gui/web/*` through `go:embed` and listens on loopback. Mutating endpoints require a loopback `Origin` (CSRF guard). Paths cross the HTTP boundary as base64 so filenames that are not UTF-8 survive.
+- **SSH-only profiles** (`Profile.SSHOnly`, "Use as VPN" off) are enforced in one place, `control.Manager.Connect`, which refuses them before tearing down the running session. `SetSSHOnly` and `UpsertProfile` refuse to flag the connected or connecting profile. Any new connect path must go through `Manager.Connect`.
+- `tui` uses raw termios with a single stdin reader feeding `keyCh`. Everything, including the add-VPS wizard, must read keys from that channel.
+
+## Repo conventions
+
+- Add a dated JOURNAL.md entry for each plan or feature (what changed, what review found, what was live-verified on which box). Update the README when user-facing commands or keys change. "Live-verified" means observed on a real box, not just in unit tests.
+- `config.json`, `config-split.json` and `config-tun.json` are checked-in sample configs; `config.example.json` is the template the README tells users to copy.
+- The paths in `systemd/*.service` assume the `/root/sshvpn/` install layout used on the reference machines.

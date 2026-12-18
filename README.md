@@ -91,7 +91,7 @@ sudo sshvpn gui --no-open
 
 `vps add` options: `--user` (default `root`), `--port` (default
 `22`), `--pool` (1–4, default `2`), `--mode proxy|tun` (default
-`proxy`), `--split-file`, `--notes`. `vps list --json` prints JSON.
+`proxy`), `--split-file`, `--notes`, `--ssh-only`. `vps list --json` prints JSON.
 The latency column is filled in by `vps test` (or `t` in the TUI);
 connecting alone does not measure it, so an untested profile shows
 `-`.
@@ -104,11 +104,23 @@ download, progress, cancellation, reconnect resume, and one global choice
 for conflicts. The local pane is the filesystem visible to the GUI process;
 the GUI listens on loopback and keeps the existing local trust model.
 
+**SSH and files only profiles.** A VPS you only want to log into or
+copy files to — not route traffic through — can have **Use as VPN**
+turned off: `sudo sshvpn vps ssh-only <name> on` (or `vps add
+--ssh-only`, `v` in the TUI, the **SSH only** / **Use as VPN** button
+in the web UI). Such a profile is listed as `SSH-ONLY` and is never
+connected as a VPN or proxy: `connect` refuses it (exit code 1), as do
+the TUI, the web UI and `daemon --connect`, and a VPN already running on
+another VPS is left alone. `sshvpn ssh`, `put` / `get` and the Files
+views work as before. The VPS in use cannot be made SSH-only until you
+disconnect; `vps ssh-only <name> off` turns it back into a VPN profile.
+Profiles saved before this setting existed stay VPN profiles.
+
 **TUI keys:** `1/2/3/4` switch views (VPS Servers / Dashboard /
 Logs / Files), `↑/↓` or `j/k` select, `Enter` connect, `a` add VPS
-(wizard: name → host → port → user → key → mode), `f` Files,
-`t` test, `d` delete, `m` toggle proxy/tun mode, `x` disconnect,
-`q` quit.
+(wizard: name → host → port → user → key → use as VPN → mode),
+`f` Files, `t` test, `d` delete, `m` toggle proxy/tun mode,
+`v` toggle SSH and files only, `x` disconnect, `q` quit.
 
 The TUI **Files** view (`4` or `f`, bound to the selected VPS) is a
 dual-pane browser — this machine on the left, the VPS on the right —
@@ -278,7 +290,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status -c config.json` | Running or not; when running, shows profile, `user@host:port` (pool size), the three listen addresses, TUN settings, run ID and disconnect count. |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.9.0-files-gui`). |
+| `sshvpn version` | Print the version (`0.11.0-ssh-only`). |
 
 Daemon / multi-VPS commands:
 
@@ -287,10 +299,11 @@ Daemon / multi-VPS commands:
 | `sshvpn daemon [flags]` | Run the persistent multi-VPS daemon (see above). |
 | `sshvpn ui` (`tui`) | Launch the interactive terminal UI against the daemon. |
 | `sshvpn vps list [--json]` | List saved VPS profiles with latency and the active marker. |
-| `sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key path \| --gen-key] [--mode proxy\|tun] [--pool 2]` | Save a VPS profile (generates a dedicated keypair with `--gen-key`). |
+| `sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key path \| --gen-key] [--mode proxy\|tun] [--pool 2] [--ssh-only]` | Save a VPS profile (generates a dedicated keypair with `--gen-key`). |
 | `sshvpn vps rm <name>` | Delete a profile. |
 | `sshvpn vps test <name>` | Probe reachability (TCP + SSH auth); records the latency shown by `vps list`. |
 | `sshvpn vps pubkey <name>` | Print the profile's public key (to authorize on the VPS). |
+| `sshvpn vps ssh-only <name> on\|off` | `on`: SSH terminal and files only, never connected as a VPN. `off`: a VPN profile again. Refused for the VPS in use. |
 | `sshvpn connect <name> [--mode proxy\|tun]` (`switch` is an alias) | Connect (or hot-switch) to a VPS via the daemon. |
 | `sshvpn ssh <name> [-- <command...>]` (`shell` is an alias) | Open an interactive shell on a VPS, or run one remote command; `--print` shows the ssh command without connecting. |
 | `sshvpn put <name> <local-path...> <remote-dir>` | Upload files or folders over a separate SFTP connection; `--replace`, `--skip`, and `--keep-both` choose conflicts. |

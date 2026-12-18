@@ -86,7 +86,7 @@ func cmdUI(args []string) {
 
 func cmdVPS(args []string) {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "Usage: sshvpn vps <list|add|rm|test|pubkey> [options]")
+		fmt.Fprintln(os.Stderr, "Usage: sshvpn vps <list|add|rm|test|pubkey|ssh-only> [options]")
 		os.Exit(2)
 	}
 	sub := args[0]
@@ -102,6 +102,8 @@ func cmdVPS(args []string) {
 		cmdVPSTest(rest)
 	case "pubkey":
 		cmdVPSPubKey(rest)
+	case "ssh-only":
+		cmdVPSSSHOnly(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown vps subcommand: %s\n", sub)
 		os.Exit(2)
@@ -144,7 +146,7 @@ func cmdVPSList(args []string) {
 		fmt.Println("No VPS profiles configured. Add one with: sshvpn vps add <name> --host <ip> --gen-key")
 		return
 	}
-	fmt.Printf("%-16s %-28s %-6s %-8s %s\n", "NAME", "ENDPOINT", "MODE", "RTT", "ACTIVE")
+	fmt.Printf("%-16s %-28s %-8s %-8s %s\n", "NAME", "ENDPOINT", "MODE", "RTT", "ACTIVE")
 	for _, p := range list {
 		rtt := "-"
 		if p.LastRTTMs > 0 {
@@ -154,8 +156,60 @@ func cmdVPSList(args []string) {
 		if p.Name == active {
 			mark = "*"
 		}
-		fmt.Printf("%-16s %-28s %-6s %-8s %s\n",
-			p.Name, fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port), strings.ToUpper(p.Mode), rtt, mark)
+		fmt.Printf("%-16s %-28s %-8s %-8s %s\n",
+			p.Name, fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port), strings.ToUpper(p.ModeLabel()), rtt, mark)
+	}
+}
+
+// cmdVPSSSHOnly turns a profile's SSH-only setting ("Use as VPN" off)
+// on or off: sshvpn vps ssh-only <name> on|off.
+func cmdVPSSSHOnly(args []string) {
+	fs := flag.NewFlagSet("vps ssh-only", flag.ExitOnError)
+	sockPath := fs.String("socket", control.DefaultSocketPath(), "Unix control socket path")
+	profPath := fs.String("profiles", profiles.DefaultPath(), "VPS profiles JSON file path")
+	var pos []string
+	for len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+	_ = fs.Parse(args)
+	pos = append(pos, fs.Args()...)
+	usage := "Usage: sshvpn vps ssh-only <name> on|off   (on: SSH terminal and files only, never a VPN)"
+	if len(pos) != 2 {
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	}
+	name := pos[0]
+	var on bool
+	switch strings.ToLower(pos[1]) {
+	case "on", "true", "yes":
+		on = true
+	case "off", "false", "no":
+		on = false
+	default:
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	}
+
+	client := control.NewClient(*sockPath)
+	var err error
+	if client.Ping() {
+		err = client.SetSSHOnly(name, on)
+	} else {
+		var store *profiles.Store
+		store, err = profiles.Open(*profPath)
+		if err == nil {
+			err = store.SetSSHOnly(name, on)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vps ssh-only: %v\n", err)
+		os.Exit(1)
+	}
+	if on {
+		fmt.Printf("%s is now %s: it will not connect as a VPN; use sshvpn ssh / put / get or the Files views\n", name, profiles.SSHOnlyLabel)
+	} else {
+		fmt.Printf("%s can be used as a VPN again\n", name)
 	}
 }
 
@@ -170,6 +224,7 @@ func cmdVPSAdd(args []string) {
 	genKey := fs.Bool("gen-key", false, "generate a dedicated ed25519 SSH keypair")
 	poolSize := fs.Int("pool", 2, "SSH tunnel pool size (1-4)")
 	mode := fs.String("mode", "proxy", "default mode: proxy or tun")
+	sshOnly := fs.Bool("ssh-only", false, "SSH terminal and file transfer only: never connect this VPS as a VPN")
 	splitFile := fs.String("split-file", "", "optional split-tunnel direct CIDR file")
 	notes := fs.String("notes", "", "optional description")
 
@@ -184,7 +239,7 @@ func cmdVPSAdd(args []string) {
 		name = fs.Arg(0)
 	}
 	if name == "" || *host == "" {
-		fmt.Fprintln(os.Stderr, "Usage: sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key /path | --gen-key] [--mode proxy|tun]")
+		fmt.Fprintln(os.Stderr, "Usage: sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key /path | --gen-key] [--mode proxy|tun] [--ssh-only]")
 		os.Exit(2)
 	}
 
@@ -210,6 +265,7 @@ func cmdVPSAdd(args []string) {
 		KillSwitch: *mode == "tun",
 		SplitFile:  *splitFile,
 		Notes:      *notes,
+		SSHOnly:    *sshOnly,
 	}
 
 	client := control.NewClient(*sockPath)
@@ -227,7 +283,7 @@ func cmdVPSAdd(args []string) {
 		fmt.Fprintf(os.Stderr, "save vps: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Saved VPS %q (%s@%s:%d, key=%s, mode=%s)\n", p.Name, p.User, p.Host, p.Port, p.KeyFile, p.Mode)
+	fmt.Printf("Saved VPS %q (%s@%s:%d, key=%s, mode=%s)\n", p.Name, p.User, p.Host, p.Port, p.KeyFile, p.ModeLabel())
 	if pubKey != "" {
 		fmt.Println("\nAuthorize this public key on your VPS (~/.ssh/authorized_keys):")
 		fmt.Println(pubKey)

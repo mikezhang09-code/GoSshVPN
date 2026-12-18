@@ -148,6 +148,8 @@ func Run(client *control.Client, store *profiles.Store) error {
 				app.actionDeleteSelected()
 			case "m":
 				app.actionToggleMode()
+			case "v":
+				app.actionToggleVPNSelected()
 			case "r":
 				app.actionReloadSplit()
 			case "a":
@@ -320,13 +322,17 @@ func (a *App) actionConnectSelected() {
 	if tab != tabVPS {
 		return
 	}
-	if !online {
-		a.setNotice("Daemon offline. Start it first: sudo sshvpn daemon", true)
+	p, ok := a.selectedProfile()
+	if !ok && online {
+		a.setNotice("No VPS selected. Press 'a' to add one.", true)
 		return
 	}
-	p, ok := a.selectedProfile()
-	if !ok {
-		a.setNotice("No VPS selected. Press 'a' to add one.", true)
+	if ok && p.SSHOnly {
+		a.setNotice(sshOnlyNotice(p.Name), true)
+		return
+	}
+	if !online {
+		a.setNotice("Daemon offline. Start it first: sudo sshvpn daemon", true)
 		return
 	}
 	a.setNotice(fmt.Sprintf("Connecting to %s (%s)...", p.Name, p.Host), false)
@@ -340,6 +346,44 @@ func (a *App) actionConnectSelected() {
 		a.refresh()
 		a.render()
 	}()
+}
+
+// sshOnlyNotice is shown when Enter is pressed on an SSH-only profile.
+func sshOnlyNotice(name string) string {
+	return fmt.Sprintf("%s is %s — [f] Files, or run: sudo sshvpn ssh %s. [v] turns Use as VPN back on.", name, profiles.SSHOnlyLabel, name)
+}
+
+// actionToggleVPNSelected flips "Use as VPN" (SSH-only) on the selected
+// profile. The daemon refuses to make the connected VPS SSH-only.
+func (a *App) actionToggleVPNSelected() {
+	a.mu.Lock()
+	tab := a.tab
+	online := a.daemonOnline
+	a.mu.Unlock()
+	if tab != tabVPS {
+		return
+	}
+	p, ok := a.selectedProfile()
+	if !ok {
+		return
+	}
+	on := !p.SSHOnly
+	var err error
+	if online {
+		err = a.client.SetSSHOnly(p.Name, on)
+	} else {
+		err = a.store.SetSSHOnly(p.Name, on)
+	}
+	if err != nil {
+		a.setNotice("Change failed: "+err.Error(), true)
+		return
+	}
+	if on {
+		a.setNotice(fmt.Sprintf("%s is now %s (Use as VPN off)", p.Name, profiles.SSHOnlyLabel), false)
+	} else {
+		a.setNotice(fmt.Sprintf("%s can be used as a VPN again (Use as VPN on)", p.Name), false)
+	}
+	a.refresh()
 }
 
 func (a *App) actionDisconnect() {
@@ -568,14 +612,23 @@ func (a *App) runAddWizard(keyCh <-chan string) {
 		keyFile = priv
 		pubKey = pub
 	}
-	mode, ok := ask("Default mode (proxy / tun)", "proxy")
+	useVPN, ok := ask("Use as VPN? (y = VPN, n = SSH and files only)", "y")
 	if !ok {
 		a.setNotice("Add VPS cancelled", false)
 		return
 	}
-	mode = strings.ToLower(mode)
-	if mode != "tun" {
-		mode = "proxy"
+	sshOnly := strings.HasPrefix(strings.ToLower(useVPN), "n")
+	mode := "proxy"
+	if !sshOnly {
+		mode, ok = ask("Default mode (proxy / tun)", "proxy")
+		if !ok {
+			a.setNotice("Add VPS cancelled", false)
+			return
+		}
+		mode = strings.ToLower(mode)
+		if mode != "tun" {
+			mode = "proxy"
+		}
 	}
 
 	p := profiles.Profile{
@@ -587,6 +640,7 @@ func (a *App) runAddWizard(keyCh <-chan string) {
 		PoolSize:   2,
 		Mode:       mode,
 		KillSwitch: mode == "tun",
+		SSHOnly:    sshOnly,
 	}
 	if a.client.Ping() {
 		err = a.client.UpsertVPS(p)
@@ -685,11 +739,11 @@ func (a *App) render() {
 			ansiClrEnd,
 		))
 	} else {
-		b.WriteString(fmt.Sprintf(" %s[1-4]%s Views  %s[↑/↓]%s Select  %s[Enter]%s Connect  %s[a]%s Add VPS  %s[f]%s Files  %s[t]%s Test  %s[d]%s Del  %s[m]%s Mode  %s[x]%s Disconnect  %s[q]%s Quit%s",
+		b.WriteString(fmt.Sprintf(" %s[1-4]%s Views  %s[↑/↓]%s Select  %s[Enter]%s Connect  %s[a]%s Add VPS  %s[f]%s Files  %s[t]%s Test  %s[d]%s Del  %s[m]%s Mode  %s[v]%s SSH-only  %s[x]%s Disconnect  %s[q]%s Quit%s",
 			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
 			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
 			ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset,
-			ansiBold, ansiReset,
+			ansiBold, ansiReset, ansiBold, ansiReset,
 			ansiClrEnd,
 		))
 	}
@@ -744,8 +798,12 @@ func renderVPSTab(b *strings.Builder, list []profiles.Profile, cursor int, st co
 			lineStart = ansiReverse
 			lineEnd = ansiReset
 		}
-		b.WriteString(fmt.Sprintf("%s%s%-16s %-26s %-8s %-10s%s %s%s\n",
-			lineStart, prefix, truncate(p.Name, 16), truncate(endpoint, 26), strings.ToUpper(p.Mode), rtt, lineEnd, status, ansiClrEOL))
+		mode := strings.ToUpper(p.ModeLabel())
+		if p.SSHOnly && i != cursor {
+			mode = ansiDim + mode + ansiReset
+		}
+		b.WriteString(fmt.Sprintf("%s%s%-16s %-26s %s %-10s%s %s%s\n",
+			lineStart, prefix, truncate(p.Name, 16), truncate(endpoint, 26), padRight(mode, 8), rtt, lineEnd, status, ansiClrEOL))
 	}
 }
 
@@ -823,6 +881,28 @@ func renderLogsTab(b *strings.Builder, logs []string, maxLines int) {
 	for _, line := range logs[start:] {
 		b.WriteString(" " + line + ansiClrEOL + "\n")
 	}
+}
+
+// padRight pads s to width visible columns, ignoring ANSI escapes.
+func padRight(s string, width int) string {
+	visible := 0
+	inEsc := false
+	for _, r := range s {
+		switch {
+		case r == '\x1b':
+			inEsc = true
+		case inEsc:
+			if r == 'm' {
+				inEsc = false
+			}
+		default:
+			visible++
+		}
+	}
+	if visible >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-visible)
 }
 
 func truncate(s string, max int) string {

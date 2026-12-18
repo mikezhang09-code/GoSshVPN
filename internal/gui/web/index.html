@@ -222,13 +222,16 @@
           <label>Host (IP or domain) <input name="host" required placeholder="158.247.219.151"></label>
           <label>SSH Port <input name="port" type="number" value="22" min="1" max="65535"></label>
           <label>SSH User <input name="user" value="root"></label>
+          <label class="check-row"><input type="checkbox" name="use_vpn" id="use-vpn-input" checked> Use as VPN
+            <span class="muted small" id="use-vpn-hint">This VPS can be connected as a proxy or full VPN.</span>
+          </label>
           <label>Default Mode
-            <select name="mode">
+            <select name="mode" id="mode-input">
               <option value="proxy">Proxy Only (SOCKS5 + HTTP + DNS)</option>
               <option value="tun">Full VPN (TUN + Kill-Switch)</option>
             </select>
           </label>
-          <label>Tunnel Pool Size <input name="pool_size" type="number" value="2" min="1" max="4"></label>
+          <label>Tunnel Pool Size <input name="pool_size" id="pool-input" type="number" value="2" min="1" max="4"></label>
         </div>
         <label class="full">SSH Private Key Path
           <div class="key-row">

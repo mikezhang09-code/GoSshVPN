@@ -121,6 +121,11 @@ func (c *Client) UpsertVPS(p profiles.Profile) error {
 	return c.doJSON(http.MethodPost, "/v1/vps", p, nil)
 }
 
+// SetSSHOnly turns SSH-only ("Use as VPN" off) on or off for a profile.
+func (c *Client) SetSSHOnly(name string, on bool) error {
+	return c.doJSON(http.MethodPost, "/v1/vps/ssh-only", map[string]any{"name": name, "ssh_only": on}, nil)
+}
+
 // RemoveVPS deletes a VPS profile by name.
 func (c *Client) RemoveVPS(name string) error {
 	return c.doJSON(http.MethodDelete, "/v1/vps?name="+url.QueryEscape(name), nil, nil)

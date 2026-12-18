@@ -44,7 +44,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.10.1-arm64"
+const version = "0.11.0-ssh-only"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -97,6 +97,7 @@ Interactive & Multi-VPS Commands:
   gui [--listen 127.0.0.1:18080]       launch local web GUI (app window)
   daemon [--socket ...] [--profiles .] run persistent multi-VPS control daemon
   vps <list|add|rm|test|pubkey>        manage saved VPS endpoints
+  vps ssh-only <name> on|off           SSH and files only: never connect this VPS as a VPN
   connect <name> [--mode proxy|tun]    connect (or hot-switch) to a VPS via daemon
   switch <name> [--mode proxy|tun]     alias for connect
   ssh <name> [-- <command...>]         open an interactive shell on a VPS (or run one command)

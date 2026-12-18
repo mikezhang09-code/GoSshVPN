@@ -101,9 +101,9 @@
     if (state.status.state === "connected") {
       await disconnectVPN();
     } else {
-      const target = $("vps-select").value || state.activeProfile;
+      const target = $("vps-select").value;
       if (!target) {
-        toast("Add a VPS server first.", true);
+        toast(state.vps.length ? "Every VPS is set to SSH and files only. Turn on Use as VPN for one in VPS Servers." : "Add a VPS server first.", true);
         return;
       }
       await connectProfile(target, state.selectedMode);
@@ -185,8 +185,19 @@
   });
 
   // Add VPS modal
+  // "Use as VPN" off = SSH and files only: the VPN settings do not apply.
+  const syncUseVPN = () => {
+    const useVPN = $("use-vpn-input").checked;
+    $("mode-input").disabled = !useVPN;
+    $("pool-input").disabled = !useVPN;
+    $("use-vpn-hint").textContent = useVPN
+      ? "This VPS can be connected as a proxy or full VPN."
+      : "SSH and files only: never connected as a VPN. SSH terminal (sshvpn ssh) and Files still work.";
+  };
+  $("use-vpn-input").addEventListener("change", syncUseVPN);
   const openModal = () => {
     $("vps-form").reset();
+    syncUseVPN();
     $("pubkey-box").classList.add("hidden");
     $("modal-backdrop").classList.remove("hidden");
   };
@@ -236,7 +247,14 @@
       mode: String(fd.get("mode") || "proxy"),
       pool_size: Number(fd.get("pool_size") || 2),
       kill_switch: String(fd.get("mode")) === "tun",
+      ssh_only: !$("use-vpn-input").checked,
     };
+    if (payload.ssh_only) {
+      // Disabled fields are left out of FormData; keep the defaults.
+      payload.mode = "proxy";
+      payload.pool_size = 2;
+      payload.kill_switch = false;
+    }
     try {
       await api("/api/vps", { method: "POST", body: JSON.stringify(payload) });
       toast(`Saved VPS "${payload.name}"`);
@@ -275,7 +293,9 @@
         $("conn-sub").textContent = st.last_error || "Check logs for details";
       } else {
         $("conn-state").textContent = "Disconnected";
-        $("conn-sub").textContent = state.vps.length ? "Click power to connect" : "Add a VPS server to get started";
+        $("conn-sub").textContent = vpnProfiles().length
+          ? "Click power to connect"
+          : state.vps.length ? "Every VPS is set to SSH and files only" : "Add a VPS server to get started";
       }
     }
 
@@ -318,16 +338,35 @@
     }
   }
 
+  // Profiles that may be connected as a VPN (SSH-only ones never are).
+  function vpnProfiles() {
+    return state.vps.filter((p) => !p.ssh_only);
+  }
+
+  function openFilesFor(name) {
+    const select = $("files-profile-select");
+    if (!state.files.loaded) {
+      state.files.profile = name;
+      select.value = name;
+    } else if (select.value !== name) {
+      select.value = name;
+      select.dispatchEvent(new Event("change"));
+    }
+    document.querySelector('.nav-btn[data-view="files"]').click();
+  }
+
   function renderVPS() {
     renderFileProfiles();
-    // Update quick dropdown without losing selection
+    // Update quick dropdown without losing selection. It lists only the
+    // VPN profiles: an SSH-only VPS cannot be connected.
     const sel = $("vps-select");
     const prev = sel.value;
-    sel.innerHTML = state.vps.length
-      ? state.vps.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.host)})</option>`).join("")
-      : `<option value="">No VPS configured</option>`;
+    const vpnList = vpnProfiles();
+    sel.innerHTML = vpnList.length
+      ? vpnList.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.host)})</option>`).join("")
+      : `<option value="">${state.vps.length ? "No VPS set to Use as VPN" : "No VPS configured"}</option>`;
     const desired = (state.status.state === "connected" && state.status.active_profile) || prev || state.activeProfile;
-    if (desired && state.vps.some((p) => p.name === desired)) {
+    if (desired && vpnList.some((p) => p.name === desired)) {
       sel.value = desired;
     }
 
@@ -343,12 +382,19 @@
         <tr>
           <td><strong>${esc(p.name)}</strong> ${isActive ? '<span class="badge badge-green">ACTIVE</span>' : ""}</td>
           <td><code>${esc(p.user)}@${esc(p.host)}:${p.port}</code></td>
-          <td><span class="badge badge-muted">${esc((p.mode || "proxy").toUpperCase())}</span></td>
+          <td>${p.ssh_only
+            ? '<span class="badge badge-amber" title="SSH and files only: never connected as a VPN">SSH ONLY</span>'
+            : `<span class="badge badge-muted">${esc((p.mode || "proxy").toUpperCase())}</span>`}</td>
           <td>${rtt}</td>
           <td class="right">
             <div class="actions">
-              <button class="btn btn-sm ${isActive ? "" : "btn-primary"}" data-act="connect" data-name="${esc(p.name)}">${isActive ? "Reconnect" : "Connect"}</button>
+              ${p.ssh_only
+                ? `<button class="btn btn-sm btn-primary" data-act="files" data-name="${esc(p.name)}" title="Browse and transfer files on this VPS">Files</button>`
+                : `<button class="btn btn-sm ${isActive ? "" : "btn-primary"}" data-act="connect" data-name="${esc(p.name)}">${isActive ? "Reconnect" : "Connect"}</button>`}
               <button class="btn btn-sm" data-act="test" data-name="${esc(p.name)}">Test</button>
+              <button class="btn btn-sm" data-act="${p.ssh_only ? "use-vpn" : "ssh-only"}" data-name="${esc(p.name)}"
+                title="${p.ssh_only ? "Allow this VPS to be connected as a VPN" : "Use this VPS for the SSH terminal and files only, never as a VPN"}"
+                ${isActive && !p.ssh_only ? "disabled" : ""}>${p.ssh_only ? "Use as VPN" : "SSH only"}</button>
               <button class="btn btn-sm btn-danger" data-act="delete" data-name="${esc(p.name)}">Delete</button>
             </div>
           </td>
@@ -362,6 +408,17 @@
         const name = btn.dataset.name;
         if (act === "connect") {
           await connectProfile(name, "");
+        } else if (act === "files") {
+          openFilesFor(name);
+        } else if (act === "ssh-only" || act === "use-vpn") {
+          const sshOnly = act === "ssh-only";
+          try {
+            await api("/api/vps/ssh-only", { method: "POST", body: JSON.stringify({ name, ssh_only: sshOnly }) });
+            toast(sshOnly ? `${name} is now SSH and files only` : `${name} can be used as a VPN again`);
+            await poll();
+          } catch (e) {
+            toast("Change failed: " + e.message, true);
+          }
         } else if (act === "test") {
           toast(`Testing ${name}…`);
           try {

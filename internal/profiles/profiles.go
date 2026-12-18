@@ -38,6 +38,12 @@ type Profile struct {
 	Notes        string   `json:"notes,omitempty"`
 	LastRTTMs    int64    `json:"last_rtt_ms,omitempty"`
 	LastTested   string   `json:"last_tested,omitempty"`
+	// SSHOnly marks a VPS used for the SSH terminal and file transfer
+	// only ("Use as VPN" off). The daemon never connects it as a VPN
+	// or proxy; `sshvpn ssh`, put/get and the Files views work as
+	// before. False (the zero value) keeps profiles saved before this
+	// field existed as VPN profiles.
+	SSHOnly bool `json:"ssh_only,omitempty"`
 	// Base is the full runtime config this profile was imported from
 	// (a legacy config.json via ImportLegacyConfig). ToConfig starts
 	// from a clone of Base so non-default tunables — DNS upstreams,
@@ -67,6 +73,27 @@ func (p Profile) Defaults() Profile {
 		p.Mode = "proxy"
 	}
 	return p
+}
+
+// SSHOnlyLabel is how an SSH-only profile is shown in place of its mode.
+const SSHOnlyLabel = "SSH and files only"
+
+// ModeLabel is the profile's mode for display: "proxy", "tun" or, for an
+// SSH-only profile, "ssh-only".
+func (p Profile) ModeLabel() string {
+	if p.SSHOnly {
+		return "ssh-only"
+	}
+	return p.Defaults().Mode
+}
+
+// VPNRefusal explains why the profile cannot be connected as a VPN, or
+// returns "" when it can.
+func (p Profile) VPNRefusal() string {
+	if !p.SSHOnly {
+		return ""
+	}
+	return fmt.Sprintf("%s is set to %s; turn on Use as VPN for it to connect (sshvpn vps ssh-only %s off)", p.Name, SSHOnlyLabel, p.Name)
 }
 
 // ToConfig builds a complete runtime *config.Config from a VPS Profile.
@@ -349,6 +376,20 @@ func (s *Store) Remove(name string) error {
 		}
 	}
 	return s.saveLocked()
+}
+
+// SetSSHOnly turns SSH-only on or off for a saved profile, keeping every
+// other field (unlike Upsert, which replaces the whole profile).
+func (s *Store) SetSSHOnly(name string, on bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Profiles {
+		if s.data.Profiles[i].Name == name {
+			s.data.Profiles[i].SSHOnly = on
+			return s.saveLocked()
+		}
+	}
+	return fmt.Errorf("profile %q not found", name)
 }
 
 // UpdateRTT stores the most recent probe latency on a profile.

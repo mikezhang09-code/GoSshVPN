@@ -184,3 +184,45 @@ func TestHandleCleanupOfflineAndOnline(t *testing.T) {
 		t.Fatalf("online GET /api/status = %d, want 200", rec.Code)
 	}
 }
+
+func TestHandleVPSSSHOnlyOffline(t *testing.T) {
+	dir := t.TempDir()
+	store, err := profiles.Open(filepath.Join(dir, "profiles.json"))
+	if err != nil {
+		t.Fatalf("profiles.Open: %v", err)
+	}
+	if err := store.Upsert(profiles.Profile{Name: "files", Host: "192.0.2.2", KeyFile: "/k"}); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("127.0.0.1:0", control.NewClient(filepath.Join(dir, "nonexistent.sock")), store)
+	post := func(body, origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/vps/ssh-only", bytes.NewBufferString(body))
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post(`{"name":"files","ssh_only":true}`, "https://evil.example.com"); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin = %d, want 403", rec.Code)
+	}
+	if rec := post(`{"name":"files","ssh_only":true}`, "http://127.0.0.1:18080"); rec.Code != http.StatusOK {
+		t.Fatalf("POST ssh-only = %d: %s", rec.Code, rec.Body.String())
+	}
+	if p, _ := store.Get("files"); !p.SSHOnly {
+		t.Fatalf("store not updated")
+	}
+	if rec := post(`{"name":"missing","ssh_only":true}`, "http://127.0.0.1:18080"); rec.Code != http.StatusConflict {
+		t.Fatalf("missing profile = %d, want 409", rec.Code)
+	}
+	if rec := post(`{"name":""}`, "http://127.0.0.1:18080"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty name = %d, want 400", rec.Code)
+	}
+
+	// The page ships the Use as VPN checkbox.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(rec.Body.String(), `id="use-vpn-input"`) {
+		t.Fatalf("index.html missing the Use as VPN checkbox")
+	}
+}
