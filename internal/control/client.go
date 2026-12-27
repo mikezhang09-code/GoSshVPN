@@ -126,6 +126,11 @@ func (c *Client) SetSSHOnly(name string, on bool) error {
 	return c.doJSON(http.MethodPost, "/v1/vps/ssh-only", map[string]any{"name": name, "ssh_only": on}, nil)
 }
 
+// SetEngine sets a profile's tunnel SSH engine ("openssh" or "native").
+func (c *Client) SetEngine(name, engine string) error {
+	return c.doJSON(http.MethodPost, "/v1/vps/engine", map[string]any{"name": name, "engine": engine}, nil)
+}
+
 // RemoveVPS deletes a VPS profile by name.
 func (c *Client) RemoveVPS(name string) error {
 	return c.doJSON(http.MethodDelete, "/v1/vps?name="+url.QueryEscape(name), nil, nil)

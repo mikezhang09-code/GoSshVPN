@@ -332,7 +332,7 @@
             <span class="${t.healthy ? "dot-ok" : "dot-bad"}">${t.healthy ? "● Healthy" : "● Down"}</span>
           </div>
           <div class="muted">RTT: ${t.rtt_ms > 0 ? t.rtt_ms + " ms" : "—"} · In-flight: ${t.inflight}</div>
-          <div class="muted" style="font-size:11.5px;margin-top:2px;">${esc(t.socks_addr)}</div>
+          <div class="muted" style="font-size:11.5px;margin-top:2px;">${esc(t.socks_addr || (t.engine === "native" ? "native SSH" : ""))}</div>
         </div>
       `).join("");
     }

@@ -13,6 +13,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"sshvpn/internal/config"
 	"sshvpn/internal/control"
 	"sshvpn/internal/log"
 	"sshvpn/internal/profiles"
@@ -88,7 +89,7 @@ func cmdUI(args []string) {
 
 func cmdVPS(args []string) {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "Usage: sshvpn vps <list|add|rm|test|pubkey|ssh-only> [options]")
+		fmt.Fprintln(os.Stderr, "Usage: sshvpn vps <list|add|rm|test|pubkey|ssh-only|engine> [options]")
 		os.Exit(2)
 	}
 	sub := args[0]
@@ -106,6 +107,8 @@ func cmdVPS(args []string) {
 		cmdVPSPubKey(rest)
 	case "ssh-only":
 		cmdVPSSSHOnly(rest)
+	case "engine":
+		cmdVPSEngine(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown vps subcommand: %s\n", sub)
 		os.Exit(2)
@@ -275,6 +278,9 @@ func formatDaemonStatus(sock string, st control.StatusSnapshot) string {
 			}
 		}
 		fmt.Fprintf(&b, "  mode: %s\n", mode)
+		if st.Engine == config.EngineNative {
+			b.WriteString("  ssh engine: native (built-in client)\n")
+		}
 		fmt.Fprintf(&b, "  uptime: %s\n", (time.Duration(st.UptimeSeconds) * time.Second).String())
 		fmt.Fprintf(&b, "  tunnels: %d/%d healthy, %d disconnects\n", st.HealthyTunnels, st.TotalTunnels, st.Disconnects)
 		fmt.Fprintf(&b, "  socks5: %s\n  http: %s\n  dns: %s\n", st.SOCKS5Listen, st.HTTPListen, st.DNSListen)
@@ -309,6 +315,51 @@ func formatNotRunning(sock string, hint bool) string {
 		b.WriteString(sudoHint)
 	}
 	return b.String()
+}
+
+// cmdVPSEngine sets a profile's tunnel SSH engine:
+// sshvpn vps engine <name> openssh|native.
+func cmdVPSEngine(args []string) {
+	fs := flag.NewFlagSet("vps engine", flag.ExitOnError)
+	sockPath := fs.String("socket", control.DefaultSocketPath(), "Unix control socket path")
+	profPath := fs.String("profiles", profiles.DefaultPath(), "VPS profiles JSON file path")
+	var pos []string
+	for len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+	_ = fs.Parse(args)
+	pos = append(pos, fs.Args()...)
+	usage := "Usage: sshvpn vps engine <name> openssh|native   (native: built-in SSH client, faster single downloads on long links)"
+	if len(pos) != 2 {
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	}
+	name, engine := pos[0], strings.ToLower(pos[1])
+	if engine != config.EngineOpenSSH && engine != config.EngineNative {
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	}
+	client := control.NewClient(*sockPath)
+	var err error
+	if client.Ping() {
+		err = client.SetEngine(name, engine)
+	} else {
+		var store *profiles.Store
+		store, err = profiles.Open(*profPath)
+		if err == nil {
+			err = store.SetEngine(name, engine)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vps engine: %v\n", err)
+		os.Exit(1)
+	}
+	if engine == config.EngineNative {
+		fmt.Printf("%s now uses the built-in SSH client for its tunnels (from the next connect). It needs a key without a passphrase; `sshvpn ssh` and file transfer still use ssh.\n", name)
+	} else {
+		fmt.Printf("%s now uses OpenSSH (ssh -D) for its tunnels (from the next connect).\n", name)
+	}
 }
 
 // cmdVPSSSHOnly turns a profile's SSH-only setting ("Use as VPN" off)

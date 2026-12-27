@@ -52,6 +52,7 @@ type StatusSnapshot struct {
 	User           string              `json:"user,omitempty"`
 	Mode           string              `json:"mode,omitempty"` // "proxy" or "tun"
 	KillSwitch     bool                `json:"kill_switch"`
+	Engine         string              `json:"engine,omitempty"` // tunnel SSH engine: "openssh" or "native"
 	StartedAt      string              `json:"started_at,omitempty"`
 	UptimeSeconds  int64               `json:"uptime_seconds"`
 	SOCKS5Listen   string              `json:"socks5_listen,omitempty"`
@@ -247,6 +248,22 @@ func (m *Manager) SetSSHOnly(name string, on bool) error {
 		return err
 	}
 	m.log.Info("VPS use changed", "profile", name, "ssh_only", on)
+	return nil
+}
+
+// SetEngine sets a saved profile's tunnel SSH engine ("openssh" or
+// "native"). Like an edit, it is refused for the VPS in use: the
+// running pool would keep its engine until the next connect.
+func (m *Manager) SetEngine(name, engine string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inUseLocked(name) {
+		return fmt.Errorf("%s is the VPN in use; disconnect before changing its SSH engine", name)
+	}
+	if err := m.store.SetEngine(name, engine); err != nil {
+		return err
+	}
+	m.log.Info("VPS SSH engine changed", "profile", name, "engine", engine)
 	return nil
 }
 
@@ -487,6 +504,7 @@ func (m *Manager) Status() StatusSnapshot {
 	snap.User = sess.cfg.SSH.User
 	snap.Mode = modeLabel(sess.cfg.Tun.Enabled)
 	snap.KillSwitch = sess.cfg.Tun.Enabled && sess.cfg.Tun.KillSwitch
+	snap.Engine = sess.cfg.SSH.EngineOrDefault()
 	snap.StartedAt = sess.startedAt.UTC().Format(time.RFC3339)
 	snap.UptimeSeconds = int64(time.Since(sess.startedAt).Seconds())
 	snap.SOCKS5Listen = sess.cfg.SOCKS5.Listen
@@ -537,6 +555,7 @@ func NewServer(sockPath string, mgr *Manager) *Server {
 	mux.HandleFunc("/v1/vps/test", s.handleVPSTest)
 	mux.HandleFunc("/v1/vps/gen-key", s.handleVPSGenKey)
 	mux.HandleFunc("/v1/vps/ssh-only", s.handleVPSSSHOnly)
+	mux.HandleFunc("/v1/vps/engine", s.handleVPSEngine)
 	mux.HandleFunc("/v1/connect", s.handleConnect)
 	mux.HandleFunc("/v1/switch", s.handleConnect)
 	mux.HandleFunc("/v1/disconnect", s.handleDisconnect)
@@ -676,6 +695,26 @@ func (s *Server) handleVPSSSHOnly(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.mgr.SetSSHOnly(strings.TrimSpace(req.Name), req.SSHOnly); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleVPSEngine(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Name   string `json:"name"`
+		Engine string `json:"engine"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.mgr.SetEngine(strings.TrimSpace(req.Name), strings.TrimSpace(req.Engine)); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}

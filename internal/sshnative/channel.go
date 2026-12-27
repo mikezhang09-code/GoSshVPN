@@ -375,9 +375,15 @@ func (ch *channel) Read(p []byte) (int, error) {
 // windowAdjustLocked decides the next WINDOW_ADJUST once half the
 // window has been consumed.
 //
-// When that took less than one round trip, the window limits
-// throughput (window-limited, the sender empties half of it in about
-// RTT/2), so it doubles, as far as the connection's budget allows.
+// When that took less than two round trips, the window limits
+// throughput, so it doubles, as far as the connection's budget allows.
+// Window-limited, the credit returned at each half-window arrives
+// back a round trip later, so half a window is consumed about once
+// per RTT (measured live: 230-300 ms at RTT 242 ms). A threshold of
+// one RTT sat exactly on that boundary, and the window stayed at 2 MB
+// (about 4 MB/s at 245 ms) whenever jitter put the intervals just
+// above it. Two RTTs also grows a window that is half used; the
+// connection budget bounds what that costs.
 // When the connection is over budget (new channels started with their
 // initial windows), a channel above the initial size gives some back by
 // returning less than it consumed.
@@ -394,7 +400,7 @@ func (ch *channel) windowAdjustLocked() uint32 {
 	now := time.Now()
 	cfg := &ch.c.cfg
 	var over int64
-	if rtt := ch.c.RTT(); rtt > 0 && now.Sub(ch.lastAdjust) < rtt && ch.windowSize < cfg.MaxWindow {
+	if rtt := ch.c.RTT(); rtt > 0 && now.Sub(ch.lastAdjust) < 2*rtt && ch.windowSize < cfg.MaxWindow {
 		want := int64(ch.windowSize)
 		if int64(ch.windowSize)+want > int64(cfg.MaxWindow) {
 			want = int64(cfg.MaxWindow - ch.windowSize)

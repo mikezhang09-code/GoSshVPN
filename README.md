@@ -125,6 +125,22 @@ another VPS is left alone. `sshvpn ssh` (and `s` in the TUI), `put` /
 disconnect; `vps ssh-only <name> off` turns it back into a VPN profile.
 Profiles saved before this setting existed stay VPN profiles.
 
+**Native SSH engine (optional, per VPS).** By default each tunnel is an
+OpenSSH `ssh -D` process, whose fixed 2 MB channel window caps a single
+download at about 8 MB/s on a 250 ms link. `sudo sshvpn vps engine <name>
+native` switches that VPS's tunnels to the built-in SSH client, which
+grows the window with the round trip (measured Japan → Frankfurt: single
+downloads 9–26 MB/s against 7.5–8.3 with OpenSSH; parallel downloads on
+par). It takes effect at the next connect and is refused for the VPS in
+use; `vps engine <name> openssh` switches back. Native supports
+curve25519 key exchange, AES-GCM, ed25519 / ECDSA / RSA host keys
+checked against `known_hosts` with the profile's host-key policy, and
+key login with a key **without a passphrase** (as `--gen-key` creates).
+It does not read `~/.ssh/config`, the SSH agent or certificates; such
+setups stay on `openssh`. `sshvpn ssh`, `put` / `get` and the Files
+views always use OpenSSH. `sshvpn status` shows `ssh engine: native`
+while a native session runs, and the tunnel tiles say `native SSH`.
+
 **TUI keys:** `1/2/3/4` switch views (VPS Servers / Dashboard /
 Logs / Files), `↑/↓` or `j/k` select, `Enter` connect, `a` add VPS
 (wizard: name → host → port → user → key → use as VPN → mode → pool
@@ -314,7 +330,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status [-c config.json] [--json]` | Asks the daemon first: whether the VPN is connected, which VPS (`user@host:port`), mode, uptime, healthy tunnels, listen addresses and traffic; when disconnected, the default VPS and any last error. Also reports a legacy `sshvpn up -c config.json` instance if one is running (the default `config.json` is only checked when it exists). |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.16.0-tun-dns`). |
+| `sshvpn version` | Print the version (`0.18.0-native-pool`). |
 
 Daemon / multi-VPS commands:
 
@@ -328,6 +344,7 @@ Daemon / multi-VPS commands:
 | `sshvpn vps test <name>` | Probe reachability (TCP + SSH auth); records the latency shown by `vps list`. |
 | `sshvpn vps pubkey <name>` | Print the profile's public key (to authorize on the VPS). |
 | `sshvpn vps ssh-only <name> on\|off` | `on`: SSH terminal and files only, never connected as a VPN. `off`: a VPN profile again. Refused for the VPS in use. |
+| `sshvpn vps engine <name> openssh\|native` | Tunnel SSH engine for this VPS: `openssh` (default, `ssh -D` processes) or `native` (built-in client, faster single downloads on long links; needs a key without a passphrase). From the next connect; refused for the VPS in use. |
 | `sshvpn connect <name> [--mode proxy\|tun]` (`switch` is an alias) | Connect (or hot-switch) to a VPS via the daemon. |
 | `sshvpn ssh <name> [-- <command...>]` (`shell` is an alias) | Open an interactive shell on a VPS, or run one remote command; `--print` shows the ssh command without connecting. |
 | `sshvpn put <name> <local-path...> <remote-dir>` | Upload files or folders over a separate SFTP connection; `--replace`, `--skip`, and `--keep-both` choose conflicts. |
@@ -354,6 +371,7 @@ non-default value.)
 | `ssh.server_alive_count_max` | `3` | Missed keepalives before ssh gives up the tunnel. |
 | `ssh.probe_addr` | `1.1.1.1:443` | Address the tunnel health probe dials through each tunnel. |
 | `ssh.strict_host_key_checking` | `accept-new` | `accept-new` trusts a host key on first sight then pins it; `yes` is strict — the key must already be in `~/.ssh/known_hosts`. |
+| `ssh.engine` | `openssh` | Tunnel pool SSH engine: `openssh` (one `ssh -D` per tunnel) or `native` (built-in client; see "Native SSH engine"). A profile's `vps engine` setting overrides it. |
 | `socks5.listen` | `127.0.0.1:1080` | SOCKS5 listen address. |
 | `socks5.max_conns` | `0` (unlimited) | Cap on simultaneous SOCKS5 connections. |
 | `socks5.relay_idle_timeout_seconds` | `0` | Idle timeout for a relayed SOCKS5 connection. |

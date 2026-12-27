@@ -44,6 +44,34 @@ type SSHConfig struct {
 	// then pins it; "yes" is strict — the key must already be in
 	// ~/.ssh/known_hosts (pre-seeded) or the tunnel fails to start.
 	StrictHostKeyChecking string `json:"strict_host_key_checking"`
+	// Engine selects how the tunnel pool talks SSH: "openssh"
+	// (default) spawns one `ssh -D` child per tunnel; "native" uses
+	// the built-in client (internal/sshnative), whose larger channel
+	// windows lift the single-download cap on long links. Native
+	// needs an unencrypted key and does not read ~/.ssh/config, the
+	// agent or certificates.
+	Engine string `json:"engine,omitempty"`
+}
+
+// SSH engines (SSHConfig.Engine).
+const (
+	EngineOpenSSH = "openssh"
+	EngineNative  = "native"
+)
+
+// EngineOrDefault returns the effective SSH engine: "openssh" when
+// unset.
+func (s SSHConfig) EngineOrDefault() string {
+	if s.Engine == "" {
+		return EngineOpenSSH
+	}
+	return s.Engine
+}
+
+// ValidEngine reports whether e is an accepted ssh.engine value
+// (empty means the default).
+func ValidEngine(e string) bool {
+	return e == "" || e == EngineOpenSSH || e == EngineNative
 }
 
 // ProbeAddrOrDefault returns the health-probe address, defaulting to
@@ -302,6 +330,9 @@ func Load(path string) (*Config, error) {
 		}
 	default:
 		return nil, fmt.Errorf("ssh.strict_host_key_checking must be \"accept-new\" or \"yes\", got %q", c.SSH.StrictHostKeyChecking)
+	}
+	if !ValidEngine(c.SSH.Engine) {
+		return nil, fmt.Errorf("ssh.engine must be \"openssh\" or \"native\", got %q", c.SSH.Engine)
 	}
 	if c.SOCKS5.MaxConns < 0 {
 		c.SOCKS5.MaxConns = 0

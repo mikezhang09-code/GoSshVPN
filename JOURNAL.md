@@ -5,6 +5,61 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-27 — Native engine in the tunnel pool, phase 3 (0.18.0-native-pool)
+
+`ssh.engine` (`openssh` default | `native`), set per profile with
+`sshvpn vps engine <name> openssh|native` (daemon socket or the store
+offline; refused for the VPS in use, like an edit). With `native`, each
+pool worker is an `sshnative` connection (`pool/native.go`): launch is
+`sshnative.Dial` (key re-read on every launch, keepalives from
+`server_alive_*`, host-key policy from the profile, known_hosts in the
+running user's home, falling back to the passwd entry because systemd
+services have no `$HOME`), dial and probe open a direct-tcpip channel,
+and the worker "exits" when the connection ends. Supervision, backoff,
+generations, in-flight counts and health are unchanged. No SOCKS port is
+allocated per tunnel; status/TUI/GUI show `native SSH` instead, and
+`sshvpn status` prints `ssh engine: native`. `ClassifyDialError` treats a
+refused channel, an auth failure and host-key errors as remote, so a
+closed target port does not mark tunnels unhealthy (same as SOCKS rep=5).
+
+- **Bug found live, in 0.17's window growth:** through the full sshvpn
+  stack a single download sat at a flat 4.4 MB/s while the bare client
+  did 17–20. An instrumented build showed why: window-limited, half a
+  window drains about once per RTT (230–300 ms at RTT 242 ms), not
+  every RTT/2 as 0.17 assumed, so "grow if under one RTT" sat exactly
+  on the boundary; whether a channel ever left 2 MB depended on jitter.
+  Now the threshold is 2 RTTs (`TestWindowGrowthRule` pins it).
+- **Budget 32 → 16 MB per connection:** with the more eager growth and a
+  pool of 2 connections, 32 MB each again pushed the 458 MB VPS into TCP
+  memory pressure with 4 parallel downloads (9.2–9.7 MB/s vs OpenSSH's
+  14.9). At 16 MB a connection still allows ~33 MB/s at 245 ms
+  (half a window per RTT), above this path's capacity.
+- **Live, vultr-free, temporary `sshvpn up` instances side by side
+  (native vs OpenSSH engine, side ports, interleaved), 50 MB from a
+  server on the VPS's loopback, MB/s:**
+
+| | native engine | OpenSSH engine |
+|---|---|---|
+| 1 download (4 rounds) | 9.8 / 9.5 / 20.1 / 17.5 | 8.3 / 7.7 / 8.1 / 7.7 |
+| 4 parallel (2 rounds) | 7.3 / 23.1 | 23.2 / 22.8 |
+
+  The first native rounds run while the outer TCP connections are still
+  in slow start. Parallel results on this VPS are noisy (the source on
+  the same 458 MB box buffers every stream twice). Also verified through
+  that instance: exit IP and `loc=DE` via SOCKS5 and the HTTP proxy, DNS
+  over the tunnel, both tunnels `engine=native` and healthy, no warnings
+  in the log, root's known_hosts unchanged. speed.cloudflare.com began
+  answering vultr-free with HTTP 429 after the benchmarks, hence the
+  on-VPS source.
+- **Tests:** pool tests against a throwaway sshd (dial + health +
+  in-flight, reconnect after the connection drops, refused target keeps
+  health, wrong key is a remote failure, Stop during a hung handshake,
+  probes and closed relays leave no window budget behind); config,
+  profile store and control-socket tests for the engine setting.
+- **Not done yet (plan phases 4–5):** fuzzing the packet parser and KEX
+  test vectors; TUN mode with the native engine; deciding whether
+  native becomes the default.
+
 ## 2026-12-27 — Native SSH client, phases 1–2 (0.17.0-native-ssh)
 
 New package `internal/sshnative`: a stdlib-only SSH client for the

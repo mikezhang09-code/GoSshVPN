@@ -1,9 +1,11 @@
-// Package pool manages a pool of OpenSSH -D (dynamic SOCKS5) tunnels.
+// Package pool manages a pool of SSH tunnels to one host.
 //
-// Each tunnel is one `ssh -N -D 127.0.0.1:<port> user@host` child process.
-// The pool supervises the processes (restart with backoff), health-checks
-// each tunnel by dialing through it, and dials outbound connections through
-// the least-loaded healthy tunnel.
+// With the default OpenSSH engine each tunnel is one
+// `ssh -N -D 127.0.0.1:<port> user@host` child process; with the native
+// engine (ssh.engine "native", see native.go) it is one connection of
+// the built-in client. The pool supervises the workers (restart with
+// backoff), health-checks each tunnel by dialing through it, and dials
+// outbound connections through the least-loaded healthy tunnel.
 package pool
 
 import (
@@ -23,6 +25,7 @@ import (
 
 	"sshvpn/internal/config"
 	"sshvpn/internal/log"
+	"sshvpn/internal/sshnative"
 )
 
 // listenerTimeout bounds how long launch waits for the ssh SOCKS
@@ -109,7 +112,8 @@ type Pool struct {
 // TunnelStatus is a point-in-time snapshot of one SSH tunnel worker.
 type TunnelStatus struct {
 	ID         int    `json:"id"`
-	SocksAddr  string `json:"socks_addr"`
+	SocksAddr  string `json:"socks_addr"` // empty with the native engine
+	Engine     string `json:"engine"`     // "openssh" or "native"
 	Healthy    bool   `json:"healthy"`
 	Inflight   int32  `json:"inflight"`
 	RTTMs      int64  `json:"rtt_ms"`
@@ -121,6 +125,7 @@ type tunnel struct {
 	socksAddr string
 	mu        sync.Mutex
 	cmd       *exec.Cmd
+	client    *sshnative.Client // native engine: the current connection
 	stderr    lockedBuffer
 	healthy   int32 // 1 = healthy, 0 = not
 	rttMs     int64 // EWMA probe latency in ms (0 = not measured yet)
@@ -304,11 +309,14 @@ func (p *Pool) nudgeChan() chan struct{} {
 // Start allocates a local SOCKS port per tunnel and starts supervision.
 func (p *Pool) Start() error {
 	for i := 0; i < p.cfg.PoolSize; i++ {
-		port, err := freePort()
-		if err != nil {
-			return err
+		t := &tunnel{id: i}
+		if !p.native() {
+			port, err := freePort()
+			if err != nil {
+				return err
+			}
+			t.socksAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		}
-		t := &tunnel{id: i, socksAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 		p.tunnels = append(p.tunnels, t)
 		p.wg.Add(1)
 		go p.supervise(t)
@@ -337,6 +345,7 @@ func (p *Pool) Stop() {
 	close(p.stopCh)
 	for _, t := range p.tunnels {
 		t.mu.Lock()
+		t.closeNativeLocked()
 		if t.cmd != nil && t.cmd.Process != nil {
 			// Group signal: the child is its own group leader
 			// (Setpgid in launch), so this also reaches any
@@ -399,7 +408,11 @@ func (p *Pool) supervise(t *tunnel) {
 				delay = 0
 			}
 		} else {
-			p.log.Info("tunnel up", "tunnel", t.id, "socks", t.socksAddr)
+			if p.native() {
+				p.log.Info("tunnel up", "tunnel", t.id, "engine", config.EngineNative)
+			} else {
+				p.log.Info("tunnel up", "tunnel", t.id, "socks", t.socksAddr)
+			}
 			backoff = time.Second
 			localUntil = time.Time{}
 			// Probe now instead of waiting up to 10s for the next
@@ -502,6 +515,9 @@ func (p *Pool) sshArgs(t *tunnel) []string {
 // new worker (Swift Sprint 2, B1/B3 — a slow probe landing on a
 // relaunched worker that reused the port used to mark it dead).
 func (p *Pool) launch(t *tunnel) (chan error, error) {
+	if p.native() {
+		return p.launchNative(t)
+	}
 	t.nextGeneration()
 	args := p.sshArgs(t)
 	cmd := exec.Command("ssh", args...)
@@ -663,7 +679,7 @@ func (p *Pool) probe(t *tunnel) (bool, FailClass) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	c, err := socks5Dial(ctx, t.socksAddr, p.cfg.ProbeAddrOrDefault())
+	c, err := p.tunnelDial(ctx, t, p.cfg.ProbeAddrOrDefault())
 	if err != nil {
 		return false, ClassifyDialError(err, "")
 	}
@@ -692,6 +708,7 @@ func (p *Pool) Snapshot() []TunnelStatus {
 		out = append(out, TunnelStatus{
 			ID:         t.id,
 			SocksAddr:  t.socksAddr,
+			Engine:     p.cfg.EngineOrDefault(),
 			Healthy:    atomic.LoadInt32(&t.healthy) == 1,
 			Inflight:   inf,
 			RTTMs:      atomic.LoadInt64(&t.rttMs),
@@ -788,7 +805,7 @@ func (p *Pool) DialContext(ctx context.Context, network, address string) (net.Co
 
 func (p *Pool) dialVia(t *tunnel, ctx context.Context, address string) (net.Conn, error) {
 	gen := t.loadGen()
-	c, err := socks5Dial(ctx, t.socksAddr, address)
+	c, err := p.tunnelDial(ctx, t, address)
 	if err != nil {
 		return nil, err
 	}

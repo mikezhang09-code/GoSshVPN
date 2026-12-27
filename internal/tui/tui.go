@@ -823,8 +823,12 @@ func renderDashboardTab(b *strings.Builder, st control.StatusSnapshot, online bo
 		if t.RTTMs > 0 {
 			rtt = fmt.Sprintf("%dms", t.RTTMs)
 		}
+		local := t.SocksAddr
+		if local == "" && t.Engine == "native" {
+			local = "native SSH"
+		}
 		b.WriteString(fmt.Sprintf(" #%-6d %s    %-9s %-11d %s%s\n",
-			t.ID, stLabel, rtt, t.Inflight, t.SocksAddr, ansiClrEOL))
+			t.ID, stLabel, rtt, t.Inflight, local, ansiClrEOL))
 	}
 }
 

@@ -1,7 +1,10 @@
 package pool
 
 import (
+	"errors"
 	"strings"
+
+	"sshvpn/internal/sshnative"
 )
 
 // FailClass says where a dial/SSH failure comes from. The distinction
@@ -60,6 +63,20 @@ var remoteSubstrings = []string{
 // (local); a refusal reported by the SOCKS layer (rep=5) is the VPS
 // side refusing the target (remote).
 func ClassifyDialError(err error, stderr string) FailClass {
+	// Native engine errors carry their type. A refused channel is the
+	// target (or the server's policy) refusing, like SOCKS rep=5; auth
+	// and host-key failures are the server's side. Network errors
+	// from the native client fall through to the text rules below,
+	// which already read Go's net error messages.
+	var openErr *sshnative.OpenError
+	var authErr *sshnative.AuthError
+	switch {
+	case errors.As(err, &openErr), errors.As(err, &authErr),
+		errors.Is(err, sshnative.ErrHostKeyChanged),
+		errors.Is(err, sshnative.ErrHostKeyUnknown),
+		errors.Is(err, sshnative.ErrHostKeyRevoked):
+		return FailRemote
+	}
 	text := ""
 	if err != nil {
 		text = err.Error()

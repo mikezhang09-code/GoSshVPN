@@ -46,7 +46,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.17.0-native-ssh"
+const version = "0.18.0-native-pool"
 
 func main() {
 	if len(os.Args) < 2 {

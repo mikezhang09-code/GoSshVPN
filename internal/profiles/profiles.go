@@ -44,6 +44,10 @@ type Profile struct {
 	// before. False (the zero value) keeps profiles saved before this
 	// field existed as VPN profiles.
 	SSHOnly bool `json:"ssh_only,omitempty"`
+	// Engine is the tunnel pool's SSH engine for this VPS: "" or
+	// "openssh" (the ssh binary) or "native" (built-in client). It
+	// overrides Base's ssh.engine when set.
+	Engine string `json:"engine,omitempty"`
 	// Base is the full runtime config this profile was imported from
 	// (a legacy config.json via ImportLegacyConfig). ToConfig starts
 	// from a clone of Base so non-default tunables — DNS upstreams,
@@ -145,6 +149,9 @@ func (p Profile) ToConfig(modeOverride string) *config.Config {
 	cfg.SSH.User = p.User
 	cfg.SSH.KeyFile = p.KeyFile
 	cfg.SSH.PoolSize = p.PoolSize
+	if p.Engine != "" {
+		cfg.SSH.Engine = p.Engine
+	}
 	cfg.Tun.Enabled = mode == "tun"
 	cfg.Tun.KillSwitch = p.KillSwitch || mode == "tun"
 	cfg.Split.Direct = append([]string(nil), p.SplitCIDRs...)
@@ -340,6 +347,12 @@ func (s *Store) Upsert(p Profile) error {
 	if p.KeyFile == "" {
 		return fmt.Errorf("ssh key_file is required")
 	}
+	if !config.ValidEngine(p.Engine) {
+		return fmt.Errorf("engine must be %q or %q, got %q", config.EngineOpenSSH, config.EngineNative, p.Engine)
+	}
+	if p.Engine == config.EngineOpenSSH {
+		p.Engine = ""
+	}
 	p = p.Defaults()
 
 	s.mu.Lock()
@@ -393,6 +406,28 @@ func (s *Store) SetSSHOnly(name string, on bool) error {
 	for i := range s.data.Profiles {
 		if s.data.Profiles[i].Name == name {
 			s.data.Profiles[i].SSHOnly = on
+			return s.saveLocked()
+		}
+	}
+	return fmt.Errorf("profile %q not found", name)
+}
+
+// SetEngine sets the tunnel pool's SSH engine ("openssh" or "native")
+// for a saved profile, keeping every other field.
+func (s *Store) SetEngine(name, engine string) error {
+	if engine == "" || !config.ValidEngine(engine) {
+		return fmt.Errorf("engine must be %q or %q, got %q", config.EngineOpenSSH, config.EngineNative, engine)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Profiles {
+		if s.data.Profiles[i].Name == name {
+			s.data.Profiles[i].Engine = engine
+			if engine == config.EngineOpenSSH {
+				// The default: store it as unset, so the profile
+				// reads the same as one saved before engines existed.
+				s.data.Profiles[i].Engine = ""
+			}
 			return s.saveLocked()
 		}
 	}

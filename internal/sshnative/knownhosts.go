@@ -170,6 +170,9 @@ var knownHostsWriteMu sync.Mutex
 // checkHostKey applies policy to the server's host key, appending it to
 // file (the user's known_hosts) when a new host is accepted.
 func checkHostKey(file string, readFiles []string, policy, host string, port int, keyType string, key []byte) error {
+	if file == "" {
+		return errors.New("sshnative: no known_hosts file (home directory unknown)")
+	}
 	name := knownHostName(host, port)
 	res := lookupKnownHosts(readFiles, name, keyType, key)
 	if res.revoked {

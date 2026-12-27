@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMpintEncoding(t *testing.T) {
@@ -244,5 +245,44 @@ func TestEncryptedKeyRejected(t *testing.T) {
 	pemKey := "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nAAAA\n-----END RSA PRIVATE KEY-----\n"
 	if _, err := ParsePrivateKey([]byte(pemKey)); !errors.Is(err, ErrEncryptedKey) {
 		t.Fatalf("PEM: got %v", err)
+	}
+}
+
+// windowGrowth feeds one half-window of consumption to a channel at
+// the given interval and reports whether its window grew.
+func windowGrowth(t *testing.T, rtt, interval time.Duration) bool {
+	t.Helper()
+	c := &Client{cfg: Config{InitialWindow: 2 << 20, MaxWindow: 32 << 20}, chans: map[uint32]*channel{}}
+	c.rttNanos.Store(int64(rtt))
+	ch := &channel{c: c, windowSize: 2 << 20, recvWindow: 1 << 20, consumed: 1 << 20,
+		lastAdjust: time.Now().Add(-interval)}
+	c.windowTotal = int64(ch.windowSize)
+	adj := ch.windowAdjustLocked()
+	if ch.recvWindow != ch.windowSize || ch.consumed != 0 {
+		t.Fatalf("after adjust: recv %d, window %d, consumed %d", ch.recvWindow, ch.windowSize, ch.consumed)
+	}
+	if int64(ch.windowSize) != c.windowTotal {
+		t.Fatalf("budget %d, window %d", c.windowTotal, ch.windowSize)
+	}
+	return adj > 1<<20
+}
+
+func TestWindowGrowthRule(t *testing.T) {
+	rtt := 240 * time.Millisecond
+	// Window-limited: half a window per round trip, give or take jitter.
+	for _, iv := range []time.Duration{200 * time.Millisecond, 250 * time.Millisecond, 300 * time.Millisecond, 450 * time.Millisecond} {
+		if !windowGrowth(t, rtt, iv) {
+			t.Errorf("half window in %v at RTT %v: window did not grow", iv, rtt)
+		}
+	}
+	// Network-limited well below the window: no growth.
+	for _, iv := range []time.Duration{500 * time.Millisecond, 2 * time.Second} {
+		if windowGrowth(t, rtt, iv) {
+			t.Errorf("half window in %v at RTT %v: window grew", iv, rtt)
+		}
+	}
+	// No RTT measured yet: no growth.
+	if windowGrowth(t, 0, time.Millisecond) {
+		t.Error("grew without an RTT")
 	}
 }

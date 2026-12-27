@@ -119,6 +119,14 @@ func TestFormatDaemonStatus(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(got, "ssh engine") {
+		t.Errorf("OpenSSH (default) engine shown in\n%s", got)
+	}
+	native := formatDaemonStatus("/s", control.StatusSnapshot{State: "connected", ActiveProfile: "alpha", Mode: "proxy", Engine: "native"})
+	if !strings.Contains(native, "  ssh engine: native (built-in client)\n") {
+		t.Errorf("native engine not shown in\n%s", native)
+	}
+
 	got = formatDaemonStatus("/s", control.StatusSnapshot{State: "disconnected", ActiveProfile: "alpha"})
 	want := "sshvpn daemon is running (socket /s)\n  vpn: DISCONNECTED\n  default profile: alpha (used by `sshvpn connect` with no name)\n"
 	if got != want {

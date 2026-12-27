@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -19,7 +20,7 @@ const Version = "SSH-2.0-sshvpn_native"
 // Defaults for Config fields left zero.
 const (
 	DefaultInitialWindow = 2 << 20 // OpenSSH's own channel window
-	DefaultMaxWindow     = 32 << 20
+	DefaultMaxWindow     = 16 << 20
 	DefaultRekeyBytes    = 1 << 30
 	DefaultRekeyInterval = time.Hour
 	defaultMaxPacket     = 32 * 1024
@@ -88,10 +89,23 @@ func (c *Config) setDefaults() {
 		c.RekeyInterval = DefaultRekeyInterval
 	}
 	if c.KnownHostsFile == "" {
-		if home, err := os.UserHomeDir(); err == nil {
+		if home := homeDir(); home != "" {
 			c.KnownHostsFile = filepath.Join(home, ".ssh", "known_hosts")
 		}
 	}
+}
+
+// homeDir is the user's home as OpenSSH finds it: $HOME, else the
+// passwd entry (systemd services run without $HOME unless User= is
+// set). os/user parses /etc/passwd itself in a CGO_ENABLED=0 build.
+func homeDir() string {
+	if h := os.Getenv("HOME"); h != "" {
+		return h
+	}
+	if u, err := user.Current(); err == nil {
+		return u.HomeDir
+	}
+	return ""
 }
 
 // AuthError means the server refused the key.
@@ -327,6 +341,18 @@ func (c *Client) authenticate() error {
 		return &AuthError{Methods: r.nameList()}
 	}
 	return fmt.Errorf("sshnative: unexpected auth reply %d", p[0])
+}
+
+// Stats reports the open channels and the sum of their receive
+// windows (the connection's share of the window budget in use).
+func (c *Client) Stats() (channels int, window int64) {
+	c.mu.Lock()
+	channels = len(c.chans)
+	c.mu.Unlock()
+	c.budgetMu.Lock()
+	window = c.windowTotal
+	c.budgetMu.Unlock()
+	return channels, window
 }
 
 // Done is closed when the connection ends; Err then says why.

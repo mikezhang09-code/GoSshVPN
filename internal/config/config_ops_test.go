@@ -173,3 +173,21 @@ func TestNonLoopbackListens(t *testing.T) {
 		t.Errorf("NonLoopbackListens() = %v, want one socks5 entry", got)
 	}
 }
+
+func TestSSHEngine(t *testing.T) {
+	c := loadTestConfig(t, `{"ssh": {"host": "1.2.3.4", "key_file": "/nonexistent"}}`)
+	if c.SSH.Engine != "" || c.SSH.EngineOrDefault() != EngineOpenSSH {
+		t.Errorf("unset engine = %q / %q", c.SSH.Engine, c.SSH.EngineOrDefault())
+	}
+	c = loadTestConfig(t, `{"ssh": {"host": "1.2.3.4", "key_file": "/nonexistent", "engine": "native"}}`)
+	if c.SSH.EngineOrDefault() != EngineNative {
+		t.Errorf("engine = %q, want native", c.SSH.EngineOrDefault())
+	}
+	for _, bad := range []string{"Native", "dropbear", "go"} {
+		path := filepath.Join(t.TempDir(), "c.json")
+		os.WriteFile(path, []byte(`{"ssh": {"host": "1.2.3.4", "key_file": "/nonexistent", "engine": "`+bad+`"}}`), 0o600)
+		if _, err := Load(path); err == nil {
+			t.Errorf("engine %q accepted", bad)
+		}
+	}
+}
