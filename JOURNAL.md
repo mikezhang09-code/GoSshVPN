@@ -5,6 +5,36 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-27 — File transfer over the native engine (0.19.0-native-sftp)
+
+A profile on `ssh.engine: native` now also runs SFTP over the built-in
+client: `put` / `get`, the web Files view and the TUI Files tab all
+connect through the new `internal/sftpconn.Connect`, which picks `ssh -s
+sftp` (openssh) or `filetransfer.ConnectNative`. Native opens one SSH
+connection per SFTP session, a "session" channel with a want-reply
+"subsystem sftp" request (`sshnative.Client.Subsystem`; channel opening
+is now shared with direct-tcpip), and closes the connection with it.
+Errors keep the same classes as the ssh path: auth refused, host key
+changed/unknown/revoked and "SFTP is turned off" are rejections (never
+retried); anything else is a lost connection, so reconnect-and-resume
+works unchanged. Each SFTP connection now carries its pipeline depth:
+64 x 32 KiB (2 MiB) over OpenSSH, whose window caps it anyway; 512
+(16 MiB, the native per-connection budget) over native. `sshvpn ssh`
+stays on OpenSSH.
+
+- **Live, vultr-free, 64 MB file, alternating runs, root's profile:**
+  download 4.4–4.6 MB/s (installed 0.18, OpenSSH) vs 7.6–7.7 MB/s
+  (native), uploads 4.2–4.3 vs 4.6–4.8. Checksums matched both ways.
+  Uploads gain little because there the receiver is sshd, whose
+  session-channel window is fixed at 2 MiB; no client change helps.
+- **Tests:** `Subsystem` against the throwaway sshd (version handshake,
+  budget returned on close, refused subsystem leaves the connection
+  usable); `sftpconn` end to end over native (tree + 20 MiB upload and
+  download byte-identical; rejections for SFTP off, wrong key, changed
+  host key; unreachable stays retryable; a proxy that cuts the first
+  connection at 9 MiB mid-download, after which the job reconnects and
+  the file is byte-identical).
+
 ## 2026-12-27 — Native engine in the tunnel pool, phase 3 (0.18.0-native-pool)
 
 `ssh.engine` (`openssh` default | `native`), set per profile with

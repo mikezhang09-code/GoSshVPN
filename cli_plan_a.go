@@ -356,7 +356,7 @@ func cmdVPSEngine(args []string) {
 		os.Exit(1)
 	}
 	if engine == config.EngineNative {
-		fmt.Printf("%s now uses the built-in SSH client for its tunnels (from the next connect). It needs a key without a passphrase; `sshvpn ssh` and file transfer still use ssh.\n", name)
+		fmt.Printf("%s now uses the built-in SSH client for its tunnels (from the next connect) and for file transfer. It needs a key without a passphrase; `sshvpn ssh` still uses ssh.\n", name)
 	} else {
 		fmt.Printf("%s now uses OpenSSH (ssh -D) for its tunnels (from the next connect).\n", name)
 	}

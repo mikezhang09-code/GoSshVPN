@@ -137,8 +137,13 @@ curve25519 key exchange, AES-GCM, ed25519 / ECDSA / RSA host keys
 checked against `known_hosts` with the profile's host-key policy, and
 key login with a key **without a passphrase** (as `--gen-key` creates).
 It does not read `~/.ssh/config`, the SSH agent or certificates; such
-setups stay on `openssh`. `sshvpn ssh`, `put` / `get` and the Files
-views always use OpenSSH. `sshvpn status` shows `ssh engine: native`
+setups stay on `openssh`. File transfer (`put` / `get` and the Files
+views) follows the same setting: on `native` it runs SFTP over the
+built-in client, which makes downloads faster on long links (Japan →
+Frankfurt, 64 MB: 7.6 MB/s against 4.5 over OpenSSH). Uploads change
+little, because for them the server's own SSH window sets the pace.
+`sshvpn ssh` (and `s` in the TUI) always uses OpenSSH: a terminal
+gains nothing from a larger window. `sshvpn status` shows `ssh engine: native`
 while a native session runs, and the tunnel tiles say `native SSH`.
 
 **TUI keys:** `1/2/3/4` switch views (VPS Servers / Dashboard /
@@ -330,7 +335,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status [-c config.json] [--json]` | Asks the daemon first: whether the VPN is connected, which VPS (`user@host:port`), mode, uptime, healthy tunnels, listen addresses and traffic; when disconnected, the default VPS and any last error. Also reports a legacy `sshvpn up -c config.json` instance if one is running (the default `config.json` is only checked when it exists). |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.18.0-native-pool`). |
+| `sshvpn version` | Print the version (`0.19.0-native-sftp`). |
 
 Daemon / multi-VPS commands:
 
@@ -344,7 +349,7 @@ Daemon / multi-VPS commands:
 | `sshvpn vps test <name>` | Probe reachability (TCP + SSH auth); records the latency shown by `vps list`. |
 | `sshvpn vps pubkey <name>` | Print the profile's public key (to authorize on the VPS). |
 | `sshvpn vps ssh-only <name> on\|off` | `on`: SSH terminal and files only, never connected as a VPN. `off`: a VPN profile again. Refused for the VPS in use. |
-| `sshvpn vps engine <name> openssh\|native` | Tunnel SSH engine for this VPS: `openssh` (default, `ssh -D` processes) or `native` (built-in client, faster single downloads on long links; needs a key without a passphrase). From the next connect; refused for the VPS in use. |
+| `sshvpn vps engine <name> openssh\|native` | SSH engine for this VPS's tunnels and file transfer: `openssh` (default, `ssh` processes) or `native` (built-in client, faster single downloads on long links; needs a key without a passphrase). Tunnels switch at the next connect, file transfer at the next transfer; refused for the VPS in use. `sshvpn ssh` always uses OpenSSH. |
 | `sshvpn connect <name> [--mode proxy\|tun]` (`switch` is an alias) | Connect (or hot-switch) to a VPS via the daemon. |
 | `sshvpn ssh <name> [-- <command...>]` (`shell` is an alias) | Open an interactive shell on a VPS, or run one remote command; `--print` shows the ssh command without connecting. |
 | `sshvpn put <name> <local-path...> <remote-dir>` | Upload files or folders over a separate SFTP connection; `--replace`, `--skip`, and `--keep-both` choose conflicts. |

@@ -133,6 +133,22 @@ type Conn struct {
 	closeOnce  sync.Once
 	readErr    atomic.Value
 	extensions map[string]string
+	// inFlight is the number of chunks a file copy keeps in flight
+	// (0: maxInFlight). Over OpenSSH the 2 MB channel window caps a
+	// copy at about 2 MB per round trip, which 64 x 32 KB already
+	// fills; a transport with a larger window sets more.
+	inFlight int
+}
+
+// SetInFlight sets how many chunks a file copy keeps in flight on this
+// connection (chunkSize each). n <= 0 restores the default.
+func (c *Conn) SetInFlight(n int) { c.inFlight = n }
+
+func (c *Conn) inFlightChunks() int {
+	if c == nil || c.inFlight <= 0 {
+		return maxInFlight
+	}
+	return c.inFlight
 }
 
 // NewConn performs the SFTP v3 handshake and starts the reply demultiplexer.

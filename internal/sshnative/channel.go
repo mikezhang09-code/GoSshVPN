@@ -39,6 +39,7 @@ type channel struct {
 	target   string
 
 	opened chan error // open result, buffered
+	reqOK  chan bool  // replies to our want-reply channel requests, buffered
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -78,7 +79,67 @@ func (c *Client) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 	if err != nil || port < 0 || port > 65535 {
 		return nil, fmt.Errorf("sshnative: bad port in %q", addr)
 	}
-	ch := &channel{c: c, target: addr, opened: make(chan error, 1),
+	var extra writer
+	extra.strs(host)
+	extra.u32(uint32(port))
+	extra.strs("127.0.0.1")
+	extra.u32(0)
+	ch, err := c.openChannel(ctx, "direct-tcpip", extra.b, addr)
+	if err != nil {
+		return nil, err
+	}
+	return ch, nil
+}
+
+// ErrSubsystemRefused means the server would not start the subsystem
+// (for "sftp": SFTP is turned off on the server).
+var ErrSubsystemRefused = errors.New("sshnative: server refused the subsystem")
+
+// Subsystem opens a session channel and starts the named subsystem on
+// it (e.g. "sftp"). The returned conn is the subsystem's stdin/stdout;
+// its stderr is discarded. CloseWrite sends EOF (its stdin closes).
+func (c *Client) Subsystem(ctx context.Context, name string) (net.Conn, error) {
+	ch, err := c.openChannel(ctx, "session", nil, "subsystem "+name)
+	if err != nil {
+		return nil, err
+	}
+	ch.mu.Lock()
+	remote := ch.remoteID
+	ch.mu.Unlock()
+	var w writer
+	w.byte1(msgChannelRequest)
+	w.u32(remote)
+	w.strs("subsystem")
+	w.bool1(true)
+	w.strs(name)
+	if err := c.t.writePacket(w.b); err != nil {
+		ch.Close()
+		return nil, err
+	}
+	select {
+	case ok := <-ch.reqOK:
+		if ok {
+			return ch, nil
+		}
+		ch.Close()
+		return nil, fmt.Errorf("%w %q", ErrSubsystemRefused, name)
+	case <-c.done:
+		ch.Close()
+		if err := c.Err(); err != nil {
+			return nil, err
+		}
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		ch.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// openChannel opens a channel of chanType with type-specific open data
+// extra, and waits for the server to confirm it. target labels it
+// (RemoteAddr).
+func (c *Client) openChannel(ctx context.Context, chanType string, extra []byte, target string) (*channel, error) {
+	ch := &channel{c: c, target: target, opened: make(chan error, 1), reqOK: make(chan bool, 1),
 		windowSize: c.cfg.InitialWindow, recvWindow: c.cfg.InitialWindow, lastAdjust: time.Now()}
 	ch.cond = sync.NewCond(&ch.mu)
 
@@ -108,14 +169,11 @@ func (c *Client) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 
 	var w writer
 	w.byte1(msgChannelOpen)
-	w.strs("direct-tcpip")
+	w.strs(chanType)
 	w.u32(ch.localID)
 	w.u32(ch.windowSize)
 	w.u32(defaultMaxPacket)
-	w.strs(host)
-	w.u32(uint32(port))
-	w.strs("127.0.0.1")
-	w.u32(0)
+	w.b = append(w.b, extra...)
 	if err := c.t.writePacket(w.b); err != nil {
 		c.removeChannel(ch.localID)
 		return nil, err
@@ -278,7 +336,17 @@ func (c *Client) dispatchChannel(p []byte) error {
 			w.u32(remote)
 			return c.t.writeNoWait(w.b)
 		}
+	case msgChannelSuccess, msgChannelFailure:
+		// The reply to our want-reply request (subsystem). Only one
+		// is ever outstanding per channel; drop anything unexpected.
+		select {
+		case ch.reqOK <- p[0] == msgChannelSuccess:
+		default:
+		}
 	case msgChannelRequest:
+		// Session channels get "exit-status" / "exit-signal" when the
+		// subsystem ends (no reply wanted); anything asking for a
+		// reply is refused.
 		r.str()
 		if r.bool1() {
 			ch.mu.Lock()

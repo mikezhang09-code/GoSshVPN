@@ -541,7 +541,7 @@ func (j *Job) copyOne(ctx context.Context, conn *Conn, item *transferItem) error
 	}
 	j.progressMoved(item, offset, 0)
 
-	if err := j.copyBytes(ctx, item, r, w, offset); err != nil {
+	if err := j.copyBytes(ctx, item, r, w, offset, conn.inFlightChunks()); err != nil {
 		_ = w.Close()
 		return j.failCopy(ctx, dst, partial, err)
 	}
@@ -575,9 +575,10 @@ func (j *Job) failCopy(ctx context.Context, dst Side, partial string, err error)
 	return err
 }
 
-// copyBytes moves the file contents with up to maxInFlight chunks in
-// flight. Offset-addressed reads and writes make chunk order irrelevant.
-func (j *Job) copyBytes(ctx context.Context, item *transferItem, r ReadAtCloser, w WriteAtCloser, offset uint64) error {
+// copyBytes moves the file contents with up to depth chunks in flight
+// (the connection's setting, maxInFlight by default). Offset-addressed
+// reads and writes make chunk order irrelevant.
+func (j *Job) copyBytes(ctx context.Context, item *transferItem, r ReadAtCloser, w WriteAtCloser, offset uint64, depth int) error {
 	if item.info.Size == 0 {
 		return j.copyUnsized(ctx, item, r, w)
 	}
@@ -585,7 +586,10 @@ func (j *Job) copyBytes(ctx context.Context, item *transferItem, r ReadAtCloser,
 	defer cancel()
 	var written atomic.Uint64
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, maxInFlight)
+	if depth <= 0 {
+		depth = maxInFlight
+	}
+	sem := make(chan struct{}, depth)
 	var errMu sync.Mutex
 	var firstErr error
 	ordered := newOrderedWriter(w, offset)

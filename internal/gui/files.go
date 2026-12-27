@@ -16,7 +16,7 @@ import (
 
 	"sshvpn/internal/filetransfer"
 	"sshvpn/internal/profiles"
-	"sshvpn/internal/sshargs"
+	"sshvpn/internal/sftpconn"
 )
 
 const defaultFilePhase = "idle"
@@ -65,16 +65,8 @@ type fileConflictAnswer struct {
 
 func newFileManager(store *profiles.Store) *fileManager {
 	return &fileManager{
-		store: store,
-		connect: func(ctx context.Context, p profiles.Profile) (*filetransfer.Conn, error) {
-			args := sshargs.SFTP(p)
-			launch := filetransfer.Launch{
-				Executable: "/usr/bin/ssh",
-				Args:       args[1:],
-				Env:        os.Environ(),
-			}
-			return launch.Connect(ctx)
-		},
+		store:   store,
+		connect: sftpconn.Connect,
 	}
 }
 
@@ -374,9 +366,7 @@ func (fm *fileManager) startTransfer(p profiles.Profile, dir filetransfer.Direct
 		if connectProfile != nil {
 			return connectProfile(ctx, p)
 		}
-		args := sshargs.SFTP(p)
-		launch := filetransfer.Launch{Executable: "/usr/bin/ssh", Args: args[1:], Env: os.Environ()}
-		return launch.Connect(ctx)
+		return sftpconn.Connect(ctx, p)
 	}
 	job := filetransfer.NewJob(dir, sources, dest, serverName, connect,
 		func(conflicts []filetransfer.Conflict) (map[int]filetransfer.ConflictChoice, bool) {

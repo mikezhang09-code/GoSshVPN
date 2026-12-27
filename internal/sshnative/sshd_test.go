@@ -678,3 +678,75 @@ func TestSSHDWindowBudgetShared(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func findSFTPServer(t *testing.T) string {
+	for _, p := range []string{"/usr/lib/openssh/sftp-server", "/usr/libexec/sftp-server", "/usr/lib/ssh/sftp-server", "/usr/libexec/openssh/sftp-server"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	t.Skip("no sftp-server found")
+	return ""
+}
+
+// TestSSHDSubsystem starts sftp on a session channel and exchanges the
+// SFTP version handshake; closing it returns the channel's budget.
+func TestSSHDSubsystem(t *testing.T) {
+	s := startSSHD(t, "Subsystem sftp "+findSFTPServer(t))
+	c := dial(t, s.config(t, "ed25519"))
+	ch, err := c.Subsystem(context.Background(), "sftp")
+	if err != nil {
+		t.Fatalf("Subsystem: %v", err)
+	}
+	// SSH_FXP_INIT, version 3.
+	if _, err := ch.Write([]byte{0, 0, 0, 5, 1, 0, 0, 0, 3}); err != nil {
+		t.Fatal(err)
+	}
+	ch.SetReadDeadline(time.Now().Add(10 * time.Second))
+	head := make([]byte, 9)
+	if _, err := io.ReadFull(ch, head); err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	if head[4] != 2 || head[8] != 3 {
+		t.Fatalf("not an SFTP v3 VERSION reply: % x", head)
+	}
+	ch.Close()
+	waitUntil(t, 5*time.Second, func() bool { n, w := c.Stats(); return n == 0 && w == 0 })
+	if n, w := c.Stats(); n != 0 || w != 0 {
+		t.Fatalf("after close: %d channels, %d window bytes held", n, w)
+	}
+	// The connection is still usable.
+	ch2, err := c.Subsystem(context.Background(), "sftp")
+	if err != nil {
+		t.Fatalf("second Subsystem: %v", err)
+	}
+	ch2.Close()
+}
+
+func TestSSHDSubsystemRefused(t *testing.T) {
+	s := startSSHD(t) // no Subsystem line: sftp is off
+	c := dial(t, s.config(t, "ed25519"))
+	_, err := c.Subsystem(context.Background(), "sftp")
+	if !errors.Is(err, ErrSubsystemRefused) {
+		t.Fatalf("got %v, want ErrSubsystemRefused", err)
+	}
+	waitUntil(t, 5*time.Second, func() bool { n, _ := c.Stats(); return n == 0 })
+	if n, _ := c.Stats(); n != 0 {
+		t.Fatalf("%d channels left open", n)
+	}
+	// A refused subsystem leaves the connection working.
+	ch, err := c.DialTCP(context.Background(), echoServer(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Close()
+}
+
+func waitUntil(t *testing.T, d time.Duration, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+}

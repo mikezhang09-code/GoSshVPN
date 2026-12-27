@@ -15,7 +15,7 @@ import (
 
 	"sshvpn/internal/filetransfer"
 	"sshvpn/internal/profiles"
-	"sshvpn/internal/sshargs"
+	"sshvpn/internal/sftpconn"
 )
 
 func cmdPut(args []string) { cmdFileTransfer(filetransfer.Upload, args) }
@@ -58,13 +58,12 @@ func cmdFileTransfer(dir filetransfer.Direction, args []string) {
 		fmt.Fprintln(os.Stderr)
 		os.Exit(2)
 	}
-	sftpArgs := sshargs.SFTP(p)
-	launch := filetransfer.Launch{Executable: "/usr/bin/ssh", Args: sftpArgs[1:], Env: os.Environ()}
+	connect := func(ctx context.Context) (*filetransfer.Conn, error) { return sftpconn.Connect(ctx, p) }
 	resolve := makeResolver(choice)
 	var lastAt time.Time
 	var lastMoved uint64
 	var speed float64
-	job := filetransfer.NewJob(dir, sources, dest, fmt.Sprintf("%s %s@%s:%d", p.Name, p.User, p.Host, p.Port), launch.Connect, resolve, func(pr filetransfer.Progress) {
+	job := filetransfer.NewJob(dir, sources, dest, fmt.Sprintf("%s %s@%s:%d", p.Name, p.User, p.Host, p.Port), connect, resolve, func(pr filetransfer.Progress) {
 		now := time.Now()
 		if !lastAt.IsZero() && now.Sub(lastAt) < 150*time.Millisecond {
 			return

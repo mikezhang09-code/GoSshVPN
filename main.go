@@ -46,7 +46,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.18.0-native-pool"
+const version = "0.19.0-native-sftp"
 
 func main() {
 	if len(os.Args) < 2 {

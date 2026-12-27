@@ -21,7 +21,7 @@ import (
 
 	"sshvpn/internal/filetransfer"
 	"sshvpn/internal/profiles"
-	"sshvpn/internal/sshargs"
+	"sshvpn/internal/sftpconn"
 )
 
 const (
@@ -107,17 +107,9 @@ type fileConflictAnswer struct {
 
 func newFilesState(app *App) *filesState {
 	return &filesState{
-		app:    app,
-		active: paneLocal,
-		connect: func(ctx context.Context, p profiles.Profile) (*filetransfer.Conn, error) {
-			args := sshargs.SFTP(p)
-			launch := filetransfer.Launch{
-				Executable: "/usr/bin/ssh",
-				Args:       args[1:],
-				Env:        os.Environ(),
-			}
-			return launch.Connect(ctx)
-		},
+		app:     app,
+		active:  paneLocal,
+		connect: sftpconn.Connect,
 	}
 }
 
