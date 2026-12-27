@@ -5,6 +5,61 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-27 — Native SSH client, phases 1–2 (0.17.0-native-ssh)
+
+New package `internal/sshnative`: a stdlib-only SSH client for the
+tunnel pool, so the per-channel receive window is ours to size instead
+of OpenSSH's fixed 2 MB (the single-stream cap found in the benchmark
+below). Not wired into anything yet; phase 3 adds it to the pool behind
+a per-profile switch, default off.
+
+- **Subset:** curve25519-sha256 with strict KEX (Terrapin) and rekey
+  (1 GB / 1 h, both directions, server- or client-initiated);
+  aes128/256-gcm@openssh.com; host keys ssh-ed25519,
+  ecdsa-sha2-nistp256, rsa-sha2-512/256 checked against known_hosts
+  (hashed entries, `[host]:port`, wildcards, `@revoked`) with the
+  yes / accept-new / no policies; publickey auth from unencrypted
+  OpenSSH or PEM keys (encrypted keys are refused: bcrypt-pbkdf is not
+  in the stdlib); direct-tcpip channels as `net.Conn` with half-close
+  and deadlines; keepalive@openssh.com with a dead-path timeout.
+- **Windows:** a channel starts at 2 MB and doubles when half of it
+  is consumed in under one RTT. All channels of a connection share a
+  32 MB budget, and a channel above 2 MB gives credit back when the
+  connection is over budget. The first design let each channel grow to
+  32 MB on its own: with 4 downloads, vultr-free (458 MB RAM, so
+  `tcp_mem` low/pressure 4950/6603 pages) sat at 6002 pages of TCP
+  memory, stopped growing socket buffers and stalled for ~10 s at a
+  time (2–6 MB/s; `TcpExtTCPMemoryPressures` rising). A leak in the
+  budget (channels growing while their buffered tail was read after
+  CLOSE) was caught by a repeated `-race` run and fixed.
+- **Read-loop rule:** messages the read loop sends (CLOSE replies,
+  request failures) are queued during a key exchange rather than
+  blocking, since the read loop must receive the server's KEXINIT.
+- **Tests:** 38 tests, run against a real OpenSSH sshd started as the
+  current user on loopback (`SSHVPN_TEST_SSHD` if it is not in
+  /usr/sbin; skipped without one): all key types and ciphers, host-key
+  policies, wrong key, open failures, 24 concurrent channels, rekey
+  under load (≥5 server rekeys at `RekeyLimit 1M`), dead path via an
+  in-test freezing TCP relay, budget sharing. Live checks are behind
+  the `livevps` build tag (`TestLiveConnect`, `TestLiveBench`).
+- **Live (a1-ubuntu-oracle):** 5 of 6 profiles connected and forwarded
+  (OpenSSH 9.2–10.0 servers, strict KEX everywhere) with
+  StrictHostKeyChecking=yes; root's known_hosts unchanged.
+  us-central1-gcp refused its key, and so does plain OpenSSH.
+- **Benchmark gate (≥ 9 MB/s single stream), JP → vultr-free, RTT
+  ~250 ms, MB/s, back to back:**
+
+| | 1 stream | 4 streams, one connection |
+|---|---|---|
+| native | 9.0 cold, 10.1–24 warm | 7.4 cold, 17.3–21 warm |
+| Tailscale (tailnet IP) | 7.5–8.9 | 20.8–22.6 |
+| OpenSSH `ssh -D` | 5.4–8.2 | 7.5–29.5 |
+
+  Gate met. "Cold" is the first download on a new connection (outer
+  TCP still in slow start). Downloads from speed.cloudflare.com via
+  the VPS gave the same single-stream picture (9.2 / 17–21 vs
+  OpenSSH 5.4 / 7.5). Uploads stay capped by sshd's own 2 MB window.
+
 ## 2026-12-27 — TUN mode points systemd-resolved at the tunnel (0.16.0-tun-dns)
 
 - New `internal/sysdns`: when TUN is up and the host resolves through

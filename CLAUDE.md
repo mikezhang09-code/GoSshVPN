@@ -30,6 +30,7 @@ There is no Go toolchain on this workspace machine (`go` isn't on PATH), so buil
 
 Test notes:
 - SFTP integration tests (`internal/filetransfer`, `internal/gui/files_test.go`) need an OpenSSH `sftp-server` binary; set `SSHVPN_TEST_SFTP_SERVER=/path/to/sftp-server` if it isn't found automatically, otherwise they skip.
+- `internal/sshnative` tests start a throwaway OpenSSH `sshd` as the current user on loopback (`SSHVPN_TEST_SSHD=/path/to/sshd` if not in /usr/sbin; otherwise they skip). Live checks against real servers are behind `-tags livevps`.
 - Pool tests re-exec the test binary as a fake `ssh` (`GO_TEST_FAKE_SSH*` env vars, put on `PATH`). Follow that pattern rather than mocking `exec`.
 - This VM has about 1.5 CPUs and one-way-broken UDP loopback. Timing tests must use time budgets, never fixed success floors. Tests that need a UDP round trip must call handlers in-process.
 - `proc.IsSSHVPNProcess` requires argv[0]'s basename to be `sshvpn`, so pidfile and liveness checks only work with a binary of that name.

@@ -46,7 +46,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.16.0-tun-dns"
+const version = "0.17.0-native-ssh"
 
 func main() {
 	if len(os.Args) < 2 {
