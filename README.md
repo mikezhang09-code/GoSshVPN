@@ -78,7 +78,8 @@ sudo sshvpn vps add tokyo --host 149.28.28.12 --gen-key
 # Test it, then connect (or hot-switch from another VPS)
 sudo sshvpn vps test tokyo
 sudo sshvpn connect tokyo
-sudo sshvpn vps list          # shows all profiles, latency, active (*)
+sudo sshvpn vps list          # all profiles: latency, which one is CONNECTED, default (*)
+sudo sshvpn status            # is the VPN connected, and via which VPS?
 sudo sshvpn logs [-n 50]      # recent daemon logs
 sudo sshvpn disconnect        # disconnect the active session
 
@@ -91,7 +92,14 @@ sudo sshvpn gui --no-open
 
 `vps add` options: `--user` (default `root`), `--port` (default
 `22`), `--pool` (1–4, default `2`), `--mode proxy|tun` (default
-`proxy`), `--split-file`, `--notes`, `--ssh-only`. `vps list --json` prints JSON.
+`proxy`), `--split-file`, `--notes`, `--ssh-only`. `vps list --json` prints JSON
+(with `vpn_state` and `vpn_profile`).
+
+In `vps list`, the **VPN** column shows `CONNECTED` (or `CONNECTING`) on
+the VPS the daemon is using right now, and a line under the table says
+whether the VPN is up. **DEFAULT** `*` only marks the VPS that
+`sshvpn connect` uses when no name is given; it does not mean connected.
+The daemon socket is root-only, so run both commands with `sudo`.
 The latency column is filled in by `vps test` (or `t` in the TUI);
 connecting alone does not measure it, so an untested profile shows
 `-`.
@@ -303,9 +311,9 @@ Legacy single-config commands (take `-c <config>`; default
 |---|---|
 | `sshvpn up -c config.json` | Start everything in the foreground (blocks until SIGINT/SIGTERM). Waits up to 45s for a healthy tunnel; exits if none appears. Refuses to start if the pidfile says an instance is already running. |
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
-| `sshvpn status -c config.json` | Running or not; when running, shows profile, `user@host:port` (pool size), the three listen addresses, TUN settings, run ID and disconnect count. |
+| `sshvpn status [-c config.json] [--json]` | Asks the daemon first: whether the VPN is connected, which VPS (`user@host:port`), mode, uptime, healthy tunnels, listen addresses and traffic; when disconnected, the default VPS and any last error. Also reports a legacy `sshvpn up -c config.json` instance if one is running (the default `config.json` is only checked when it exists). |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.13.0-tui-edit`). |
+| `sshvpn version` | Print the version (`0.14.0-status`). |
 
 Daemon / multi-VPS commands:
 
@@ -313,7 +321,7 @@ Daemon / multi-VPS commands:
 |---|---|
 | `sshvpn daemon [flags]` | Run the persistent multi-VPS daemon (see above). |
 | `sshvpn ui` (`tui`) | Launch the interactive terminal UI against the daemon. |
-| `sshvpn vps list [--json]` | List saved VPS profiles with latency and the active marker. |
+| `sshvpn vps list [--json]` | List saved VPS profiles with latency, the connected one (VPN column) and the default (`*`). |
 | `sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key path \| --gen-key] [--mode proxy\|tun] [--pool 2] [--ssh-only]` | Save a VPS profile (generates a dedicated keypair with `--gen-key`). |
 | `sshvpn vps rm <name>` | Delete a profile. |
 | `sshvpn vps test <name>` | Probe reachability (TCP + SSH auth); records the latency shown by `vps list`. |

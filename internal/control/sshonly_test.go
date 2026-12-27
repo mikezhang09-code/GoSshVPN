@@ -157,3 +157,28 @@ func TestSSHOnlyOverControlSocket(t *testing.T) {
 		t.Fatalf("store not updated")
 	}
 }
+
+// While a connect is in flight, Status names the profile being connected,
+// not the store's default (which only moves once the connect succeeds).
+func TestStatusReportsConnectingProfile(t *testing.T) {
+	mgr, store := newSSHOnlyManager(t)
+	def := store.Active()
+	other := "vpn1"
+	if def == other {
+		other = "files"
+	}
+	mgr.mu.Lock()
+	mgr.state = "connecting"
+	mgr.connecting = other
+	mgr.mu.Unlock()
+	if got := mgr.Status().ActiveProfile; got != other {
+		t.Fatalf("connecting Status().ActiveProfile = %q, want %q", got, other)
+	}
+	mgr.mu.Lock()
+	mgr.state = "disconnected"
+	mgr.connecting = ""
+	mgr.mu.Unlock()
+	if got := mgr.Status().ActiveProfile; got != def {
+		t.Fatalf("idle Status().ActiveProfile = %q, want default %q", got, def)
+	}
+}

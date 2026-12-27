@@ -137,38 +137,178 @@ func cmdVPSList(args []string) {
 		}
 		list, active = store.List()
 	}
+	vpn := vpnView{Socket: *sockPath}
+	if st, err := client.Status(); err == nil {
+		vpn.DaemonUp, vpn.Status = true, st
+	} else {
+		vpn.Hint = systemSocketHint(*sockPath)
+	}
 
 	if *asJSON {
+		state := "unknown"
+		if vpn.DaemonUp {
+			state = vpn.Status.State
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"active": active, "profiles": list})
+		_ = enc.Encode(map[string]any{
+			"active":      active,
+			"profiles":    list,
+			"vpn_state":   state,
+			"vpn_profile": vpn.sessionProfile(),
+		})
 		return
 	}
 	if len(list) == 0 {
 		fmt.Println("No VPS profiles configured. Add one with: sshvpn vps add <name> --host <ip> --gen-key")
+		if vpn.Hint {
+			fmt.Print(sudoHint)
+		}
 		return
 	}
-	writeVPSTable(os.Stdout, list, active)
+	writeVPSTable(os.Stdout, list, active, vpn)
 }
 
 // writeVPSTable prints the profiles as a table whose columns fit their
 // widest entry, so a long user@host:port does not push a row out of line.
-func writeVPSTable(out io.Writer, list []profiles.Profile, active string) {
+// systemDaemonSocket is where the root (systemd) daemon listens.
+const systemDaemonSocket = "/run/sshvpn/control.sock"
+
+// systemSocketHint reports whether a non-root caller missed the system
+// daemon: its own default socket differs and the root socket exists.
+func systemSocketHint(sock string) bool {
+	if os.Geteuid() == 0 || sock == systemDaemonSocket {
+		return false
+	}
+	_, err := os.Stat(systemDaemonSocket)
+	return err == nil
+}
+
+const sudoHint = "  hint: the system daemon listens on " + systemDaemonSocket + "; run this with sudo\n"
+
+// vpnView is what vps list knows about the live daemon session.
+type vpnView struct {
+	DaemonUp bool
+	Socket   string
+	Hint     bool // non-root caller, system daemon socket exists
+	Status   control.StatusSnapshot
+}
+
+// sessionProfile returns the profile the daemon is connected or
+// connecting to, or "".
+func (v vpnView) sessionProfile() string {
+	if !v.DaemonUp {
+		return ""
+	}
+	switch v.Status.State {
+	case "connected", "connecting":
+		return v.Status.ActiveProfile
+	}
+	return ""
+}
+
+func writeVPSTable(out io.Writer, list []profiles.Profile, active string, vpn vpnView) {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tENDPOINT\tMODE\tRTT\tACTIVE")
+	fmt.Fprintln(w, "NAME\tENDPOINT\tMODE\tRTT\tVPN\tDEFAULT")
+	live := vpn.sessionProfile()
 	for _, p := range list {
 		rtt := "-"
 		if p.LastRTTMs > 0 {
 			rtt = fmt.Sprintf("%dms", p.LastRTTMs)
 		}
+		state := "-"
+		if live != "" && p.Name == live {
+			state = strings.ToUpper(vpn.Status.State)
+		}
 		mark := ""
 		if p.Name == active {
 			mark = "*"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
-			p.Name, fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port), strings.ToUpper(p.ModeLabel()), rtt, mark)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			p.Name, fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port), strings.ToUpper(p.ModeLabel()), rtt, state, mark)
 	}
 	_ = w.Flush()
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, vpnSummary(vpn))
+	if active != "" {
+		fmt.Fprintln(out, "DEFAULT * = the VPS `sshvpn connect` uses when no name is given.")
+	}
+	if !vpn.DaemonUp && vpn.Hint {
+		fmt.Fprint(out, sudoHint)
+	}
+}
+
+// vpnSummary is the one-line connection state shown under vps list.
+func vpnSummary(v vpnView) string {
+	if !v.DaemonUp {
+		return fmt.Sprintf("VPN: unknown, no daemon at %s", v.Socket)
+	}
+	st := v.Status
+	switch st.State {
+	case "connected":
+		return fmt.Sprintf("VPN: connected via %s (%s, %d/%d tunnels healthy)",
+			st.ActiveProfile, strings.ToUpper(st.Mode), st.HealthyTunnels, st.TotalTunnels)
+	case "connecting":
+		return fmt.Sprintf("VPN: connecting to %s", st.ActiveProfile)
+	case "error":
+		if st.LastError != "" {
+			return "VPN: disconnected after an error: " + st.LastError
+		}
+		return "VPN: disconnected after an error"
+	}
+	return "VPN: disconnected"
+}
+
+// formatDaemonStatus renders `sshvpn status` for a reachable daemon.
+func formatDaemonStatus(sock string, st control.StatusSnapshot) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "sshvpn daemon is running (socket %s)\n", sock)
+	switch st.State {
+	case "connected":
+		fmt.Fprintf(&b, "  vpn: CONNECTED\n  profile: %s (%s@%s:%d)\n", st.ActiveProfile, st.User, st.Host, st.Port)
+		mode := strings.ToUpper(st.Mode)
+		if st.Mode == "tun" {
+			if st.KillSwitch {
+				mode += ", kill switch on"
+			} else {
+				mode += ", kill switch off"
+			}
+		}
+		fmt.Fprintf(&b, "  mode: %s\n", mode)
+		fmt.Fprintf(&b, "  uptime: %s\n", (time.Duration(st.UptimeSeconds) * time.Second).String())
+		fmt.Fprintf(&b, "  tunnels: %d/%d healthy, %d disconnects\n", st.HealthyTunnels, st.TotalTunnels, st.Disconnects)
+		fmt.Fprintf(&b, "  socks5: %s\n  http: %s\n  dns: %s\n", st.SOCKS5Listen, st.HTTPListen, st.DNSListen)
+		fmt.Fprintf(&b, "  traffic: sent %s, received %s\n", formatBytes(st.TXBytes), formatBytes(st.RXBytes))
+	case "connecting":
+		fmt.Fprintf(&b, "  vpn: CONNECTING\n  profile: %s\n", st.ActiveProfile)
+	case "error":
+		b.WriteString("  vpn: DISCONNECTED (last connect failed)\n")
+		if st.LastError != "" {
+			fmt.Fprintf(&b, "  last error: %s\n", st.LastError)
+		}
+		if st.ActiveProfile != "" {
+			fmt.Fprintf(&b, "  default profile: %s\n", st.ActiveProfile)
+		}
+	default:
+		b.WriteString("  vpn: DISCONNECTED\n")
+		if st.ActiveProfile != "" {
+			fmt.Fprintf(&b, "  default profile: %s (used by `sshvpn connect` with no name)\n", st.ActiveProfile)
+		}
+	}
+	return b.String()
+}
+
+// formatNotRunning renders `sshvpn status` when neither a daemon nor a
+// legacy `up` instance answers.
+func formatNotRunning(sock string, hint bool) string {
+	var b strings.Builder
+	b.WriteString("sshvpn is not running\n")
+	fmt.Fprintf(&b, "  daemon: no daemon at %s\n", sock)
+	b.WriteString("  legacy: no `sshvpn up` instance for this config\n")
+	if hint {
+		b.WriteString(sudoHint)
+	}
+	return b.String()
 }
 
 // cmdVPSSSHOnly turns a profile's SSH-only setting ("Use as VPN" off)

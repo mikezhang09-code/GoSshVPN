@@ -455,6 +455,7 @@ func (m *Manager) Status() StatusSnapshot {
 	state := m.state
 	lastErr := m.lastError
 	sess := m.session
+	connecting := m.connecting
 	m.mu.Unlock()
 
 	m.rateMu.Lock()
@@ -473,6 +474,11 @@ func (m *Manager) Status() StatusSnapshot {
 		LastError:     lastErr,
 	}
 	if sess == nil {
+		// While connecting, report the profile being connected, not the
+		// store's default (which only moves once the connect succeeds).
+		if state == "connecting" && connecting != "" {
+			snap.ActiveProfile = connecting
+		}
 		return snap
 	}
 	snap.ActiveProfile = sess.profile.Name

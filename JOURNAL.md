@@ -5,6 +5,38 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-27 — status and vps list show the live connection (0.14.0-status)
+
+- `sshvpn status` only knew the legacy `up -c config.json` pidfile, so
+  with the daemon (the normal setup) it said "not running" even while
+  connected. It now asks the control socket first: CONNECTED /
+  CONNECTING / DISCONNECTED, the VPS and endpoint, mode (kill switch for
+  TUN), uptime, healthy tunnels, listeners and traffic; when idle, the
+  default profile and any last connect error. A legacy instance is still
+  reported; the default `config.json` is only consulted when it loads
+  (an explicit `-c` that fails is still an error). `--json` added.
+- `vps list`: the old ACTIVE `*` was the store's default profile (what
+  `connect` with no name uses), not the live session, which read as
+  "connected". The column is now DEFAULT, and a new VPN column marks the
+  connected/connecting profile from the daemon's status, with a summary
+  line under the table. `--json` gains `vpn_state` and `vpn_profile`.
+- Non-root runs default to a per-user socket, so they missed the root
+  daemon and (for `vps list`) read an empty per-user store. Both commands
+  now hint to use sudo when `/run/sshvpn/control.sock` exists.
+- Daemon: while a connect is in flight, `Status().ActiveProfile` now
+  names the profile being connected instead of the old default (the
+  store only moves on success), which also fixes the TUI/GUI header
+  during a switch.
+- Verified: unit tests for the table states, status formatting and the
+  connecting profile; `go test -race ./...` 21 packages green. Live on
+  a1-ubuntu-oracle: read-only `status`/`vps list` against the real
+  daemon (disconnected), and a throwaway non-root daemon on a temp
+  socket connected in proxy mode (alternate ports) to a local sshd:
+  status showed CONNECTED with 2/2 tunnels, `vps list` marked the row,
+  disconnect went back to DISCONNECTED.
+- The vps list test fixtures now use documentation addresses (RFC 5737)
+  instead of copies of real endpoints.
+
 ## 2026-12-18 — TUI VPS edit, delete confirm, vps list alignment (0.13.0-tui-edit)
 
 - `e` edits the selected VPS with the add wizard (`internal/tui/wizard.go`)

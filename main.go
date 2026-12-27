@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -31,6 +32,7 @@ import (
 	"time"
 
 	"sshvpn/internal/config"
+	"sshvpn/internal/control"
 	"sshvpn/internal/dns"
 	"sshvpn/internal/httpproxy"
 	"sshvpn/internal/killswitch"
@@ -44,7 +46,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.13.0-tui-edit"
+const version = "0.14.0-status"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -110,7 +112,8 @@ Interactive & Multi-VPS Commands:
 Legacy Single-Config Commands:
   up [-c config.json]                  start all services (foreground)
   down [-c config.json]                stop a running instance
-  status [-c config.json]              show whether an instance is running
+  status [-c config.json] [--json]     show the daemon's VPN state (connected profile)
+                                       and any legacy "up" instance
   cleanup [-c config.json]             remove stale TUN/nft artefacts
   version                              print the version`)
 }
@@ -340,22 +343,71 @@ func cmdDown(args []string) {
 }
 
 func cmdStatus(args []string) {
-	cfgPath, err := configFlag(args)
-	if err != nil {
-		os.Exit(2)
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	cfgPath := fs.String("c", "config.json", "path to config file (legacy `up` instance)")
+	sockPath := fs.String("socket", control.DefaultSocketPath(), "Unix control socket path")
+	asJSON := fs.Bool("json", false, "output as JSON")
+	_ = fs.Parse(args)
+	cfgGiven := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "c" {
+			cfgGiven = true
+		}
+	})
+
+	// Daemon mode: ask the control socket.
+	client := control.NewClient(*sockPath)
+	daemonUp := client.Ping()
+	var dst control.StatusSnapshot
+	var dErr error
+	if daemonUp {
+		dst, dErr = client.Status()
 	}
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
+
+	// Legacy mode: pidfile of a foreground `sshvpn up -c config.json`.
+	// The default config.json is only checked when it loads; an explicit
+	// -c that fails to load is still an error.
+	var cfg *config.Config
+	pid, legacyUp := 0, false
+	if c, err := config.Load(*cfgPath); err == nil {
+		cfg = c
+		pid, legacyUp = readPID(cfg.PIDFile)
+	} else if cfgGiven {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		os.Exit(1)
 	}
-	pid, alive := readPID(cfg.PIDFile)
-	if !alive {
-		fmt.Println("sshvpn is not running")
+
+	if *asJSON {
+		out := map[string]any{
+			"daemon": map[string]any{"running": daemonUp, "socket": *sockPath},
+			"legacy": map[string]any{"running": legacyUp},
+		}
+		if daemonUp && dErr == nil {
+			out["daemon"].(map[string]any)["status"] = dst
+		}
+		if legacyUp {
+			out["legacy"].(map[string]any)["pid"] = pid
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
 		return
 	}
-	st, ok := runstate.Read(runstate.Path(cfg.PIDFile))
-	fmt.Print(formatStatus(cfg, pid, st, ok))
+
+	if daemonUp {
+		if dErr != nil {
+			fmt.Printf("sshvpn daemon is running (socket %s) but status failed: %v\n", *sockPath, dErr)
+		} else {
+			fmt.Print(formatDaemonStatus(*sockPath, dst))
+		}
+	}
+	if legacyUp {
+		st, ok := runstate.Read(runstate.Path(cfg.PIDFile))
+		fmt.Print(formatStatus(cfg, pid, st, ok))
+	}
+	if !daemonUp && !legacyUp {
+		fmt.Print(formatNotRunning(*sockPath, systemSocketHint(*sockPath)))
+	}
 }
 
 // formatStatus renders the `status` output. The run_id and
