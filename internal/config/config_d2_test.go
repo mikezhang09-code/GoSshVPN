@@ -266,3 +266,28 @@ func TestTunAllowInterfaces(t *testing.T) {
 		t.Fatal("AllowedInterfaces returned the shared default slice")
 	}
 }
+
+func TestTunManageDNS(t *testing.T) {
+	for _, tc := range []struct {
+		tun  string
+		want bool
+	}{
+		{`"tun": {"enabled": true}`, true},
+		{`"tun": true`, true},
+		{`"tun": {"enabled": true, "manage_dns": false}`, false},
+		{`"tun": {"enabled": true, "manage_dns": true}`, true},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		cfg := `{"ssh": {"host": "203.0.113.1", "key_file": "/k"}, ` + tc.tun + `}`
+		if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(path)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", tc.tun, err)
+		}
+		if got := c.Tun.ManageDNSEnabled(); got != tc.want {
+			t.Errorf("%s: ManageDNSEnabled = %v, want %v", tc.tun, got, tc.want)
+		}
+	}
+}

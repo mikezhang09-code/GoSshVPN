@@ -109,6 +109,19 @@ type TunConfig struct {
 	// Nil means unset: DefaultAllowInterfaces. An empty list allows
 	// none.
 	AllowInterfaces []string `json:"allow_interfaces"`
+	// ManageDNS points systemd-resolved at the TUN device while TUN
+	// mode is up (see internal/sysdns), on hosts that resolve through
+	// it. Nil means unset: on. Set false to leave system DNS alone.
+	ManageDNS *bool `json:"manage_dns"`
+}
+
+// ManageDNSEnabled reports whether TUN mode manages system DNS.
+// Default true: unset means manage.
+func (t TunConfig) ManageDNSEnabled() bool {
+	if t.ManageDNS == nil {
+		return true
+	}
+	return *t.ManageDNS
 }
 
 // DefaultAllowInterfaces is the kill-switch allow list when

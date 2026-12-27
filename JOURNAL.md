@@ -5,6 +5,40 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-27 — TUN mode points systemd-resolved at the tunnel (0.16.0-tun-dns)
+
+- New `internal/sysdns`: when TUN is up and the host resolves through
+  systemd-resolved (stub `127.0.0.53/54` in resolv.conf, or `resolve` in
+  the NSS hosts line, and `resolvectl status` answers), it runs
+  `resolvectl dns tun0 <IPv4 upstreams>`, `resolvectl domain tun0 ~.`,
+  `resolvectl default-route tun0 yes` (tolerated on old resolved) and
+  flushes caches. Queries to those servers enter tun0: UDP/53 is answered
+  by the DNS service, the TCP fallback goes through the tunnel. Applied
+  last in `tunmode.Start` (best effort, never fails the start), reverted
+  first in `Stop`. A crash needs nothing: resolved drops per-link
+  settings when tun0 disappears. `tun.manage_dns` (default true) turns it
+  off. Hosts with a plain or Tailscale-written resolv.conf are left
+  alone (logged).
+- Adviser review (same day): rejected adding exception routes for the
+  DNS upstreams: the DNS service always dials them through the pool, so
+  those routes only let other resolvers' queries leave outside the
+  tunnel. Rejected rewriting /etc/resolv.conf with a snapshot: it fights
+  resolved/NetworkManager, misses nss-resolve clients and needs crash
+  recovery, which the per-link approach gets for free.
+- Verified: unit tests (detection matrix, server list, command sequence,
+  revert on failure, config default); `go test -race ./...` green. Live
+  on vultr-free with systemd-resolved installed temporarily and a
+  simulated cloud resolver (`resolvectl dns enp1s0 8.8.4.4` plus a host
+  route via the gateway), kill switch on: with `manage_dns: false`
+  lookups failed and nft dropped 25 packets; with it on, `getent` and
+  `resolvectl query` answered via tun0 (github.com resolved to a Japan
+  address, the tunnel's exit), 0 drops, HTTPS 200. Graceful stop removed
+  the tun0 DNS settings; after `kill -9` resolved had dropped them
+  itself, lookups stayed blocked (fail-closed) until `sshvpn cleanup`.
+  vultr-free restored afterwards: systemd-resolved and the NSS modules
+  purged, `resolvconf` (removed by the install) reinstalled, resolv.conf
+  and the NSS hosts line identical to before, test key removed.
+
 ## 2026-12-27 — Throughput vs Tailscale (benchmark, no code change)
 
 a1-ubuntu-oracle (JP) downloading a 50 MB random file from vultr-free (DE),

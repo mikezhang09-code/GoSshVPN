@@ -21,6 +21,7 @@ import (
 	"sshvpn/internal/log"
 	"sshvpn/internal/pool"
 	"sshvpn/internal/split"
+	"sshvpn/internal/sysdns"
 	"sshvpn/internal/tcpip"
 	"sshvpn/internal/tun"
 	"sshvpn/internal/udpgw"
@@ -28,14 +29,17 @@ import (
 
 // Mode is a running TUN mode instance.
 type Mode struct {
-	cfg     *config.Config
-	pool    *pool.Pool
-	dns     *dns.Server
-	router  *split.Router
-	log     *log.Logger
-	dev     *tun.Device
-	stack   *tcpip.Stack
-	relay   *udpgw.Client
+	cfg    *config.Config
+	pool   *pool.Pool
+	dns    *dns.Server
+	router *split.Router
+	log    *log.Logger
+	dev    *tun.Device
+	stack  *tcpip.Stack
+	relay  *udpgw.Client
+	// sysDNS is the systemd-resolved setting pointing lookups at the
+	// TUN device; nil when not applied (see internal/sysdns).
+	sysDNS  *sysdns.Link
 	writeMu sync.Mutex
 	// dnsSem bounds in-flight async DNS resolutions to the same cap
 	// the DNS server applies to outstanding questions
@@ -165,6 +169,12 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	go m.drainLoop()
 	m.wg.Add(1)
 	go m.tickLoop()
+	// System DNS last: routing, kill switch and the packet loop are
+	// up, so lookups sent to tun0 are answered from here on. Best
+	// effort; never fails the start.
+	if cfg.Tun.ManageDNSEnabled() {
+		m.sysDNS = sysdns.Configure(dev.Name, cfg.DNS.Upstreams, logger)
+	}
 	logger.Info("TUN mode up", "dev", dev.Name, "addr", cfg.Tun.Address, "kill_switch", cfg.Tun.KillSwitch, "block_ipv6", cfg.Tun.BlockIPv6Enabled(), "udp_relay", m.relay != nil)
 	return m, nil
 }
@@ -185,6 +195,11 @@ func (m *Mode) Stop() {
 		return
 	}
 	m.stopped = true
+	// Stop routing lookups to tun0 first, while it can still answer.
+	// (A crash skips this; resolved drops the settings when tun0
+	// disappears.)
+	m.sysDNS.Revert()
+	m.sysDNS = nil
 	close(m.stopCh)
 	if m.watchCancel != nil {
 		m.watchCancel()

@@ -314,7 +314,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status [-c config.json] [--json]` | Asks the daemon first: whether the VPN is connected, which VPS (`user@host:port`), mode, uptime, healthy tunnels, listen addresses and traffic; when disconnected, the default VPS and any last error. Also reports a legacy `sshvpn up -c config.json` instance if one is running (the default `config.json` is only checked when it exists). |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.15.0-tun-fixes`). |
+| `sshvpn version` | Print the version (`0.16.0-tun-dns`). |
 
 Daemon / multi-VPS commands:
 
@@ -369,6 +369,7 @@ non-default value.)
 | `tun.mtu` | `1500` | TUN MTU. |
 | `tun.kill_switch` | `false` | Arm the nft kill switch in TUN mode. Must be opted into; the shipped example sets it `true`. |
 | `tun.block_ipv6` | `true` | Black-hole IPv6 while the kill switch is off / TUN is up. |
+| `tun.manage_dns` | `true` | On hosts that resolve through **systemd-resolved** (Ubuntu's default), point it at the tunnel while TUN mode is up: `tun0` gets the DNS upstreams (IPv4 ones, e.g. `1.1.1.1`) and routing domain `~.`, so every lookup goes through the tunnel. Otherwise cloud resolvers with their own route (such as `169.254.169.254`) bypass `tun0`: they leak with the kill switch off and fail with it on. Undone on stop (`resolvectl revert tun0`); after a crash, resolved drops the settings itself when `tun0` disappears. Nothing on disk is changed. Hosts with a plain `/etc/resolv.conf` (or one written by Tailscale) are left alone, since their queries already enter the tunnel. |
 | `tun.allow_interfaces` | `["tailscale0"]` | Interfaces the kill switch and the IPv6 block let through. Meant for overlay VPNs like Tailscale, which encrypt their packets and send them out over the default route (the tunnel), so this is not a leak; without it the kill switch breaks the tailnet and MagicDNS (so all DNS on a Tailscale host). `[]` allows none. If a Tailscale **exit node** is in use, traffic follows it via `tailscale0` instead of the sshvpn tunnel; sshvpn logs a warning at start. |
 | `split.direct` | `[]` | CIDRs that bypass the tunnel (TUN exception routes + split-aware dial). |
 | `split.direct_file` | `""` | File with one CIDR per line (same effect; reloadable with SIGHUP). |

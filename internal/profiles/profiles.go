@@ -165,6 +165,10 @@ func cloneConfig(c *config.Config) *config.Config {
 		v := *c.Tun.BlockIPv6
 		out.Tun.BlockIPv6 = &v
 	}
+	if c.Tun.ManageDNS != nil {
+		v := *c.Tun.ManageDNS
+		out.Tun.ManageDNS = &v
+	}
 	if c.Tun.AllowInterfaces != nil {
 		out.Tun.AllowInterfaces = append([]string{}, c.Tun.AllowInterfaces...)
 	}
