@@ -46,7 +46,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.14.0-status"
+const version = "0.15.0-tun-fixes"
 
 func main() {
 	if len(os.Args) < 2 {

@@ -5,6 +5,58 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-27 — Throughput vs Tailscale (benchmark, no code change)
+
+a1-ubuntu-oracle (JP) downloading a 50 MB random file from vultr-free (DE),
+RTT ~245 ms, both ends BBR. Tailscale path: direct WireGuard to the
+tailnet IP (the same transport an exit node uses). sshvpn: a temporary
+proxy-mode instance (0.14.0, pool 2) via SOCKS5 to the VPS's loopback.
+
+| | Tailscale | sshvpn | plain `ssh cat` |
+|---|---|---|---|
+| 1 stream, MB/s (3 runs) | 8.7 / 8.8 / 8.7 | 5.4 / 7.9 / 5.8 | 4.4 / 4.5 / 4.5 (incl. handshake) |
+| 4 streams, MB/s aggregate (2 runs) | 18.7 / 22.6 | 13.9 / 29.5 | — |
+| 1 KB fetch, new connection | 0.484 s | 0.481 s | — |
+
+- Latency is equal (2 RTT each). Multi-stream is comparable and noisy.
+- Single stream is ~75% of Tailscale. The cap is OpenSSH's per-channel
+  window (2 MB for `-D` forwards): 2 MB / 245 ms is about 8.5 MB/s at
+  best, and the outer single TCP connection pays for any loss on the
+  path. Neither can be tuned from sshvpn while it drives the stock
+  `ssh` client.
+
+## 2026-12-27 — TUN fixes: Tailscale through the kill switch, exact route restore (0.15.0-tun-fixes)
+
+Fixes for both findings of the live TUN test below.
+
+- Kill switch: new `tun.allow_interfaces` (default `["tailscale0"]`,
+  `[]` for none). Each name gets `oifname "<if>" accept` in the
+  filtering chain and before the drop in the `block_ipv6` chain. Names
+  are validated like the tunnel interface (no quote break-out). An
+  overlay encrypts and re-sends over the default route (the tunnel), so
+  this is not a leak. All arm/re-arm sites build their params through
+  one `tunmode.ksParams` so the list cannot drift. When tailscale0 is
+  allowed, start-up warns if Tailscale's table 52 has a default route
+  (an exit node is in use: that traffic bypasses sshvpn).
+- Route restore: Setup records the pre-TUN default route's re-addable
+  arguments (`via dev proto src metric scope onlink`), deletes exactly
+  that route, and writes it to the state file as `# default_route=`.
+  Teardown deletes only `default dev tun0` and `restoreDefault` re-adds
+  the recorded route when its gateway/device still match; otherwise (or
+  when a stale `src` makes the add fail) it adds the bare route, but
+  only if no default via that gateway exists, so a DHCP re-add is never
+  duplicated. `sshvpn cleanup` uses the same path from the state file;
+  old state files without the field fall back as before.
+- Verified: unit tests (spec parsing, matching, state round trip,
+  ruleset allow rules and validation, config default/empty/explicit);
+  new netns test `TestNetNSRestoreDefault` with real routes (exact
+  restore, no duplicate, stale-src fallback) passes with
+  `TestNetNSRouteBatch`; `go test -race ./...` green. Live on vultr-free
+  with the kill switch on: MagicDNS resolves, tailnet TCP to the Oracle
+  box opens, egress via the tunnel; graceful stop and `kill -9` +
+  `sshvpn cleanup` both restore `default via … proto dhcp src …
+  metric 1002` byte for byte. Test key, units and files removed after.
+
 ## 2026-12-27 — TUN mode live test on a real host namespace (vultr-free)
 
 First TUN run outside the `vpntest` netns: on vultr-free (Vultr

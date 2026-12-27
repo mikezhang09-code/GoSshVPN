@@ -91,6 +91,12 @@ type Device struct {
 	gateway6   net.IP   // IPv6 default gateway, recorded at Setup/RebuildExceptions; nil when none
 	iface6     string   // physical interface carrying the IPv6 default route
 	exceptions []string // CIDRs given an exception route via the gateway (or device)
+	// origDefault is the pre-TUN default route as re-addable `ip route`
+	// arguments (after "default"), e.g. via, dev, proto, src, metric,
+	// so teardown restores it exactly rather than as a bare
+	// `via <gw> dev <iface>` (which lost DHCP's metric and could end
+	// up next to the route the DHCP client re-adds on renewal).
+	origDefault []string
 
 	// Owner of the current TUN run, recorded in the state file so a
 	// later instance can tell a live run's artefacts from a stale
@@ -132,10 +138,13 @@ type State struct {
 	Gateway6   net.IP // IPv6 default gateway at Setup time (nil when none)
 	Iface6     string // physical interface of the IPv6 default route
 	Exceptions []string
-	OwnerPID   int
-	Profile    string
-	KillSwitch bool
-	Started    string
+	// DefaultRoute is the pre-TUN default route's re-addable arguments
+	// (see Device.origDefault); nil in state files written before it.
+	DefaultRoute []string
+	OwnerPID     int
+	Profile      string
+	KillSwitch   bool
+	Started      string
 }
 
 // ReadState parses the gateway state file for profile. ok is false when
@@ -182,6 +191,8 @@ func readStateFile(path string) (State, bool) {
 				st.Gateway6 = net.ParseIP(strings.TrimSpace(v))
 			case "iface6":
 				st.Iface6 = strings.TrimSpace(v)
+			case "default_route":
+				st.DefaultRoute = strings.Fields(v)
 			}
 			continue
 		}
@@ -263,6 +274,9 @@ func (d *Device) writeStateTo(path string) {
 	}
 	if d.iface6 != "" {
 		fmt.Fprintf(&sb, "# iface6=%s\n", d.iface6)
+	}
+	if len(d.origDefault) > 0 {
+		fmt.Fprintf(&sb, "# default_route=%s\n", strings.Join(d.origDefault, " "))
 	}
 	if d.ownerPID > 0 {
 		fmt.Fprintf(&sb, "# owner_pid=%d\n", d.ownerPID)
@@ -680,6 +694,9 @@ func (d *Device) Setup(address string, mtu int, sshHost string, direct []string,
 	}
 	d.gateway = gw
 	d.iface = iface
+	if out, err := exec.Command("ip", "route", "show", "default").Output(); err == nil {
+		d.origDefault = parseDefaultRouteSpec(string(out))
+	}
 
 	// Exception routes via the normal gateway (or the physical
 	// interface when there is no gateway), installed before the
@@ -742,7 +759,11 @@ func (d *Device) Setup(address string, mtu int, sshHost string, direct []string,
 		return fmt.Errorf("ip link set up: %w", err)
 	}
 	// Replace the main default route with one via the TUN device.
-	runOK("ip", "route", "del", "default")
+	// Delete exactly the recorded route (a second default, e.g. on
+	// another NIC, stays); fall back to the first default.
+	if len(d.origDefault) == 0 || run("ip", append([]string{"route", "del", "default"}, d.origDefault...)...) != nil {
+		runOK("ip", "route", "del", "default")
+	}
 	if err := run("ip", "route", "add", "default", "dev", d.Name); err != nil {
 		return fmt.Errorf("ip route add default dev %s: %w", d.Name, err)
 	}
@@ -759,9 +780,8 @@ func (d *Device) Setup(address string, mtu int, sshHost string, direct []string,
 // the kernel when the device file is closed.
 func (d *Device) Teardown() {
 	if d.gateway != nil || d.iface != "" {
-		spec := exceptionRouteArgs(d.gateway, d.iface)
-		runOK("ip", "route", "del", "default")
-		runOK("ip", append([]string{"route", "add", "default"}, spec...)...)
+		runOK("ip", "route", "del", "default", "dev", d.Name)
+		restoreDefault(d.origDefault, d.gateway, d.iface)
 	}
 	v4, v6 := splitCIDRs(d.exceptions)
 	if len(v4) > 0 {
@@ -822,8 +842,7 @@ func CleanupAll(iface, profile string) {
 		}
 	}
 	if ok && (st.Gateway != nil || st.Iface != "") {
-		spec := exceptionRouteArgs(st.Gateway, st.Iface)
-		runOK("ip", append([]string{"route", "add", "default"}, spec...)...)
+		restoreDefault(st.DefaultRoute, st.Gateway, st.Iface)
 		_ = os.Remove(GatewayStateFile(profile))
 	}
 	runOK("ip", "link", "set", "dev", iface, "down")
@@ -868,6 +887,94 @@ func parseDefaultRoute(out string) (net.IP, string, error) {
 		}
 	}
 	return nil, "", fmt.Errorf("no default gateway found")
+}
+
+// parseDefaultRouteSpec returns the re-addable arguments (after
+// "default") of the default route that parseDefaultRoute picks from the
+// same output: the first with a gateway, else the first with a device.
+// Only attributes `ip route add` takes back are kept (via, dev, proto,
+// src, metric, scope, onlink); display-only ones (linkdown, dead,
+// offload, pref...) are dropped. Nil when there is no default route.
+func parseDefaultRouteSpec(out string) []string {
+	var pick []string
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || f[0] != "default" {
+			continue
+		}
+		hasVia, hasDev := false, false
+		for _, tok := range f {
+			hasVia = hasVia || tok == "via"
+			hasDev = hasDev || tok == "dev"
+		}
+		if hasVia {
+			pick = f
+			break
+		}
+		if hasDev && pick == nil {
+			pick = f
+		}
+	}
+	if pick == nil {
+		return nil
+	}
+	var spec []string
+	for i := 1; i < len(pick); i++ {
+		switch tok := pick[i]; tok {
+		case "via", "dev", "proto", "src", "metric", "scope":
+			if i+1 < len(pick) {
+				spec = append(spec, tok, pick[i+1])
+				i++
+			}
+		case "onlink":
+			spec = append(spec, tok)
+		}
+	}
+	return spec
+}
+
+// specMatches reports whether a recorded default route spec still has
+// the given gateway and device, i.e. it is still the right route to put
+// back. A network change in between (new gateway or interface) makes
+// the recording stale.
+func specMatches(spec []string, gw net.IP, iface string) bool {
+	var via, dev string
+	for i := 0; i+1 < len(spec); i++ {
+		switch spec[i] {
+		case "via":
+			via = spec[i+1]
+		case "dev":
+			dev = spec[i+1]
+		}
+	}
+	if gw == nil {
+		if via != "" {
+			return false
+		}
+	} else if ip := net.ParseIP(via); ip == nil || !ip.Equal(gw) {
+		return false
+	}
+	return iface == "" || dev == iface
+}
+
+// restoreDefault puts the pre-TUN default route back: the recorded
+// route exactly when it still matches the gateway and device, else a
+// bare `via <gw> dev <iface>`. It never adds a second default via the
+// same gateway: when the exact add fails because the DHCP client
+// already re-added the route, or a stale src makes it invalid, the
+// bare route is added only if no default via that gateway exists.
+func restoreDefault(orig []string, gw net.IP, iface string) {
+	bare := exceptionRouteArgs(gw, iface)
+	if len(orig) > 0 && specMatches(orig, gw, iface) {
+		if run("ip", append([]string{"route", "add", "default"}, orig...)...) == nil {
+			return
+		}
+	}
+	out, err := exec.Command("ip", append([]string{"route", "show", "default"}, bare...)...).Output()
+	if err == nil && strings.TrimSpace(string(out)) != "" {
+		return
+	}
+	runOK("ip", append([]string{"route", "add", "default"}, bare...)...)
 }
 
 // InterfaceAddr returns the primary IPv4 address of an interface,

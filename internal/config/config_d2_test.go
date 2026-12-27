@@ -233,3 +233,36 @@ func TestTunBooleanTrueKeepsDefaults(t *testing.T) {
 		t.Errorf("tun:false gave %+v, want disabled with defaults", c.Tun)
 	}
 }
+
+func TestTunAllowInterfaces(t *testing.T) {
+	cases := []struct {
+		name, tun string
+		want      []string
+	}{
+		{"unset defaults to tailscale0", `"tun": {"enabled": true}`, []string{"tailscale0"}},
+		{"boolean form defaults too", `"tun": true`, []string{"tailscale0"}},
+		{"explicit list", `"tun": {"enabled": true, "allow_interfaces": ["tailscale0", "wg1"]}`, []string{"tailscale0", "wg1"}},
+		{"empty list allows none", `"tun": {"enabled": true, "allow_interfaces": []}`, []string{}},
+	}
+	for _, tc := range cases {
+		path := filepath.Join(t.TempDir(), "config.json")
+		cfg := `{"ssh": {"host": "203.0.113.1", "key_file": "/k"}, ` + tc.tun + `}`
+		if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(path)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", tc.name, err)
+		}
+		got := c.Tun.AllowedInterfaces()
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") || got == nil {
+			t.Errorf("%s: AllowedInterfaces() = %#v, want %#v", tc.name, got, tc.want)
+		}
+	}
+	// The default is copied, so callers cannot mutate it.
+	var tc TunConfig
+	tc.AllowedInterfaces()[0] = "changed"
+	if DefaultAllowInterfaces[0] != "tailscale0" {
+		t.Fatal("AllowedInterfaces returned the shared default slice")
+	}
+}

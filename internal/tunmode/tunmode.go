@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -83,20 +85,18 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	// 1. Arm the kill switch before touching any route.
 	mgmt := killswitch.ManagementPeers()
 	logger.Info("management peers detected", "peers", ips(mgmt))
-	armParams := killswitch.Params{
-		Interface: dev.Name,
-		SSHHost:   cfg.SSH.Host,
-		SSHPort:   cfg.SSH.Port,
-		Direct:    router.CIDRs(),
-		Kill:      cfg.Tun.KillSwitch,
-		BlockIPv6: cfg.Tun.BlockIPv6Enabled(),
-	}
+	armParams := ksParams(cfg, dev.Name, router.CIDRs())
 	if err := killswitch.Arm(armParams, logger); err != nil {
 		// Fail closed: do NOT clean up stale routes and do NOT restore
 		// the direct route. The old (possibly dead) tun0 default stays,
 		// so traffic is blocked, not leaked.
 		dev.Close()
 		return nil, fmt.Errorf("killswitch arm (fail-closed, routes untouched — run `sshvpn cleanup` to restore connectivity): %w", err)
+	}
+	for _, name := range armParams.AllowIfaces {
+		if name == "tailscale0" {
+			warnTailscaleExitNode(logger)
+		}
 	}
 	// 2. Clean up stale artefacts from a crashed run. The filter table
 	// is already armed, so restoring the normal default route here
@@ -152,14 +152,7 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 			// RebuildExceptions, so both share one slot.
 			logger.WarnThrottled(tun.FlapRetryWarnInterval, "exception route rebuild failed", "err", err)
 		}
-		if err := killswitch.Rearm(killswitch.Params{
-			Interface: m.dev.Name,
-			SSHHost:   m.cfg.SSH.Host,
-			SSHPort:   m.cfg.SSH.Port,
-			Direct:    m.router.CIDRs(),
-			Kill:      m.cfg.Tun.KillSwitch,
-			BlockIPv6: m.cfg.Tun.BlockIPv6Enabled(),
-		}, logger); err != nil {
+		if err := killswitch.Rearm(ksParams(m.cfg, m.dev.Name, m.router.CIDRs()), logger); err != nil {
 			// The old table stays in place (Rearm is atomic), so a
 			// failed re-arm leaves the previous protection up.
 			logger.Warn("killswitch re-arm after network change failed", "err", err)
@@ -228,18 +221,38 @@ func (m *Mode) ReloadSplit() error {
 	if err != nil {
 		return err
 	}
-	if err := killswitch.Rearm(killswitch.Params{
-		Interface: m.dev.Name,
-		SSHHost:   m.cfg.SSH.Host,
-		SSHPort:   m.cfg.SSH.Port,
-		Direct:    m.router.CIDRs(),
-		Kill:      m.cfg.Tun.KillSwitch,
-		BlockIPv6: m.cfg.Tun.BlockIPv6Enabled(),
-	}, m.log); err != nil {
+	if err := killswitch.Rearm(ksParams(m.cfg, m.dev.Name, m.router.CIDRs()), m.log); err != nil {
 		return fmt.Errorf("re-arm killswitch: %w", err)
 	}
 	m.log.Info("split list reloaded", "cidrs", n)
 	return nil
+}
+
+// ksParams builds the kill-switch parameters for this config. Every arm
+// and re-arm goes through it so the allow list cannot drift between
+// them.
+func ksParams(cfg *config.Config, dev string, direct []string) killswitch.Params {
+	return killswitch.Params{
+		Interface:   dev,
+		SSHHost:     cfg.SSH.Host,
+		SSHPort:     cfg.SSH.Port,
+		Direct:      direct,
+		Kill:        cfg.Tun.KillSwitch,
+		BlockIPv6:   cfg.Tun.BlockIPv6Enabled(),
+		AllowIfaces: cfg.Tun.AllowedInterfaces(),
+	}
+}
+
+// warnTailscaleExitNode logs when Tailscale routes the default route
+// itself (an exit node is in use: a default route in its table 52,
+// which its policy rule consults before the main table). That traffic
+// leaves via tailscale0, not the sshvpn tunnel, and an allowed
+// tailscale0 lets it past the kill switch.
+func warnTailscaleExitNode(logger *log.Logger) {
+	out, err := exec.Command("ip", "-4", "route", "show", "table", "52", "default").Output()
+	if err == nil && strings.TrimSpace(string(out)) != "" {
+		logger.Warn("Tailscale exit node active: traffic follows it via tailscale0, not the sshvpn tunnel")
+	}
 }
 
 func ips(list []net.IP) []string {

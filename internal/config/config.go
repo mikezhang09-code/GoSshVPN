@@ -101,6 +101,28 @@ type TunConfig struct {
 	// it entirely. Nil means unset; Load defaults it to true. Set it
 	// explicitly to false only if IPv6 is routed elsewhere on purpose.
 	BlockIPv6 *bool `json:"block_ipv6"`
+	// AllowInterfaces lists interfaces the kill switch and the IPv6
+	// block let through. Meant for overlay VPNs such as Tailscale:
+	// they encrypt and re-send their packets over the default route,
+	// which is the tunnel, so their own traffic is not a leak, and
+	// dropping it breaks the overlay (and MagicDNS, hence all DNS).
+	// Nil means unset: DefaultAllowInterfaces. An empty list allows
+	// none.
+	AllowInterfaces []string `json:"allow_interfaces"`
+}
+
+// DefaultAllowInterfaces is the kill-switch allow list when
+// tun.allow_interfaces is unset. Matching is by name, so it is inert on
+// machines without Tailscale.
+var DefaultAllowInterfaces = []string{"tailscale0"}
+
+// AllowedInterfaces returns the kill-switch interface allow list, with
+// the default applied when unset. The result is a fresh slice.
+func (t TunConfig) AllowedInterfaces() []string {
+	if t.AllowInterfaces == nil {
+		return append([]string(nil), DefaultAllowInterfaces...)
+	}
+	return append([]string{}, t.AllowInterfaces...)
 }
 
 // BlockIPv6Enabled reports whether IPv6 should be blackholed when the

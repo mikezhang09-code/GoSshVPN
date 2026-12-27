@@ -729,3 +729,72 @@ func TestWatchNetworkChangesReportsLocalFault(t *testing.T) {
 	case <-ctx2.Done():
 	}
 }
+
+func TestParseDefaultRouteSpec(t *testing.T) {
+	cases := []struct {
+		name, out string
+		want      []string
+	}{
+		{"dhcp attributes kept",
+			"default via 192.0.2.1 dev enp1s0 proto dhcp src 192.0.2.223 metric 1002 \n",
+			[]string{"via", "192.0.2.1", "dev", "enp1s0", "proto", "dhcp", "src", "192.0.2.223", "metric", "1002"}},
+		{"display-only flags dropped",
+			"default via 10.0.0.1 dev eth0 proto static metric 100 linkdown onlink\n",
+			[]string{"via", "10.0.0.1", "dev", "eth0", "proto", "static", "metric", "100", "onlink"}},
+		{"gateway line wins over earlier device-only line",
+			"default dev tun0 scope link\ndefault via 10.0.0.1 dev eth0 metric 600\n",
+			[]string{"via", "10.0.0.1", "dev", "eth0", "metric", "600"}},
+		{"device-only default", "default dev ppp0 scope link\n", []string{"dev", "ppp0", "scope", "link"}},
+		{"no default", "10.0.0.0/24 dev eth0 proto kernel scope link src 10.0.0.2\n", nil},
+	}
+	for _, tc := range cases {
+		got := parseDefaultRouteSpec(tc.out)
+		if strings.Join(got, " ") != strings.Join(tc.want, " ") {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSpecMatches(t *testing.T) {
+	spec := []string{"via", "192.0.2.1", "dev", "enp1s0", "metric", "1002"}
+	gw := net.ParseIP("192.0.2.1")
+	if !specMatches(spec, gw, "enp1s0") {
+		t.Error("same gateway and device: want match")
+	}
+	if specMatches(spec, net.ParseIP("192.0.2.254"), "enp1s0") {
+		t.Error("gateway changed: want no match")
+	}
+	if specMatches(spec, gw, "wlan0") {
+		t.Error("device changed: want no match")
+	}
+	if specMatches(spec, nil, "enp1s0") {
+		t.Error("recorded via, no gateway now: want no match")
+	}
+	if !specMatches([]string{"dev", "ppp0", "scope", "link"}, nil, "ppp0") {
+		t.Error("device-only route, same device: want match")
+	}
+}
+
+func TestStateRoundTripDefaultRoute(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	d := &Device{gateway: net.ParseIP("192.0.2.1"), iface: "enp1s0", exceptions: []string{"198.51.100.7/32"},
+		origDefault: []string{"via", "192.0.2.1", "dev", "enp1s0", "proto", "dhcp", "metric", "1002"}}
+	d.writeStateTo(path)
+	st, ok := readStateFile(path)
+	if !ok {
+		t.Fatal("readStateFile not ok")
+	}
+	if strings.Join(st.DefaultRoute, " ") != strings.Join(d.origDefault, " ") {
+		t.Fatalf("DefaultRoute = %q, want %q", st.DefaultRoute, d.origDefault)
+	}
+	if len(st.Exceptions) != 1 || st.Exceptions[0] != "198.51.100.7/32" {
+		t.Fatalf("exceptions = %v (default_route must not leak into them)", st.Exceptions)
+	}
+	// A state file from before the field: no default route, still ok.
+	if err := os.WriteFile(path, []byte("192.0.2.1\n# iface=enp1s0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := readStateFile(path); !ok || st.DefaultRoute != nil {
+		t.Fatalf("old state file: ok=%v DefaultRoute=%q", ok, st.DefaultRoute)
+	}
+}

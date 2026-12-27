@@ -354,3 +354,33 @@ func TestChainHasDrop(t *testing.T) {
 		t.Errorf("empty ruleset must not count as having a drop")
 	}
 }
+
+// Overlay interfaces (Tailscale) are accepted in both chains, before the
+// drop, and never duplicate the tunnel's own rule.
+func TestRulesetAllowIfaces(t *testing.T) {
+	rs := mustRuleset(t, Params{Interface: "tun0", SSHHost: "203.0.113.10", Kill: true,
+		AllowIfaces: []string{"tailscale0", "tun0", "tailscale0"}}, nil)
+	if n := strings.Count(rs, `oifname "tailscale0" accept`); n != 1 {
+		t.Fatalf("tailscale0 accept rules = %d, want 1:\n%s", n, rs)
+	}
+	if n := strings.Count(rs, `oifname "tun0" accept`); n != 1 {
+		t.Fatalf("tun0 accept rules = %d, want 1:\n%s", n, rs)
+	}
+	if strings.Index(rs, `oifname "tailscale0" accept`) > strings.Index(rs, "counter drop") {
+		t.Fatalf("allow rule after the drop:\n%s", rs)
+	}
+
+	rs = mustRuleset(t, Params{Interface: "tun0", BlockIPv6: true, AllowIfaces: []string{"tailscale0"}}, nil)
+	if !strings.Contains(rs, "chain block_ipv6") || strings.Index(rs, `oifname "tailscale0" accept`) > strings.Index(rs, "meta nfproto ipv6 counter drop") {
+		t.Fatalf("block_ipv6 chain must accept tailscale0 before its drop:\n%s", rs)
+	}
+
+	rs = mustRuleset(t, Params{Interface: "tun0", Kill: true}, nil)
+	if strings.Contains(rs, "tailscale0") {
+		t.Fatalf("empty allow list must add no rule:\n%s", rs)
+	}
+
+	if _, err := buildRuleset(Params{Interface: "tun0", Kill: true, AllowIfaces: []string{`x" accept; drop`}}, nil); err == nil {
+		t.Fatal("an interface name that breaks out of the quotes must be rejected")
+	}
+}

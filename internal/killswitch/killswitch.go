@@ -6,14 +6,16 @@
 //     on): accepts loopback, DHCPv4 renewals, the SSH endpoint (TCP
 //     only, on the configured SSH port), established replies of the
 //     management SSH session, the tunnel interface and split-tunnel
-//     direct destinations, and drops everything else. So if the tunnel
-//     dies, traffic is blocked, not leaked out the normal interface.
+//     direct destinations, allowed overlay interfaces (Tailscale), and
+//     drops everything else. So if the tunnel dies, traffic is blocked,
+//     not leaked out the normal interface.
 //     Exceptions are split by address family: IPv4 uses `ip daddr`,
 //     IPv6 uses `ip6 daddr` — a single IPv6 address in an `ip daddr`
 //     rule fails the whole nft transaction.
 //   - block_ipv6 (filter hook, priority 0; only when the kill switch
 //     is off and tun.block_ipv6 is set, the default): drops all IPv6
-//     output, so an IPv4-only tunnel cannot leak IPv6 traffic past it.
+//     output except to allowed overlay interfaces, so an IPv4-only
+//     tunnel cannot leak IPv6 traffic past it.
 //
 // Routing itself is done by the main table (default via the TUN device),
 // not by fwmark: an earlier fwmark design was verified not to work, since
@@ -63,6 +65,11 @@ type Params struct {
 	// Kill is true: the filtering chain already drops non-excepted
 	// IPv6 traffic.
 	BlockIPv6 bool
+	// AllowIfaces are overlay interfaces (e.g. tailscale0) accepted by
+	// both chains. An overlay encrypts and re-sends its packets over
+	// the default route, i.e. the tunnel, so its traffic is not a
+	// leak; dropping it breaks the overlay and its DNS.
+	AllowIfaces []string
 }
 
 // Validate checks that every value interpolated into the nft ruleset is
@@ -73,6 +80,11 @@ type Params struct {
 func (p Params) Validate() error {
 	if p.Interface != "" && !validIfaceName(p.Interface) {
 		return fmt.Errorf("killswitch: interface %q is not a valid interface name", p.Interface)
+	}
+	for _, name := range p.AllowIfaces {
+		if !validIfaceName(name) {
+			return fmt.Errorf("killswitch: allowed interface %q is not a valid interface name", name)
+		}
 	}
 	if p.SSHHost != "" && net.ParseIP(p.SSHHost) == nil {
 		return fmt.Errorf("killswitch: ssh host %q is not an IP address", p.SSHHost)
@@ -359,6 +371,7 @@ func buildRuleset(p Params, mgmt []net.IP) (string, error) {
 		if p.Interface != "" {
 			fmt.Fprintf(&sb, "\t\toifname \"%s\" accept\n", p.Interface)
 		}
+		writeAllowIfaces(&sb, p)
 		// Direct destinations via the named interval sets (see
 		// renderSet): one rule per family, not one rule per CIDR.
 		if len(directV4) > 0 {
@@ -375,11 +388,25 @@ func buildRuleset(p Params, mgmt []net.IP) (string, error) {
 		// the normal interface, so blackhole it explicitly.
 		sb.WriteString("\tchain " + blockIPv6Chain + " {\n")
 		sb.WriteString("\t\ttype filter hook output priority 0; policy accept;\n")
+		writeAllowIfaces(&sb, p)
 		sb.WriteString("\t\tmeta nfproto ipv6 counter drop\n")
 		sb.WriteString("\t}\n")
 	}
 	sb.WriteString("}\n")
 	return sb.String(), nil
+}
+
+// writeAllowIfaces emits one accept rule per allowed overlay interface,
+// skipping the tunnel interface itself (already accepted) and duplicates.
+func writeAllowIfaces(sb *strings.Builder, p Params) {
+	seen := map[string]bool{p.Interface: p.Interface != ""}
+	for _, name := range p.AllowIfaces {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		fmt.Fprintf(sb, "\t\toifname \"%s\" accept\n", name)
+	}
 }
 
 func applyRuleset(rs string, logger *log.Logger, p Params) error {
@@ -389,7 +416,7 @@ func applyRuleset(rs string, logger *log.Logger, p Params) error {
 	if err != nil {
 		return fmt.Errorf("nft -f: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	logger.Info("killswitch armed", "kill", p.Kill, "direct", len(p.Direct))
+	logger.Info("killswitch armed", "kill", p.Kill, "direct", len(p.Direct), "allow_ifaces", p.AllowIfaces)
 	return nil
 }
 
