@@ -18,9 +18,10 @@ No server-side setup is needed on the remote host: anyone with SSH
 access can use it. The remote side only needs a running `sshd`.
 
 TUN full-VPN mode is available too: `tun0` becomes the machine's
-default route (policy routing + nft mark), split-tunnel direct CIDRs
-bypass the tunnel, and an nft kill switch drops anything that would
-otherwise leak out the normal interface.
+default route, with exception routes via the normal gateway for the
+SSH endpoint, current management SSH peers and split-tunnel direct
+CIDRs, and an nft kill switch drops anything that would otherwise leak
+out the normal interface.
 
 There is also a **daemon + terminal UI** mode: one persistent daemon
 manages several saved VPS endpoints (each with its own keypair) and

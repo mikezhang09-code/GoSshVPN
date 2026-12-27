@@ -5,6 +5,43 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2026-12-27 — TUN mode live test on a real host namespace (vultr-free)
+
+First TUN run outside the `vpntest` netns: on vultr-free (Vultr
+Frankfurt, Debian 13, 1 vCPU, Tailscale installed, MagicDNS
+`100.100.100.100` in resolv.conf), binary 0.14.0-status, config proxied
+through a1-ubuntu-oracle (`ubuntu@`, temporary `restrict,port-forwarding`
+key limited to vultr-free's IP), pool 2, no udpgw. Run as a transient
+systemd unit with a 20-minute dead-man timer (`systemctl stop` +
+`sshvpn cleanup`). Managed over SSH from the same Oracle IP, so the
+SSH-endpoint and management-peer exceptions were the same address.
+
+- Kill switch off: `default dev tun0`, exception `/32` to the endpoint;
+  egress `ip=<oracle> loc=JP` (was `loc=DE`); system DNS and direct UDP
+  DNS to 1.1.1.1 resolve (UDP/53 intercepted); ping 100% loss (ICMP is
+  dropped by design); IPv6 none (host has no v6 route); Tailscale ping
+  direct, because the peer is the exception address; ~3 MB/s single
+  download through the tunnel. Management SSH unaffected.
+- Graceful `systemctl stop`: tun0, nft table and gateway state file
+  removed, egress back to DE. **Finding:** the default route comes back
+  as bare `default via <gw> dev <iface>`; the original
+  `proto dhcp src <addr> metric 1002` attributes are lost
+  (`Teardown`/`Cleanup` re-add from gateway + iface only). Harmless
+  until the DHCP client renews and adds its own route (two defaults);
+  restored by hand on vultr-free.
+- Kill switch on: egress tunneled, 37 packets dropped by the counter.
+  **Finding:** the output chain accepts only `lo`, `tun0`, DHCP and the
+  SSH exceptions, so everything to `tailscale0` is dropped: MagicDNS
+  (`100.100.100.100`) fails, hence system DNS fails on a Tailscale host,
+  and tailnet TCP (`100.113.14.97:22`) is blocked. Tailscale's own
+  control path survives via DERP over the tunnel (`via DERP(tok)`).
+- Crash (`kill -9` on the main PID): tun0 and the default route gone,
+  nft table kept (fail-closed): egress and UDP DNS fail, exception route
+  to the endpoint kept, so management SSH survived. No `ssh -D` child
+  left. `sshvpn cleanup` restored routes and removed the table.
+- Cleanup: test unit/timers, `/root/sshvpn-test`, the known_hosts line
+  on vultr-free and the temporary key on the Oracle box all removed.
+
 ## 2026-12-27 — status and vps list show the live connection (0.14.0-status)
 
 - `sshvpn status` only knew the legacy `up -c config.json` pidfile, so
