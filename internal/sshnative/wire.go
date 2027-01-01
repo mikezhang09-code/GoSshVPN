@@ -16,9 +16,10 @@
 //   - host keys: ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-256/512,
 //     checked against known_hosts;
 //   - user auth: public key only, from unencrypted keys;
-//   - channels: direct-tcpip only; keepalive@openssh.com probes.
+//   - channels: direct-tcpip only; keepalive@openssh.com probes;
+//   - one jump host (Config.Jump, like OpenSSH's ProxyJump).
 //
-// Everything else (agent, certificates, ProxyJump, compression,
+// Everything else (agent, certificates, multi-hop jumps, compression,
 // password auth, server-initiated channels) is refused or ignored.
 package sshnative
 

@@ -95,6 +95,7 @@ type importPreviewItem struct {
 	HostKey  bool   `json:"host_key"`
 	Exists   bool   `json:"exists"`
 	SSHOnly  bool   `json:"ssh_only"`
+	Jump     string `json:"jump,omitempty"` // user@host:port of the jump host
 }
 
 // handleVPSImport opens an export file. With preview it lists the
@@ -137,7 +138,12 @@ func (s *Server) handleVPSImport(w http.ResponseWriter, r *http.Request) {
 		items := []importPreviewItem{}
 		for _, p := range pl.Profiles {
 			d := p.Defaults()
+			jump := ""
+			if j, ok := d.ToConfig("").SSH.Jump(); ok {
+				jump = fmt.Sprintf("%s@%s:%d", j.User, j.Host, j.Port)
+			}
 			items = append(items, importPreviewItem{
+				Jump:     jump,
 				Name:     p.Name,
 				Endpoint: fmt.Sprintf("%s@%s:%d", d.User, d.Host, d.Port),
 				Key:      len(pl.Keys[p.Name].Private) > 0,

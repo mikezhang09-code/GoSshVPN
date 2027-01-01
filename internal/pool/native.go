@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"sshvpn/internal/config"
+	"sshvpn/internal/sshjump"
 	"sshvpn/internal/sshnative"
 )
 
@@ -37,7 +38,7 @@ func (p *Pool) nativeConfig() (sshnative.Config, error) {
 	if err != nil {
 		return sshnative.Config{}, fmt.Errorf("key %s: %w", p.cfg.KeyFile, err)
 	}
-	return sshnative.Config{
+	cfg := sshnative.Config{
 		Host:              p.cfg.Host,
 		Port:              p.cfg.Port,
 		User:              p.cfg.User,
@@ -46,7 +47,11 @@ func (p *Pool) nativeConfig() (sshnative.Config, error) {
 		ConnectTimeout:    nativeConnectTimeout,
 		KeepAliveInterval: time.Duration(p.cfg.ServerAliveInterval) * time.Second,
 		KeepAliveCountMax: p.cfg.ServerAliveCountMax,
-	}, nil
+	}
+	if err := sshjump.Native(p.cfg, &cfg); err != nil {
+		return sshnative.Config{}, err
+	}
+	return cfg, nil
 }
 
 // launchNative connects one native worker. Like launch, it starts a

@@ -221,7 +221,11 @@ func cmdVPSExport(args []string) {
 		fatalf("vps export: %v", err)
 	}
 	fmt.Printf("Exported %d VPS profile(s) to %s: %s\n", len(pl.Profiles), file, strings.Join(pl.Names(), ", "))
-	fmt.Printf("  private keys: %d, pinned host keys: %d profile(s)\n", len(pl.Keys), len(pl.HostKeys))
+	if len(pl.JumpKeys) > 0 {
+		fmt.Printf("  private keys: %d (+%d jump host key(s)), pinned host keys: %d profile(s)\n", len(pl.Keys), len(pl.JumpKeys), len(pl.HostKeys))
+	} else {
+		fmt.Printf("  private keys: %d, pinned host keys: %d profile(s)\n", len(pl.Keys), len(pl.HostKeys))
+	}
 	for _, p := range pl.Profiles {
 		if _, ok := pl.HostKeys[p.Name]; !ok {
 			fmt.Printf("  note: no pinned host key for %s (it will be learned on first connect)\n", p.Name)
@@ -273,15 +277,35 @@ func cmdVPSImport(args []string) {
 	if *listOnly {
 		fmt.Printf("%s: %d VPS profile(s), made %s by sshvpn %s\n", file, len(pl.Profiles), pl.Created, pl.SSHVPNVersion)
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tENDPOINT\tKEY\tHOST KEY\tHERE")
+		anyJump := false
+		for _, p := range pl.Profiles {
+			anyJump = anyJump || p.JumpHost != ""
+		}
+		if anyJump {
+			fmt.Fprintln(tw, "NAME\tENDPOINT\tJUMP\tKEY\tHOST KEY\tHERE")
+		} else {
+			fmt.Fprintln(tw, "NAME\tENDPOINT\tKEY\tHOST KEY\tHERE")
+		}
 		for _, p := range pl.Profiles {
 			d := p.Defaults()
 			here := "new"
 			if have[p.Name] {
 				here = "exists"
 			}
-			fmt.Fprintf(tw, "%s\t%s@%s:%d\t%s\t%s\t%s\n", p.Name, d.User, d.Host, d.Port,
-				yesNo(len(pl.Keys[p.Name].Private) > 0), yesNo(len(pl.HostKeys[p.Name]) > 0), here)
+			endpoint := fmt.Sprintf("%s@%s:%d", d.User, d.Host, d.Port)
+			keys := yesNo(len(pl.Keys[p.Name].Private) > 0)
+			if anyJump {
+				jump := "-"
+				if j, ok := d.ToConfig("").SSH.Jump(); ok {
+					jump = fmt.Sprintf("%s@%s:%d", j.User, j.Host, j.Port)
+					if len(pl.JumpKeys[p.Name].Private) > 0 {
+						keys += " (+jump)"
+					}
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, endpoint, jump, keys, yesNo(len(pl.HostKeys[p.Name]) > 0), here)
+				continue
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", p.Name, endpoint, keys, yesNo(len(pl.HostKeys[p.Name]) > 0), here)
 		}
 		tw.Flush()
 		return

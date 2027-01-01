@@ -54,6 +54,23 @@ func TestGUIServesIndexAndOfflineVPSCRUD(t *testing.T) {
 		t.Fatalf("loopback POST /api/vps = %d: %s", rec.Code, rec.Body.String())
 	}
 
+	// 3b. Jump host fields are saved; a jump to the VPS itself is refused.
+	req = httptest.NewRequest(http.MethodPost, "/api/vps", bytes.NewBufferString(`{"name":"hidden","host":"100.64.0.9","key_file":"/k","jump_host":"203.0.113.5","jump_user":"hop","jump_port":2200}`))
+	req.Header.Set("Origin", "http://127.0.0.1:18080")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if p, ok := store.Get("hidden"); rec.Code != http.StatusOK || !ok || p.JumpHost != "203.0.113.5" || p.JumpUser != "hop" || p.JumpPort != 2200 {
+		t.Fatalf("POST jump profile = %d %s, stored %+v", rec.Code, rec.Body.String(), p)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/vps", bytes.NewBufferString(`{"name":"loop","host":"203.0.113.5","key_file":"/k","jump_host":"203.0.113.5"}`))
+	req.Header.Set("Origin", "http://127.0.0.1:18080")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if _, ok := store.Get("loop"); rec.Code == http.StatusOK || ok {
+		t.Fatalf("a jump loop was saved: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = store.Remove("hidden")
+
 	// 4. GET /api/status reports daemon_online=false cleanly.
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))

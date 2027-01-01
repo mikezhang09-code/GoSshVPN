@@ -107,7 +107,8 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	// cannot leak.
 	tun.CleanupAll(cfg.Tun.Interface, cfg.Profile)
 	// 3. Install routing, then re-arm with the final parameters.
-	if err := dev.Setup(cfg.Tun.Address, cfg.Tun.MTU, cfg.SSH.Host, router.CIDRs(), mgmt); err != nil {
+	hop, _ := cfg.SSH.FirstHop() // the jump host when there is one
+	if err := dev.Setup(cfg.Tun.Address, cfg.Tun.MTU, hop, router.CIDRs(), mgmt); err != nil {
 		// Fail closed: close the device (kernel deletes tun0 and its
 		// default route) and leave the nft table armed.
 		dev.Close()
@@ -137,7 +138,7 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 	// and nudge the pool to retry immediately instead of waiting
 	// out its backoff.
 	m.watchCtx, m.watchCancel = context.WithCancel(context.Background())
-	go tun.WatchNetworkChanges(m.watchCtx, 2*time.Second, m.cfg.SSH.Host, true, func(gw net.IP, dev string, localFault bool) {
+	go tun.WatchNetworkChanges(m.watchCtx, 2*time.Second, hop, true, func(gw net.IP, dev string, localFault bool) {
 		logger.Info("network change detected", "gateway", gw.String(), "dev", dev)
 		// Tell the pool whether the local path is at fault
 		// (D4-c): a tunnel death while the link is down is
@@ -148,7 +149,7 @@ func Start(cfg *config.Config, p *pool.Pool, ds *dns.Server, router *split.Route
 		// again once a rebuild restores the route.
 		p.SetLocalFault(localFault)
 		mgmt := killswitch.ManagementPeers()
-		if err := m.dev.RebuildExceptions(gw, dev, m.cfg.SSH.Host, m.router.CIDRs(), mgmt); err != nil {
+		if err := m.dev.RebuildExceptions(gw, dev, hop, m.router.CIDRs(), mgmt); err != nil {
 			// Throttled (D4-b): the flap trap retries this
 			// every 2s while the link is down, and a
 			// gateway-less rebuild fails the same way each
@@ -247,10 +248,13 @@ func (m *Mode) ReloadSplit() error {
 // and re-arm goes through it so the allow list cannot drift between
 // them.
 func ksParams(cfg *config.Config, dev string, direct []string) killswitch.Params {
+	// The kill switch lets through the endpoint this machine connects
+	// to: the jump host when there is one, not the VPS behind it.
+	hop, hopPort := cfg.SSH.FirstHop()
 	return killswitch.Params{
 		Interface:   dev,
-		SSHHost:     cfg.SSH.Host,
-		SSHPort:     cfg.SSH.Port,
+		SSHHost:     hop,
+		SSHPort:     hopPort,
 		Direct:      direct,
 		Kill:        cfg.Tun.KillSwitch,
 		BlockIPv6:   cfg.Tun.BlockIPv6Enabled(),

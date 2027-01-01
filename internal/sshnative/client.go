@@ -59,7 +59,30 @@ type Config struct {
 	// Rekey after this many bytes in either direction or this long.
 	RekeyBytes    uint64
 	RekeyInterval time.Duration
+	// Jump, when set, is an SSH jump host (OpenSSH's ProxyJump). Dial
+	// connects and logs in to it first (its own key, user and
+	// host-key check), has it open a direct-tcpip channel to
+	// Host:Port, and runs this connection over that channel. This
+	// connection's host key is still checked under Host:Port, and
+	// closing it closes the jump connection. One hop only: Jump.Jump
+	// is ignored.
+	Jump *Config
 }
+
+// JumpError is a failure on the way through the jump host: reaching it,
+// logging in to it, or its refusal to open the channel to the target.
+// It wraps the cause, so errors.As and errors.Is still see AuthError,
+// OpenError and the host-key errors.
+type JumpError struct {
+	Addr string // the jump host, host:port
+	Err  error
+}
+
+func (e *JumpError) Error() string { return "jump host " + e.Addr + ": " + e.Err.Error() }
+func (e *JumpError) Unwrap() error { return e.Err }
+
+// errJumpLost ends a connection whose jump host connection ended.
+var errJumpLost = errors.New("sshnative: the jump host connection ended")
 
 func (c *Config) setDefaults() {
 	if c.Port == 0 {
@@ -128,6 +151,7 @@ type Client struct {
 	cfg  Config
 	t    *transport
 	conn net.Conn
+	jump *Client // the jump host connection conn runs over, or nil
 
 	clientVersion, serverVersion string
 	hostAlgos                    []string
@@ -160,16 +184,33 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
 	defer cancel()
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
-	if err != nil {
-		return nil, err
-	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
+	target := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	var conn net.Conn
+	var jump *Client
+	var err error
+	if cfg.Jump != nil {
+		hop := *cfg.Jump
+		hop.Jump = nil
+		hop.setDefaults()
+		hopAddr := net.JoinHostPort(hop.Host, strconv.Itoa(hop.Port))
+		if jump, err = Dial(ctx, hop); err != nil {
+			return nil, &JumpError{Addr: hopAddr, Err: err}
+		}
+		if conn, err = jump.DialTCP(ctx, target); err != nil {
+			jump.Close()
+			return nil, &JumpError{Addr: hopAddr, Err: fmt.Errorf("open a channel to %s: %w", target, err)}
+		}
+	} else {
+		var d net.Dialer
+		if conn, err = d.DialContext(ctx, "tcp", target); err != nil {
+			return nil, err
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
 	}
 	c := &Client{
-		cfg: cfg, conn: conn, t: newTransport(conn),
+		cfg: cfg, conn: conn, t: newTransport(conn), jump: jump,
 		clientVersion: Version,
 		chans:         map[uint32]*channel{},
 		done:          make(chan struct{}),
@@ -183,9 +224,23 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	if err != nil {
 		conn.Close()
+		if jump != nil {
+			jump.Close()
+		}
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
+	if jump != nil {
+		// The two connections live and die together.
+		go func() {
+			select {
+			case <-jump.Done():
+				c.shutdown(errJumpLost)
+			case <-c.done:
+				jump.Close()
+			}
+		}()
+	}
 	go c.readLoop()
 	if cfg.KeepAliveInterval > 0 {
 		go c.keepAliveLoop()

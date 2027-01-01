@@ -217,7 +217,17 @@ func (v vpnView) sessionProfile() string {
 
 func writeVPSTable(out io.Writer, list []profiles.Profile, active string, vpn vpnView) {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tENDPOINT\tMODE\tRTT\tVPN\tDEFAULT")
+	// A JUMP column only when some VPS has a jump host, so the table
+	// is unchanged for everyone else.
+	anyJump := false
+	for _, p := range list {
+		anyJump = anyJump || p.JumpHost != ""
+	}
+	if anyJump {
+		fmt.Fprintln(w, "NAME\tENDPOINT\tJUMP\tMODE\tRTT\tVPN\tDEFAULT")
+	} else {
+		fmt.Fprintln(w, "NAME\tENDPOINT\tMODE\tRTT\tVPN\tDEFAULT")
+	}
 	live := vpn.sessionProfile()
 	for _, p := range list {
 		rtt := "-"
@@ -232,8 +242,18 @@ func writeVPSTable(out io.Writer, list []profiles.Profile, active string, vpn vp
 		if p.Name == active {
 			mark = "*"
 		}
+		endpoint := fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port)
+		if anyJump {
+			jump := "-"
+			if j, ok := p.ToConfig("").SSH.Jump(); ok {
+				jump = fmt.Sprintf("%s@%s:%d", j.User, j.Host, j.Port)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				p.Name, endpoint, jump, strings.ToUpper(p.ModeLabel()), rtt, state, mark)
+			continue
+		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			p.Name, fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port), strings.ToUpper(p.ModeLabel()), rtt, state, mark)
+			p.Name, endpoint, strings.ToUpper(p.ModeLabel()), rtt, state, mark)
 	}
 	_ = w.Flush()
 	fmt.Fprintln(out)
@@ -433,6 +453,11 @@ func cmdVPSAdd(args []string) {
 	sshOnly := fs.Bool("ssh-only", false, "SSH terminal and file transfer only: never connect this VPS as a VPN")
 	splitFile := fs.String("split-file", "", "optional split-tunnel direct CIDR file")
 	notes := fs.String("notes", "", "optional description")
+	jumpHost := fs.String("jump-host", "", "reach the VPS through this SSH jump host (ProxyJump); the VPS only has to be reachable from it")
+	jumpPort := fs.Int("jump-port", 0, "jump host SSH port (default 22)")
+	jumpUser := fs.String("jump-user", "", "jump host SSH user (default: --user)")
+	jumpKey := fs.String("jump-key", "", "jump host private key (default: --key)")
+	jumpProfile := fs.String("jump-profile", "", "use this saved VPS as the jump host (its host, port, user and key)")
 
 	// Support `sshvpn vps add <name> --host ...` positional name before flags.
 	var name string
@@ -445,8 +470,25 @@ func cmdVPSAdd(args []string) {
 		name = fs.Arg(0)
 	}
 	if name == "" || *host == "" {
-		fmt.Fprintln(os.Stderr, "Usage: sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key /path | --gen-key] [--mode proxy|tun] [--ssh-only]")
+		fmt.Fprintln(os.Stderr, "Usage: sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key /path | --gen-key] [--mode proxy|tun] [--ssh-only]\n         [--jump-host <ip> [--jump-port 22] [--jump-user <user>] [--jump-key /path] | --jump-profile <name>]")
 		os.Exit(2)
+	}
+	client := control.NewClient(*sockPath)
+	if *jumpProfile != "" {
+		if *jumpHost != "" {
+			fmt.Fprintln(os.Stderr, "use --jump-profile or --jump-host, not both")
+			os.Exit(2)
+		}
+		jp, err := findProfile(client, *profPath, *jumpProfile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "--jump-profile: %v\n", err)
+			os.Exit(1)
+		}
+		if jp.JumpHost != "" {
+			fmt.Fprintf(os.Stderr, "--jump-profile: %s has a jump host itself; only one hop is supported\n", jp.Name)
+			os.Exit(1)
+		}
+		*jumpHost, *jumpPort, *jumpUser, *jumpKey = jp.Host, jp.Port, jp.User, jp.KeyFile
 	}
 
 	var pubKey string
@@ -473,8 +515,10 @@ func cmdVPSAdd(args []string) {
 		Notes:      *notes,
 		SSHOnly:    *sshOnly,
 	}
+	if *jumpHost != "" {
+		p.JumpHost, p.JumpPort, p.JumpUser, p.JumpKeyFile = *jumpHost, *jumpPort, *jumpUser, *jumpKey
+	}
 
-	client := control.NewClient(*sockPath)
 	var err error
 	if client.Ping() {
 		err = client.UpsertVPS(p)
@@ -490,6 +534,9 @@ func cmdVPSAdd(args []string) {
 		os.Exit(1)
 	}
 	fmt.Printf("Saved VPS %q (%s@%s:%d, key=%s, mode=%s)\n", p.Name, p.User, p.Host, p.Port, p.KeyFile, p.ModeLabel())
+	if j, ok := p.ToConfig("").SSH.Jump(); ok {
+		fmt.Printf("  through jump host %s@%s:%d (key=%s)\n", j.User, j.Host, j.Port, j.KeyFile)
+	}
 	if pubKey != "" {
 		fmt.Println("\nAuthorize this public key on your VPS (~/.ssh/authorized_keys):")
 		fmt.Println(pubKey)
@@ -685,4 +732,29 @@ func cmdLogs(args []string) {
 	for _, line := range lines {
 		fmt.Println(line)
 	}
+}
+
+// findProfile reads one saved profile, through the daemon when it runs.
+func findProfile(client *control.Client, profPath, name string) (profiles.Profile, error) {
+	if client.Ping() {
+		list, _, err := client.ListVPS()
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+		for _, p := range list {
+			if p.Name == name {
+				return p.Defaults(), nil
+			}
+		}
+		return profiles.Profile{}, fmt.Errorf("no VPS named %q", name)
+	}
+	store, err := profiles.Open(profPath)
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+	p, ok := store.Get(name)
+	if !ok {
+		return profiles.Profile{}, fmt.Errorf("no VPS named %q", name)
+	}
+	return p, nil
 }

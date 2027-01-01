@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"sshvpn/internal/profiles"
+	"sshvpn/internal/sshjump"
 )
 
 func SFTP(p profiles.Profile) []string {
@@ -26,6 +27,7 @@ func SFTP(p profiles.Profile) []string {
 		"-o", "StrictHostKeyChecking=" + cfg.SSH.StrictHostKeyCheckingMode(),
 		"-o", "IdentitiesOnly=yes"}
 	args = append(args, keyArg(p)...)
+	args = append(args, sshjump.OpenSSHArgs(cfg.SSH)...)
 	args = append(args, "-s", fmt.Sprintf("%s@%s", p.User, p.Host), "sftp")
 	return args
 }
@@ -47,6 +49,8 @@ func Interactive(p profiles.Profile, remote []string) (args []string, preview st
 	if p.KeyFile != "" {
 		args = append(args, "-i", p.KeyFile)
 	}
+	jumpArgs := sshjump.OpenSSHArgs(cfg.SSH)
+	args = append(args, jumpArgs...)
 	if len(remote) == 0 {
 		args = append(args, "-t")
 	}
@@ -58,6 +62,9 @@ func Interactive(p profiles.Profile, remote []string) (args []string, preview st
 	}
 	if p.KeyFile != "" {
 		previewParts = append(previewParts, "-i", shellQuote(p.KeyFile))
+	}
+	if len(jumpArgs) == 2 {
+		previewParts = append(previewParts, "-o", shellQuote(jumpArgs[1]))
 	}
 	previewParts = append(previewParts, dest)
 	for _, w := range remote {

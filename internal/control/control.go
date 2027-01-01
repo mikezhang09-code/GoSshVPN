@@ -459,7 +459,8 @@ func (m *Manager) startSession(prof profiles.Profile, cfg *config.Config) (*acti
 	} else {
 		watchCtx, watchCancel := context.WithCancel(context.Background())
 		sess.watchCancel = watchCancel
-		go tun.WatchNetworkChanges(watchCtx, 2*time.Second, cfg.SSH.Host, false, func(gw net.IP, dev string, _ bool) {
+		hop, _ := cfg.SSH.FirstHop()
+		go tun.WatchNetworkChanges(watchCtx, 2*time.Second, hop, false, func(gw net.IP, dev string, _ bool) {
 			m.log.Info("network change detected (proxy mode)", "gateway", gw.String(), "dev", dev)
 			p.Nudge()
 		})

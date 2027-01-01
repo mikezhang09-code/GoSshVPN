@@ -84,3 +84,78 @@ func TestWizardParsers(t *testing.T) {
 		t.Fatalf("parseYesNo(No) = %v, %v", v, err)
 	}
 }
+
+// The wizard keeps, sets and clears a jump host; a changed jump host
+// counts as a changed endpoint.
+func TestBuildProfileJump(t *testing.T) {
+	orig := profiles.Profile{Name: "n", Host: "100.64.0.9", Port: 22, User: "root", KeyFile: "/k",
+		JumpHost: "203.0.113.5", JumpUser: "hop", LastRTTMs: 9}
+	ans := answersFor(&orig)
+	if ans.JumpHost != "203.0.113.5" || ans.JumpUser != "hop" {
+		t.Fatalf("answersFor = %+v", ans)
+	}
+	if p := buildProfile(&orig, ans); p.JumpHost != "203.0.113.5" || p.JumpUser != "hop" || p.LastRTTMs != 9 {
+		t.Fatalf("unchanged: %+v", p)
+	}
+	ans.JumpHost = "198.51.100.1"
+	if p := buildProfile(&orig, ans); p.JumpHost != "198.51.100.1" || p.LastRTTMs != 0 {
+		t.Fatalf("changed jump host: %+v", p)
+	}
+	ans.JumpHost = ""
+	if p := buildProfile(&orig, ans); p.JumpHost != "" || p.JumpUser != "" {
+		t.Fatalf("cleared jump host: %+v", p)
+	}
+}
+
+// scripted answers the wizard's questions in order; "" takes the default.
+func scripted(t *testing.T, replies ...string) (func(string, string) (string, bool), func(string, string, func(string) error) (string, bool)) {
+	i := 0
+	ask := func(label, def string) (string, bool) {
+		if i >= len(replies) {
+			t.Fatalf("unexpected question %q", label)
+		}
+		r := replies[i]
+		i++
+		if r == "" {
+			return def, true
+		}
+		return r, true
+	}
+	askValid := func(label, def string, parse func(string) error) (string, bool) {
+		v, ok := ask(label, def)
+		if err := parse(v); err != nil {
+			t.Fatalf("%q rejected %q: %v", label, v, err)
+		}
+		return v, ok
+	}
+	return ask, askValid
+}
+
+func TestAskJump(t *testing.T) {
+	a := &App{vpsList: []profiles.Profile{{Name: "hop", Host: "198.51.100.7", Port: 2200, User: "ops", KeyFile: "/hk"}}}
+	base := wizardAnswers{Name: "n", Host: "10.0.0.5", User: "root", KeyFile: "/k"}
+
+	// Enter at the first question keeps "none".
+	ans := base
+	ask, askValid := scripted(t, "")
+	if !a.askJump(ask, askValid, &ans) || ans.JumpHost != "" {
+		t.Fatalf("default: %+v", ans)
+	}
+	// A new host with the default port, user and key stores only the host.
+	ans = base
+	ask, askValid = scripted(t, "203.0.113.5", "", "", "")
+	if !a.askJump(ask, askValid, &ans) || ans.JumpHost != "203.0.113.5" || ans.JumpPort != 0 || ans.JumpUser != "" || ans.JumpKeyFile != "" {
+		t.Fatalf("defaults: %+v", ans)
+	}
+	// A saved VPS name copies its endpoint and key, without more questions.
+	ans = base
+	ask, askValid = scripted(t, "hop")
+	if !a.askJump(ask, askValid, &ans) || ans.JumpHost != "198.51.100.7" || ans.JumpPort != 2200 || ans.JumpUser != "ops" || ans.JumpKeyFile != "/hk" {
+		t.Fatalf("saved VPS: %+v", ans)
+	}
+	// "none" removes a jump host.
+	ask, askValid = scripted(t, "none")
+	if !a.askJump(ask, askValid, &ans) || ans.JumpHost != "" || ans.JumpUser != "" {
+		t.Fatalf("none: %+v", ans)
+	}
+}

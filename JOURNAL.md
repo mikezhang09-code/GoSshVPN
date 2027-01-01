@@ -5,6 +5,104 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2027-01-01 — Jump hosts (0.23.0-jump-host)
+
+A profile can now reach its VPS through another SSH host, like
+OpenSSH's `ProxyJump`: for a VPS on a private or tailnet address, or
+behind a bastion. It is purely client side: the jump host only opens a
+direct-tcpip channel, login and host-key check stay end to end with the
+VPS, and nothing runs on either machine. Started from a proposal the
+user pasted; what changed from it is noted below.
+
+- **Fields:** `jump_host`, `jump_port`, `jump_user`, `jump_key_file` on
+  the profile and on `config.SSHConfig` (omitempty, so profiles without
+  a jump host are written byte for byte as before). Defaults are filled
+  in where a connection is made (`SSHConfig.Jump()`: port 22, the VPS's
+  user and key), not stored. `ValidateJump` refuses a port out of range,
+  a host or user that starts with `-` or holds spaces or `@`, and a jump
+  host equal to the VPS itself; `Upsert` and `Load` run it.
+- **OpenSSH engine** (`internal/sshjump`): one builder used by the
+  pool, `sshargs` (SFTP, `sshvpn ssh`, the TUI terminal) and `vps test`.
+  It adds `-o ProxyCommand=<ssh -F /dev/null -T -a -x BatchMode,
+  the profile's StrictHostKeyChecking, IdentitiesOnly, ControlPath=none,
+  keepalives, -i jump key -W [%h]:%p -- jump host>`. Not `-J` as the
+  proposal suggested: OpenSSH starts a `-J` hop with none of the outer
+  `-o` options, so that hop would use the default host-key policy, try
+  any key or agent and could prompt. Quoting: POSIX single quotes for
+  `/bin/sh -c`; Windows `CommandLineToArgvW` rules with the executable
+  never quoted first on the line (cmd.exe /c strips a leading quote
+  pair), falling back to plain `ssh` if its path has a space. `%` is
+  doubled except in `-W`'s own tokens.
+- **Native engine:** `sshnative.Config.Jump`. `Dial` logs in to the
+  jump host (its own key, its own `known_hosts` check), opens a
+  direct-tcpip channel to the VPS and runs the whole SSH handshake over
+  that channel; the VPS's host key is checked under its own host:port.
+  The two connections live and die together. Each tunnel has its own
+  jump connection, so a failing one does not take the others down.
+  Errors on the first hop come back as `JumpError` (wrapping AuthError,
+  OpenError, host-key errors), so `vps test`, the pool and file transfer
+  say which hop failed ("Through the jump host ...: login failed").
+  The proposal also said the openssh engine's SFTP is broken on
+  Windows; it is not (the live Windows test runs put/get and folder
+  trees on both engines), but native jump support was needed anyway,
+  since native is the Windows default.
+- **`vps test`** now tests the way the tunnels connect: the profile's
+  engine, its host-key policy (it used to force `accept-new`) and its
+  jump host. With a jump host the TCP check and RTT are for the jump
+  host, since the VPS may only be reachable from there. Exit status 255
+  is ssh's own failure; any other status means the login worked (an
+  SFTP-only account fails `echo OK` but logs in), so a login whose
+  command exits non-zero is no longer reported as "ssh auth failed".
+- **TUN:** the exception route, the kill switch's SSH allowance and the
+  network-change watcher use the first hop (`SSHConfig.FirstHop()`):
+  the jump host when there is one. With the kill switch it must be an
+  IP, as the VPS host already had to be.
+- **Front ends:** `vps add --jump-host/--jump-port/--jump-user/--jump-key`
+  and `--jump-profile <saved VPS>`; `vps list` shows a JUMP column only
+  when some profile has a jump host; the TUI wizard asks after the key
+  (a saved VPS name copies it, `none` removes it); the web GUI has a
+  **Jump host** section in the VPS form (with a "copy from saved VPS"
+  picker) and shows "via ..." in the table and the import preview.
+- **Export/import:** pins for both hops are exported; a separate jump
+  key travels in the encrypted file and is imported as
+  `~/.ssh/sshvpn_<name>-jump` (same no-overwrite rule as the main key);
+  a jump key equal to the profile's key is stored once and follows
+  `key_file`. The `--list` table and export summary mention jump keys.
+- **Tests:** config defaults/validation/omitempty; profile store round
+  trip, clearing and loop refusal; ProxyCommand quoting (the POSIX form
+  run through `/bin/sh`); pool and `sshargs` argv with and without a
+  jump host; native client through a real jump `sshd` (both hosts
+  pinned, 4 MB echo, the jump connection dying ends the client, which
+  hop failed); native SFTP round trip through a jump; `vps test` through
+  a jump for both engines (an `ssh` wrapper points OpenSSH at a temp
+  `known_hosts`, and the test checks both hops got pinned); bundle round
+  trip with a jump key and pins; wizard and GUI API; kill switch allows
+  the jump host.
+- **Live-verified on a1-ubuntu-oracle (arm64), 2027-01-01**, with a
+  throwaway `sshd` on oracle-japan listening on 127.0.0.1:2222 only
+  (reachable from nowhere but oracle-japan itself) and oracle-japan's
+  public sshd as the jump host, separate keys for the two hops:
+  `vps add --jump-*`, `vps list`, `vps test` (openssh 685 ms, native
+  493 ms), `sshvpn ssh` (`SSH_CONNECTION` shows 127.0.0.1 → :2222),
+  `put`/`get` of a tree with a space and a non-ASCII name on both
+  engines; an isolated daemon (own socket and ports) connected on both
+  engines: SOCKS5, HTTP and DNS exit at oracle-japan, 25 MB at
+  6.6–6.8 MB/s; killing the target sessions brought both native tunnels
+  back in 2 s with exactly one jump connection per tunnel on the jump
+  host. TUN mode with the kill switch in the `vpntest` netns on both
+  engines: default via tun0, an exception route for the jump host only,
+  the kill switch allowing the jump host, exit IP oracle-japan, 7.3 MB/s
+  (openssh), routes and nft table gone after stop. Export → import into
+  a fresh home → `vps test` OK with both keys and both pins. GUI: the
+  VPS list shows the jump fields, remote listing and a folder download
+  through the jump. Windows: the live CI test now adds a jump profile
+  (the CI host reached through itself at 127.0.0.1:22, which the CI
+  user may now forward to) and runs `vps test`, connect, SOCKS5 and
+  put/get on both engines plus a GUI remote listing.
+- Not done: chains of jump hosts (one hop only), and a jump host given
+  as a hostname in TUN mode with the kill switch (same rule as the VPS
+  host).
+
 ## 2027-01-01 — Windows GUI polish, profiles shared between processes (0.22.0-windows-gui)
 
 - **The GUI knows the platform.** `/api/status` now reports `platform`

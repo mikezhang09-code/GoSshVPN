@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"sshvpn/internal/config"
+	"sshvpn/internal/sshjump"
+	"sshvpn/internal/sshnative"
 )
 
 // Profile describes one saved VPS endpoint and its preferred VPN settings.
@@ -48,6 +50,16 @@ type Profile struct {
 	// "openssh" (the ssh binary) or "native" (built-in client). It
 	// overrides Base's ssh.engine when set.
 	Engine string `json:"engine,omitempty"`
+	// JumpHost, when set, reaches Host through this SSH jump host
+	// (ProxyJump): Host only has to be reachable from the jump host,
+	// for example a private or tailnet address. JumpPort (22),
+	// JumpUser (User) and JumpKeyFile (KeyFile) default as shown; the
+	// defaults are filled in where the connection is made, not here,
+	// so a later change to User or KeyFile carries over.
+	JumpHost    string `json:"jump_host,omitempty"`
+	JumpPort    int    `json:"jump_port,omitempty"`
+	JumpUser    string `json:"jump_user,omitempty"`
+	JumpKeyFile string `json:"jump_key_file,omitempty"`
 	// Base is the full runtime config this profile was imported from
 	// (a legacy config.json via ImportLegacyConfig). ToConfig starts
 	// from a clone of Base so non-default tunables — DNS upstreams,
@@ -152,6 +164,10 @@ func (p Profile) ToConfig(modeOverride string) *config.Config {
 	if p.Engine != "" {
 		cfg.SSH.Engine = p.Engine
 	}
+	cfg.SSH.JumpHost = p.JumpHost
+	cfg.SSH.JumpPort = p.JumpPort
+	cfg.SSH.JumpUser = p.JumpUser
+	cfg.SSH.JumpKeyFile = p.JumpKeyFile
 	cfg.Tun.Enabled = mode == "tun"
 	cfg.Tun.KillSwitch = p.KillSwitch || mode == "tun"
 	cfg.Split.Direct = append([]string(nil), p.SplitCIDRs...)
@@ -308,17 +324,21 @@ func (s *Store) ImportLegacyConfig(cfgPath string) error {
 		mode = "tun"
 	}
 	s.data.Profiles = append(s.data.Profiles, Profile{
-		Name:       name,
-		Host:       cfg.SSH.Host,
-		Port:       cfg.SSH.Port,
-		User:       cfg.SSH.User,
-		KeyFile:    cfg.SSH.KeyFile,
-		PoolSize:   cfg.SSH.PoolSize,
-		Mode:       mode,
-		KillSwitch: cfg.Tun.KillSwitch,
-		UDPRelay:   cfg.UDP.Relay,
-		SplitFile:  cfg.Split.DirectFile,
-		SplitCIDRs: cfg.Split.Direct,
+		Name:        name,
+		Host:        cfg.SSH.Host,
+		Port:        cfg.SSH.Port,
+		User:        cfg.SSH.User,
+		KeyFile:     cfg.SSH.KeyFile,
+		PoolSize:    cfg.SSH.PoolSize,
+		Mode:        mode,
+		KillSwitch:  cfg.Tun.KillSwitch,
+		UDPRelay:    cfg.UDP.Relay,
+		SplitFile:   cfg.Split.DirectFile,
+		SplitCIDRs:  cfg.Split.Direct,
+		JumpHost:    cfg.SSH.JumpHost,
+		JumpPort:    cfg.SSH.JumpPort,
+		JumpUser:    cfg.SSH.JumpUser,
+		JumpKeyFile: cfg.SSH.JumpKeyFile,
 		// Keep the whole loaded config as Base so ToConfig preserves
 		// its tunables (upstreams, listeners, probe, keepalives...).
 		Base: cfg,
@@ -403,7 +423,17 @@ func (s *Store) Upsert(p Profile) error {
 	if p.Engine == config.DefaultEngine() {
 		p.Engine = ""
 	}
+	p.JumpHost = strings.TrimSpace(p.JumpHost)
+	p.JumpUser = strings.TrimSpace(p.JumpUser)
+	p.JumpKeyFile = strings.TrimSpace(p.JumpKeyFile)
+	if p.JumpHost == "" {
+		// No jump host: the other jump fields mean nothing.
+		p.JumpPort, p.JumpUser, p.JumpKeyFile = 0, "", ""
+	}
 	p = p.Defaults()
+	if err := p.ToConfig("").SSH.ValidateJump(); err != nil {
+		return err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -574,17 +604,28 @@ type TestResult struct {
 }
 
 // TestConnectivity checks TCP reachability and batch SSH authentication
-// against a VPS profile, returning measured latency.
+// against a VPS profile, returning measured latency. It connects the way
+// the profile's tunnels do: with its SSH engine and host-key policy, and
+// through its jump host when it has one. With a jump host, TCPRTTMs and
+// Reachable describe the jump host (the first hop from this machine):
+// the VPS itself may only be reachable from there.
 func TestConnectivity(ctx context.Context, p Profile) TestResult {
 	p = p.Defaults()
 	res := TestResult{Name: p.Name}
+	cfg := p.ToConfig("")
+	hopHost, hopPort := cfg.SSH.FirstHop()
+	_, viaJump := cfg.SSH.Jump()
 
-	addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
+	addr := net.JoinHostPort(hopHost, strconv.Itoa(hopPort))
 	t0 := time.Now()
 	d := net.Dialer{Timeout: 5 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		res.Error = fmt.Sprintf("tcp dial %s: %v", addr, err)
+		if viaJump {
+			res.Error = fmt.Sprintf("tcp dial jump host %s: %v", addr, err)
+		} else {
+			res.Error = fmt.Sprintf("tcp dial %s: %v", addr, err)
+		}
 		return res
 	}
 	res.TCPRTTMs = time.Since(t0).Milliseconds()
@@ -595,29 +636,87 @@ func TestConnectivity(ctx context.Context, p Profile) TestResult {
 	res.Reachable = true
 
 	t1 := time.Now()
-	sshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	timeout := 10 * time.Second
+	if viaJump {
+		timeout = 20 * time.Second
+	}
+	sshCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(sshCtx, "ssh",
-		"-F", os.DevNull,
-		"-o", "BatchMode=yes",
-		"-o", "StrictHostKeyChecking=accept-new",
-		"-o", "IdentitiesOnly=yes",
-		"-o", "ConnectTimeout=8",
-		"-i", p.KeyFile,
-		"-p", strconv.Itoa(p.Port),
-		fmt.Sprintf("%s@%s", p.User, p.Host),
-		"echo OK",
-	)
-	out, err := cmd.CombinedOutput()
+	if cfg.SSH.EngineOrDefault() == config.EngineNative {
+		err = testNative(sshCtx, cfg.SSH)
+	} else {
+		err = testOpenSSH(sshCtx, cfg.SSH)
+	}
 	res.TotalRTTMs = time.Since(t1).Milliseconds()
 	if err != nil {
-		res.Error = fmt.Sprintf("ssh auth failed: %s", strings.TrimSpace(string(out)))
+		res.Error = err.Error()
 		return res
 	}
-	if strings.Contains(string(out), "OK") {
-		res.SSHAuthOK = true
-	} else {
-		res.Error = fmt.Sprintf("unexpected ssh output: %s", strings.TrimSpace(string(out)))
-	}
+	res.SSHAuthOK = true
 	return res
+}
+
+// testOpenSSH logs in with ssh and runs "echo OK". Exit status 255 is
+// ssh's own failure (connect, host key, login); any other status means
+// the login worked and only the command did not, as on an SFTP-only
+// account, so it counts as success.
+func testOpenSSH(ctx context.Context, s config.SSHConfig) error {
+	args := []string{
+		"-F", os.DevNull, "-T", "-a", "-x",
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=" + s.StrictHostKeyCheckingMode(),
+		"-o", "IdentitiesOnly=yes",
+		"-o", "ConnectTimeout=8",
+		"-i", s.KeyFile,
+		"-p", strconv.Itoa(s.Port),
+	}
+	args = append(args, sshjump.OpenSSHArgs(s)...)
+	args = append(args, fmt.Sprintf("%s@%s", s.User, s.Host), "echo OK")
+	out, err := exec.CommandContext(ctx, "ssh", args...).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() != 255 {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("ssh timed out: %s", sshMessage(out, ctx.Err()))
+	}
+	return fmt.Errorf("ssh failed: %s", sshMessage(out, err))
+}
+
+// testNative logs in with the built-in client.
+func testNative(ctx context.Context, s config.SSHConfig) error {
+	signer, err := sshjump.LoadSigner(s.KeyFile)
+	if err != nil {
+		return err
+	}
+	nc := sshnative.Config{
+		Host: s.Host, Port: s.Port, User: s.User, Signer: signer,
+		HostKeyPolicy:  s.StrictHostKeyCheckingMode(),
+		ConnectTimeout: 15 * time.Second,
+	}
+	if err := sshjump.Native(s, &nc); err != nil {
+		return err
+	}
+	c, err := sshnative.Dial(ctx, nc)
+	if err != nil {
+		return fmt.Errorf("ssh failed: %w", err)
+	}
+	return c.Close()
+}
+
+// sshMessage is ssh's error output on one line, or err without any.
+func sshMessage(out []byte, err error) string {
+	var lines []string
+	for _, l := range strings.Split(string(out), "\n") {
+		if l = strings.TrimSpace(l); l != "" && l != "OK" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		return err.Error()
+	}
+	return strings.Join(lines, "; ")
 }

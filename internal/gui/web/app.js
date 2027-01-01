@@ -215,8 +215,20 @@
       : "SSH and files only: never connected as a VPN. SSH terminal (sshvpn ssh) and Files still work.";
   };
   $("use-vpn-input").addEventListener("change", syncUseVPN);
+  // "Use a saved VPS as the jump host" fills the jump fields from it.
+  $("jump-profile-input").addEventListener("change", () => {
+    const jp = state.vps.find((p) => p.name === $("jump-profile-input").value);
+    if (!jp) return;
+    $("jump-host-input").value = jp.host;
+    $("jump-port-input").value = jp.port || 22;
+    $("jump-user-input").value = jp.user || "";
+    $("jump-key-input").value = jp.key_file || "";
+  });
   const openModal = () => {
     $("vps-form").reset();
+    $("jump-box").open = false;
+    $("jump-profile-input").innerHTML = '<option value="">(none: enter it below)</option>' +
+      state.vps.filter((p) => !p.jump_host).map((p) => `<option value="${esc(p.name)}">${esc(p.name)} · ${esc(p.user)}@${esc(p.host)}</option>`).join("");
     syncUseVPN();
     $("pubkey-box").classList.add("hidden");
     $("modal-backdrop").classList.remove("hidden");
@@ -269,6 +281,13 @@
       kill_switch: String(fd.get("mode")) === "tun",
       ssh_only: !$("use-vpn-input").checked,
     };
+    const jumpHost = String(fd.get("jump_host") || "").trim();
+    if (jumpHost) {
+      payload.jump_host = jumpHost;
+      payload.jump_port = Number(fd.get("jump_port") || 0);
+      payload.jump_user = String(fd.get("jump_user") || "").trim();
+      payload.jump_key_file = String(fd.get("jump_key_file") || "").trim();
+    }
     if (payload.ssh_only) {
       // Disabled fields are left out of FormData; keep the defaults.
       payload.mode = "proxy";
@@ -371,7 +390,7 @@
         const tags = [p.key ? "key" : "no key", p.host_key ? "host key" : "no host key"];
         if (p.exists) tags.push("exists here");
         return `<label><input type="checkbox" name="import-name" value="${esc(p.name)}" ${p.exists ? "" : "checked"}>
-          <strong>${esc(p.name)}</strong> <code>${esc(p.endpoint)}</code><span class="muted">${esc(tags.join(" · "))}</span></label>`;
+          <strong>${esc(p.name)}</strong> <code>${esc(p.endpoint)}</code>${p.jump ? ` <span class="muted">via ${esc(p.jump)}</span>` : ""}<span class="muted">${esc(tags.join(" · "))}</span></label>`;
       }).join("");
       importStep(true);
     } catch (e) {
@@ -518,7 +537,8 @@
       return `
         <tr>
           <td><strong>${esc(p.name)}</strong> ${isActive ? '<span class="badge badge-green">ACTIVE</span>' : ""}</td>
-          <td><code>${esc(p.user)}@${esc(p.host)}:${p.port}</code></td>
+          <td><code>${esc(p.user)}@${esc(p.host)}:${p.port}</code>${p.jump_host
+            ? `<span class="muted jump-via">via ${esc(p.jump_user || p.user)}@${esc(p.jump_host)}:${p.jump_port || 22}</span>` : ""}</td>
           <td>${p.ssh_only
             ? '<span class="badge badge-amber" title="SSH and files only: never connected as a VPN">SSH ONLY</span>'
             : `<span class="badge badge-muted">${esc((p.mode || "proxy").toUpperCase())}</span>`}</td>

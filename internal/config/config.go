@@ -52,6 +52,83 @@ type SSHConfig struct {
 	// needs an unencrypted key and does not read ~/.ssh/config, the
 	// agent or certificates.
 	Engine string `json:"engine,omitempty"`
+	// JumpHost, when set, is an SSH jump host (OpenSSH's ProxyJump):
+	// every SSH connection to Host goes through an SSH connection to
+	// the jump host, which opens a plain TCP channel to Host:Port.
+	// Authentication and the host-key check stay end to end with
+	// Host. JumpPort defaults to 22, JumpUser to User and JumpKeyFile
+	// to KeyFile (see Jump).
+	JumpHost    string `json:"jump_host,omitempty"`
+	JumpPort    int    `json:"jump_port,omitempty"`
+	JumpUser    string `json:"jump_user,omitempty"`
+	JumpKeyFile string `json:"jump_key_file,omitempty"`
+}
+
+// JumpEndpoint is a resolved jump host: defaults filled in.
+type JumpEndpoint struct {
+	Host    string
+	Port    int
+	User    string
+	KeyFile string
+}
+
+// Jump returns the jump host with its defaults filled in, and false
+// when the connection is direct.
+func (s SSHConfig) Jump() (JumpEndpoint, bool) {
+	if s.JumpHost == "" {
+		return JumpEndpoint{}, false
+	}
+	j := JumpEndpoint{Host: s.JumpHost, Port: s.JumpPort, User: s.JumpUser, KeyFile: s.JumpKeyFile}
+	if j.Port <= 0 {
+		j.Port = 22
+	}
+	if j.User == "" {
+		j.User = s.User
+	}
+	if j.KeyFile == "" {
+		j.KeyFile = s.KeyFile
+	}
+	return j, true
+}
+
+// FirstHop is the endpoint this machine itself connects to: the jump
+// host when one is set, otherwise Host:Port. TUN mode's exception
+// routes and kill switch must let exactly this endpoint through.
+func (s SSHConfig) FirstHop() (host string, port int) {
+	if j, ok := s.Jump(); ok {
+		return j.Host, j.Port
+	}
+	port = s.Port
+	if port <= 0 {
+		port = 22
+	}
+	return s.Host, port
+}
+
+// ValidateJump rejects a jump host that is the target itself.
+func (s SSHConfig) ValidateJump() error {
+	j, ok := s.Jump()
+	if !ok {
+		return nil
+	}
+	if j.Port < 1 || j.Port > 65535 {
+		return fmt.Errorf("jump port %d is out of range", j.Port)
+	}
+	// These end up as ssh arguments: nothing that reads as an option
+	// or splits into two words.
+	for _, f := range []struct{ name, v string }{{"jump host", j.Host}, {"jump user", j.User}} {
+		if strings.HasPrefix(f.v, "-") || strings.ContainsAny(f.v, " \t\r\n@") {
+			return fmt.Errorf("%s %q is not valid", f.name, f.v)
+		}
+	}
+	port := s.Port
+	if port <= 0 {
+		port = 22
+	}
+	if strings.EqualFold(j.Host, s.Host) && j.Port == port {
+		return fmt.Errorf("the jump host %s:%d is the VPS itself", j.Host, j.Port)
+	}
+	return nil
 }
 
 // SSH engines (SSHConfig.Engine).
@@ -401,6 +478,9 @@ func Load(path string) (*Config, error) {
 	}
 	if c.SSH.KeyFile == "" {
 		return nil, fmt.Errorf("ssh.key_file is required")
+	}
+	if err := c.SSH.ValidateJump(); err != nil {
+		return nil, fmt.Errorf("ssh.jump_host: %w", err)
 	}
 	return &c, nil
 }

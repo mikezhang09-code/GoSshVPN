@@ -26,6 +26,7 @@ import (
 
 	"sshvpn/internal/config"
 	"sshvpn/internal/log"
+	"sshvpn/internal/sshjump"
 	"sshvpn/internal/sshnative"
 )
 
@@ -455,8 +456,10 @@ func (p *Pool) retryDelay(class FailClass, backoff *time.Duration, localUntil *t
 //     trusts a host key on first sight and pins it afterwards;
 //     "yes" is strict against pre-seeded known_hosts — a host whose
 //     key is not already there fails to start.
+//   - A jump host adds -o ProxyCommand=<hardened ssh -W> (sshjump);
+//     without one the arguments are exactly as before.
 func (p *Pool) sshArgs(t *tunnel) []string {
-	return []string{
+	args := []string{
 		"-F", os.DevNull,
 		"-N",
 		"-D", t.socksAddr,
@@ -472,8 +475,9 @@ func (p *Pool) sshArgs(t *tunnel) []string {
 		"-o", fmt.Sprintf("ServerAliveCountMax=%d", p.cfg.ServerAliveCountMax),
 		"-i", p.cfg.KeyFile,
 		"-p", strconv.Itoa(p.cfg.Port),
-		fmt.Sprintf("%s@%s", p.cfg.User, p.cfg.Host),
 	}
+	args = append(args, sshjump.OpenSSHArgs(p.cfg)...)
+	return append(args, fmt.Sprintf("%s@%s", p.cfg.User, p.cfg.Host))
 }
 
 // launch starts one ssh process and waits until its SOCKS listener accepts

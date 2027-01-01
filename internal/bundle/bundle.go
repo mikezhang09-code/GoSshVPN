@@ -81,7 +81,10 @@ type Payload struct {
 	SSHVPNVersion string              `json:"sshvpn_version"`
 	Profiles      []profiles.Profile  `json:"profiles"`
 	Keys          map[string]Key      `json:"keys,omitempty"`      // by profile name
-	HostKeys      map[string][]string `json:"host_keys,omitempty"` // known_hosts lines by profile name
+	HostKeys      map[string][]string `json:"host_keys,omitempty"` // known_hosts lines by profile name (VPS and jump host)
+	// JumpKeys holds a jump host's own key, by profile name, when it
+	// is not the profile's key.
+	JumpKeys map[string]Key `json:"jump_keys,omitempty"`
 }
 
 // ExportOptions controls Export.
@@ -121,6 +124,7 @@ func ExportPayload(list []profiles.Profile, opts ExportOptions) ([]byte, *Payloa
 		SSHVPNVersion: opts.SSHVPNVersion,
 		Keys:          map[string]Key{},
 		HostKeys:      map[string][]string{},
+		JumpKeys:      map[string]Key{},
 	}
 	for _, p := range list {
 		p.LastRTTMs, p.LastTested = 0, ""
@@ -134,20 +138,32 @@ func ExportPayload(list []profiles.Profile, opts ExportOptions) ([]byte, *Payloa
 				p.Engine = config.DefaultEngine()
 			}
 		}
+		if p.JumpKeyFile == p.KeyFile {
+			// The same key: leave it to the default, so it follows
+			// key_file when import rewrites that.
+			p.JumpKeyFile = ""
+		}
 		pl.Profiles = append(pl.Profiles, p)
 		if opts.IncludeKeys && p.KeyFile != "" {
-			priv, err := os.ReadFile(p.KeyFile)
+			k, err := readKey(p.KeyFile)
 			if err != nil {
 				return nil, nil, fmt.Errorf("%s: read key: %w", p.Name, err)
 			}
-			k := Key{Private: priv, SourcePath: p.KeyFile}
-			if pub, err := os.ReadFile(p.KeyFile + ".pub"); err == nil {
-				k.Public = string(pub)
-			}
 			pl.Keys[p.Name] = k
 		}
+		if opts.IncludeKeys && p.JumpHost != "" && p.JumpKeyFile != "" {
+			k, err := readKey(p.JumpKeyFile)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: read jump host key: %w", p.Name, err)
+			}
+			pl.JumpKeys[p.Name] = k
+		}
 		d := p.Defaults()
-		if lines := sshnative.KnownHostsEntries(files, d.Host, d.Port); len(lines) > 0 {
+		lines := sshnative.KnownHostsEntries(files, d.Host, d.Port)
+		if j, ok := d.ToConfig("").SSH.Jump(); ok {
+			lines = appendNew(lines, sshnative.KnownHostsEntries(files, j.Host, j.Port))
+		}
+		if len(lines) > 0 {
 			pl.HostKeys[p.Name] = lines
 		}
 	}
@@ -172,6 +188,33 @@ func ExportPayload(list []profiles.Profile, opts ExportOptions) ([]byte, *Payloa
 		return nil, nil, err
 	}
 	return data, &pl, nil
+}
+
+func readKey(path string) (Key, error) {
+	priv, err := os.ReadFile(path)
+	if err != nil {
+		return Key{}, err
+	}
+	k := Key{Private: priv, SourcePath: path}
+	if pub, err := os.ReadFile(path + ".pub"); err == nil {
+		k.Public = string(pub)
+	}
+	return k, nil
+}
+
+// appendNew appends the lines of more that list does not hold yet.
+func appendNew(list, more []string) []string {
+	seen := map[string]bool{}
+	for _, l := range list {
+		seen[l] = true
+	}
+	for _, l := range more {
+		if !seen[l] {
+			seen[l] = true
+			list = append(list, l)
+		}
+	}
+	return list
 }
 
 // Decrypt opens a bundle file with passphrase.

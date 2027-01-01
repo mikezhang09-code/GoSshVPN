@@ -26,6 +26,12 @@ type wizardAnswers struct {
 	SSHOnly  bool
 	Mode     string // "proxy" or "tun"; ignored when SSHOnly
 	PoolSize int
+	// Jump host; "" = none. JumpPort 0, JumpUser "" and JumpKeyFile ""
+	// mean the defaults (22, User, KeyFile).
+	JumpHost    string
+	JumpPort    int
+	JumpUser    string
+	JumpKeyFile string
 }
 
 // answersFor returns the wizard defaults: the profile's current values,
@@ -36,7 +42,8 @@ func answersFor(orig *profiles.Profile) wizardAnswers {
 	}
 	p := orig.Defaults()
 	return wizardAnswers{Name: p.Name, Host: p.Host, Port: p.Port, User: p.User,
-		KeyFile: p.KeyFile, SSHOnly: p.SSHOnly, Mode: p.Mode, PoolSize: p.PoolSize}
+		KeyFile: p.KeyFile, SSHOnly: p.SSHOnly, Mode: p.Mode, PoolSize: p.PoolSize,
+		JumpHost: p.JumpHost, JumpPort: p.JumpPort, JumpUser: p.JumpUser, JumpKeyFile: p.JumpKeyFile}
 }
 
 // buildProfile applies the answers to orig (nil when adding). Every field
@@ -48,12 +55,18 @@ func buildProfile(orig *profiles.Profile, ans wizardAnswers) profiles.Profile {
 		p = *orig
 	}
 	endpointChanged := orig != nil && (orig.Host != ans.Host || orig.Defaults().Port != ans.Port ||
-		orig.Defaults().User != ans.User || orig.KeyFile != ans.KeyFile)
+		orig.Defaults().User != ans.User || orig.KeyFile != ans.KeyFile ||
+		orig.JumpHost != ans.JumpHost || orig.JumpPort != ans.JumpPort ||
+		orig.JumpUser != ans.JumpUser || orig.JumpKeyFile != ans.JumpKeyFile)
 	p.Name = ans.Name
 	p.Host = ans.Host
 	p.Port = ans.Port
 	p.User = ans.User
 	p.KeyFile = ans.KeyFile
+	p.JumpHost, p.JumpPort, p.JumpUser, p.JumpKeyFile = ans.JumpHost, ans.JumpPort, ans.JumpUser, ans.JumpKeyFile
+	if p.JumpHost == "" {
+		p.JumpPort, p.JumpUser, p.JumpKeyFile = 0, "", ""
+	}
 	p.SSHOnly = ans.SSHOnly
 	if !ans.SSHOnly {
 		p.Mode = ans.Mode
@@ -236,6 +249,10 @@ func (a *App) runProfileWizard(keyCh <-chan string, orig *profiles.Profile) {
 		}
 		ans.KeyFile, pubKey = priv, pub
 	}
+	if !a.askJump(ask, askValid, &ans) {
+		cancelled()
+		return
+	}
 	useStr, ok := askValid("Use as VPN? (y = VPN, n = SSH and files only)", yn(!ans.SSHOnly), func(s string) error { _, err := parseYesNo(s); return err })
 	if !ok {
 		cancelled()
@@ -264,6 +281,9 @@ func (a *App) runProfileWizard(keyCh <-chan string, orig *profiles.Profile) {
 		use = fmt.Sprintf("%s, pool %d", use, p.PoolSize)
 	}
 	fmt.Printf("\n  %s@%s:%d  key %s  %s\n", p.User, p.Host, p.Port, p.KeyFile, use)
+	if j, ok := p.ToConfig("").SSH.Jump(); ok {
+		fmt.Printf("  through jump host %s@%s:%d  key %s\n", j.User, j.Host, j.Port, j.KeyFile)
+	}
 	saveStr, ok := askValid("Save? (y/n)", "y", func(s string) error { _, err := parseYesNo(s); return err })
 	if save, _ := parseYesNo(saveStr); !ok || !save {
 		cancelled()
@@ -304,4 +324,76 @@ func (a *App) findProfile(name string) (profiles.Profile, bool) {
 		}
 	}
 	return profiles.Profile{}, false
+}
+
+// askJump asks for the jump host. Blank keeps the current answer,
+// "none" removes it, and the name of a saved VPS copies that VPS's
+// host, port, user and key. Values equal to the defaults (port 22, the
+// SSH user, the SSH key) are stored as unset so they follow later
+// changes. It returns false on Ctrl+C.
+func (a *App) askJump(ask func(label, def string) (string, bool),
+	askValid func(label, def string, parse func(string) error) (string, bool), ans *wizardAnswers) bool {
+	def := ans.JumpHost
+	if def == "" {
+		def = "none"
+	}
+	host, ok := askValid("Jump host (IP, host or saved VPS name; 'none' for a direct connection)", def, func(s string) error {
+		if strings.HasPrefix(s, "-") || strings.ContainsAny(s, " \t@") {
+			return fmt.Errorf("enter an IP or host name, a saved VPS name, or none")
+		}
+		return nil
+	})
+	if !ok {
+		return false
+	}
+	if strings.EqualFold(host, "none") {
+		ans.JumpHost, ans.JumpPort, ans.JumpUser, ans.JumpKeyFile = "", 0, "", ""
+		return true
+	}
+	if jp, found := a.findProfile(host); found && host != ans.Name {
+		if jp.JumpHost != "" {
+			fmt.Printf("    %s has a jump host itself; only one hop is supported, so its address is used directly\n", jp.Name)
+		}
+		jp = jp.Defaults()
+		ans.JumpHost, ans.JumpPort, ans.JumpUser, ans.JumpKeyFile = jp.Host, jp.Port, jp.User, jp.KeyFile
+		fmt.Printf("    using %s: %s@%s:%d, key %s\n", jp.Name, jp.User, jp.Host, jp.Port, jp.KeyFile)
+	} else {
+		if host != ans.JumpHost {
+			ans.JumpPort, ans.JumpUser, ans.JumpKeyFile = 0, "", ""
+		}
+		ans.JumpHost = host
+		portDef := ans.JumpPort
+		if portDef == 0 {
+			portDef = 22
+		}
+		portStr, ok := askValid("Jump host SSH port", strconv.Itoa(portDef), func(s string) error { _, err := parsePort(s); return err })
+		if !ok {
+			return false
+		}
+		ans.JumpPort, _ = parsePort(portStr)
+		userDef := ans.JumpUser
+		if userDef == "" {
+			userDef = ans.User
+		}
+		if ans.JumpUser, ok = ask("Jump host SSH user", userDef); !ok {
+			return false
+		}
+		keyDef := ans.JumpKeyFile
+		if keyDef == "" {
+			keyDef = ans.KeyFile
+		}
+		if ans.JumpKeyFile, ok = ask("Jump host private key path", keyDef); !ok {
+			return false
+		}
+	}
+	if ans.JumpPort == 22 {
+		ans.JumpPort = 0
+	}
+	if ans.JumpUser == ans.User {
+		ans.JumpUser = ""
+	}
+	if ans.JumpKeyFile == ans.KeyFile {
+		ans.JumpKeyFile = ""
+	}
+	return true
 }

@@ -186,6 +186,12 @@ func (e *connectionError) Unwrap() error  { return e.err }
 func (e *connectionError) Rejected() bool { return e.rejected }
 
 // IsRejected reports errors that must not trigger an automatic login retry.
+// Rejected is a connection failure that retrying will not fix, such as
+// an unusable key: reason is shown to the user.
+func Rejected(reason string, err error) error {
+	return &connectionError{rejected: true, reason: reason, err: err}
+}
+
 func IsRejected(err error) bool {
 	var ce *connectionError
 	return errors.As(err, &ce) && ce.rejected

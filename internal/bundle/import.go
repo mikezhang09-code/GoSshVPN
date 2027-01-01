@@ -125,6 +125,19 @@ func Import(pl *Payload, opts ImportOptions) (Result, error) {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: the export has no key and %s does not exist here; set the key with `vps add %s --key <path> ...`", p.Name, p.KeyFile, p.Name))
 			}
 		}
+		if k, ok := pl.JumpKeys[p.Name]; ok && p.JumpHost != "" {
+			path, err := writeKey(sshDir, p.Name+"-jump", k)
+			if err != nil {
+				item.Action, item.Detail = ActionFailed, "write jump host key: "+err.Error()
+				res.Items = append(res.Items, item)
+				continue
+			}
+			p.JumpKeyFile = path
+		} else if p.JumpHost != "" && p.JumpKeyFile != "" {
+			if _, err := os.Stat(p.JumpKeyFile); err != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: the export has no jump host key and %s does not exist here; set it with `vps add %s --jump-key <path> ...`", p.Name, p.JumpKeyFile, p.Name))
+			}
+		}
 		if p.SplitFile != "" {
 			if _, err := os.Stat(p.SplitFile); err != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: split file %s does not exist here (not part of the export)", p.Name, p.SplitFile))

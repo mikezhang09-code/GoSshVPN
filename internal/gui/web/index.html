@@ -243,6 +243,19 @@
             <button id="gen-key-btn" type="button" class="btn btn-sm">Generate ed25519 Key</button>
           </div>
         </label>
+        <details id="jump-box" class="jump-box">
+          <summary>Jump host (optional)</summary>
+          <p class="muted small">Reach this VPS through another SSH server (ProxyJump). The VPS then only has to be reachable from the jump host, for example at a private or Tailscale address. Nothing is installed on either server.</p>
+          <label class="full">Use a saved VPS as the jump host
+            <select id="jump-profile-input"><option value="">(none: enter it below)</option></select>
+          </label>
+          <div class="form-grid">
+            <label>Jump host (IP or domain) <input name="jump_host" id="jump-host-input" placeholder="203.0.113.5"></label>
+            <label>Jump SSH port <input name="jump_port" id="jump-port-input" type="number" placeholder="22" min="1" max="65535"></label>
+            <label>Jump SSH user <input name="jump_user" id="jump-user-input" placeholder="same as SSH user"></label>
+            <label>Jump private key <input name="jump_key_file" id="jump-key-input" placeholder="same as the VPS key"></label>
+          </div>
+        </details>
         <div id="pubkey-box" class="pubkey-box hidden">
           <div class="pubkey-head">
             <span>Add this public key to <code>~/.ssh/authorized_keys</code> on your VPS:</span>

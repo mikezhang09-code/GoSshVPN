@@ -14,6 +14,7 @@ import (
 	"sshvpn/internal/filetransfer"
 	"sshvpn/internal/profiles"
 	"sshvpn/internal/sshargs"
+	"sshvpn/internal/sshjump"
 	"sshvpn/internal/sshnative"
 )
 
@@ -22,7 +23,11 @@ func Connect(ctx context.Context, p profiles.Profile) (*filetransfer.Conn, error
 	p = p.Defaults()
 	cfg := p.ToConfig("")
 	if cfg.SSH.EngineOrDefault() == config.EngineNative {
-		return filetransfer.ConnectNative(ctx, NativeConfig(p, cfg), p.KeyFile)
+		nc := NativeConfig(p, cfg)
+		if err := sshjump.Native(cfg.SSH, &nc); err != nil {
+			return nil, filetransfer.Rejected("The jump host's SSH key cannot be used: "+err.Error(), err)
+		}
+		return filetransfer.ConnectNative(ctx, nc, p.KeyFile)
 	}
 	args := sshargs.SFTP(p)
 	launch := filetransfer.Launch{Executable: sshExecutable(), Args: args[1:], Env: os.Environ()}

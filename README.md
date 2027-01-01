@@ -98,7 +98,9 @@ sudo sshvpn gui --no-open
 
 `vps add` options: `--user` (default `root`), `--port` (default
 `22`), `--pool` (1–4, default `2`), `--mode proxy|tun` (default
-`proxy`), `--split-file`, `--notes`, `--ssh-only`. `vps list --json` prints JSON
+`proxy`), `--split-file`, `--notes`, `--ssh-only`, and the jump host
+options `--jump-host`, `--jump-port`, `--jump-user`, `--jump-key`,
+`--jump-profile` (see "Jump host" below). `vps list --json` prints JSON
 (with `vpn_state` and `vpn_profile`).
 
 In `vps list`, the **VPN** column shows `CONNECTED` (or `CONNECTING`) on
@@ -151,10 +153,48 @@ little, because for them the server's own SSH window sets the pace.
 gains nothing from a larger window. `sshvpn status` shows `ssh engine: native`
 while a native session runs, and the tunnel tiles say `native SSH`.
 
+**Jump host (optional, per VPS).** A VPS that this machine cannot reach
+directly — a private or tailnet address, or a host behind a bastion — can
+be reached through another SSH host, like OpenSSH's `ProxyJump`. The
+jump host only opens a TCP channel to the VPS (it needs
+`AllowTcpForwarding` to allow that); the SSH login and the host key check
+are end to end with the VPS, and nothing is installed or run on either
+machine.
+
+```bash
+# 10.0.0.5 is only reachable from bastion.example.com
+sudo sshvpn vps add office --host 10.0.0.5 --user ubuntu --key /root/.ssh/office \
+     --jump-host bastion.example.com --jump-user ops --jump-key /root/.ssh/bastion
+# or copy the jump host from a VPS you already saved:
+sudo sshvpn vps add office --host 10.0.0.5 --user ubuntu --key /root/.ssh/office --jump-profile bastion
+sudo sshvpn vps test office      # tests both hops and says which one failed
+```
+
+`--jump-port` defaults to `22`, `--jump-user` to the VPS's user and
+`--jump-key` to the VPS's key, so with the same key on both machines
+only `--jump-host` is needed. Everything that opens an SSH connection
+goes through the jump host: the tunnels (both engines), `vps test`,
+`sshvpn ssh` and `s` in the TUI, `put` / `get` and the Files views, with
+the VPN connected or not. On `openssh` it is a `ProxyCommand` running a
+second hardened `ssh -W` (`-F /dev/null`, the jump key only, the
+profile's host-key policy), so `~/.ssh/config` is still not read; on
+`native` the built-in client logs in to the jump host and runs the VPS's
+SSH connection inside a channel of it, one jump connection per tunnel.
+Both hosts' keys are checked against `known_hosts`. On Windows, where
+`native` is the default, jump profiles work the same way, including the
+GUI Files view. In TUN mode the exception route and the kill switch
+allow the jump host, the machine this computer actually connects to;
+the kill switch needs it as an IP address. One jump host per VPS
+(no chains). `vps list` shows a **JUMP** column when any profile has
+one. In the TUI wizard, the question after the key asks for it (the name
+of a saved VPS copies that VPS; `none` removes it); in the web GUI it
+is under **Jump host** in the VPS form. Profiles without a jump host are
+unchanged: no new fields are written and the same commands run.
+
 **TUI keys:** `1/2/3/4` switch views (VPS Servers / Dashboard /
 Logs / Files), `↑/↓` or `j/k` select, `Enter` connect, `a` add VPS
-(wizard: name → host → port → user → key → use as VPN → mode → pool
-size), `e` edit the selected VPS (the same wizard with every answer
+(wizard: name → host → port → user → key → jump host → use as VPN →
+mode → pool size), `e` edit the selected VPS (the same wizard with every answer
 pre-filled — Enter keeps it; the name is fixed, and fields the wizard
 does not ask about such as notes and the split list are kept),
 `d` delete (asks `y/N` first), `s` SSH terminal (shell on the
@@ -228,6 +268,10 @@ sudo sshvpn vps import ~/vps.sshvpn seoul --replace
 - **Engine:** the file records each profile's effective engine, so a
   Linux profile on the default `openssh` stays `openssh` on Windows
   (where the default is `native`), and the other way round.
+- **Jump hosts:** a profile's jump host settings are kept, the
+  `known_hosts` lines of both the VPS and the jump host are exported,
+  and a separate jump key is imported as `~/.ssh/sshvpn_<name>-jump`
+  (a jump key that is the profile's own key is stored once).
 - **Not included:** split-rule files (`split_file`) are paths on the
   old machine; the import warns when one does not exist.
 
@@ -388,7 +432,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status [-c config.json] [--json]` | Asks the daemon first: whether the VPN is connected, which VPS (`user@host:port`), mode, uptime, healthy tunnels, listen addresses and traffic; when disconnected, the default VPS and any last error. Also reports a legacy `sshvpn up -c config.json` instance if one is running (the default `config.json` is only checked when it exists). |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.22.0-windows-gui`). |
+| `sshvpn version` | Print the version (`0.23.0-jump-host`). |
 
 Daemon / multi-VPS commands:
 
@@ -397,9 +441,9 @@ Daemon / multi-VPS commands:
 | `sshvpn daemon [flags]` | Run the persistent multi-VPS daemon (see above). |
 | `sshvpn ui` (`tui`) | Launch the interactive terminal UI against the daemon. |
 | `sshvpn vps list [--json]` | List saved VPS profiles with latency, the connected one (VPN column) and the default (`*`). |
-| `sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key path \| --gen-key] [--mode proxy\|tun] [--pool 2] [--ssh-only]` | Save a VPS profile (generates a dedicated keypair with `--gen-key`). |
+| `sshvpn vps add <name> --host <ip> [--user root] [--port 22] [--key path \| --gen-key] [--mode proxy\|tun] [--pool 2] [--ssh-only] [--jump-host <host> [--jump-user u] [--jump-port 22] [--jump-key path] \| --jump-profile <name>]` | Save a VPS profile (generates a dedicated keypair with `--gen-key`). |
 | `sshvpn vps rm <name>` | Delete a profile. |
-| `sshvpn vps test <name>` | Probe reachability (TCP + SSH auth); records the latency shown by `vps list`. |
+| `sshvpn vps test <name>` | Probe reachability (TCP + SSH login, with the profile's SSH engine and through its jump host if it has one); records the latency shown by `vps list`. |
 | `sshvpn vps pubkey <name>` | Print the profile's public key (to authorize on the VPS). |
 | `sshvpn vps ssh-only <name> on\|off` | `on`: SSH terminal and files only, never connected as a VPN. `off`: a VPN profile again. Refused for the VPS in use. |
 | `sshvpn vps engine <name> openssh\|native` | SSH engine for this VPS's tunnels and file transfer: `openssh` (the Linux default, `ssh` processes) or `native` (the Windows default; built-in client, faster single downloads on long links; needs a key without a passphrase). Tunnels switch at the next connect, file transfer at the next transfer; refused for the VPS in use. `sshvpn ssh` always uses OpenSSH. |
@@ -434,6 +478,10 @@ non-default value.)
 | `ssh.server_alive_count_max` | `3` | Missed keepalives before ssh gives up the tunnel. |
 | `ssh.probe_addr` | `1.1.1.1:443` | Address the tunnel health probe dials through each tunnel. |
 | `ssh.strict_host_key_checking` | `accept-new` | `accept-new` trusts a host key on first sight then pins it; `yes` is strict — the key must already be in `~/.ssh/known_hosts`. |
+| `ssh.jump_host` | — (none) | Optional jump host (IP or hostname) to reach `ssh.host` through; see "Jump host". In TUN mode with the kill switch it must be an IP. |
+| `ssh.jump_port` | `22` | SSH port of the jump host. |
+| `ssh.jump_user` | `ssh.user` | Login user on the jump host. |
+| `ssh.jump_key_file` | `ssh.key_file` | Private key for the jump host. |
 | `ssh.engine` | `openssh` | Tunnel pool SSH engine: `openssh` (one `ssh -D` per tunnel) or `native` (built-in client; see "Native SSH engine"). A profile's `vps engine` setting overrides it. |
 | `socks5.listen` | `127.0.0.1:1080` | SOCKS5 listen address. |
 | `socks5.max_conns` | `0` (unlimited) | Cap on simultaneous SOCKS5 connections. |

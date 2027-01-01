@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -269,4 +270,36 @@ func TestLaunchDefaultHostKeyChecking(t *testing.T) {
 		t.Fatal("fake ssh never started (no pid recorded)")
 	}
 	assertProcessGone(t, pids[0], 5*time.Second)
+}
+
+// A jump host adds exactly one -o ProxyCommand=..., just before the
+// destination; without one the arguments are unchanged.
+func TestSSHArgsJump(t *testing.T) {
+	tun := &tunnel{id: 0, socksAddr: "127.0.0.1:22000"}
+	plain := New(testSSHConfig(), testLogger()).sshArgs(tun)
+	for _, a := range plain {
+		if strings.Contains(a, "ProxyCommand") {
+			t.Fatalf("non-jump args have a ProxyCommand: %v", plain)
+		}
+	}
+	cfg := testSSHConfig()
+	cfg.JumpHost, cfg.JumpUser, cfg.JumpKeyFile = "198.51.100.7", "hop", "/jump/key"
+	args := New(cfg, testLogger()).sshArgs(tun)
+	if len(args) != len(plain)+2 {
+		t.Fatalf("jump args = %v, want the plain ones plus -o ProxyCommand", args)
+	}
+	for i := range plain[:len(plain)-1] {
+		if args[i] != plain[i] {
+			t.Fatalf("arg %d changed: %q -> %q", i, plain[i], args[i])
+		}
+	}
+	pc := args[len(args)-2]
+	if args[len(args)-3] != "-o" || !strings.HasPrefix(pc, "ProxyCommand=") || args[len(args)-1] != plain[len(plain)-1] {
+		t.Fatalf("jump args tail = %v", args[len(args)-3:])
+	}
+	for _, want := range []string{"-i /jump/key", "-l hop", "-W '[%h]:%p'", "-- 198.51.100.7", "StrictHostKeyChecking=accept-new", "BatchMode=yes"} {
+		if runtime.GOOS != "windows" && !strings.Contains(pc, want) {
+			t.Errorf("ProxyCommand %q misses %q", pc, want)
+		}
+	}
 }

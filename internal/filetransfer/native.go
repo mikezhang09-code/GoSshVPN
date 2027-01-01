@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,6 +75,16 @@ func ConnectNative(ctx context.Context, cfg sshnative.Config, keyFile string) (*
 }
 
 func classifyNativeError(err error) error {
+	ce := classifyNativeHop(err)
+	var jumpErr *sshnative.JumpError
+	if errors.As(err, &jumpErr) && !strings.Contains(ce.reason, jumpErr.Addr) {
+		// Say which hop failed.
+		ce.reason = "Through the jump host " + jumpErr.Addr + ": " + ce.reason
+	}
+	return ce
+}
+
+func classifyNativeHop(err error) *connectionError {
 	var authErr *sshnative.AuthError
 	switch {
 	case errors.Is(err, sshnative.ErrSubsystemRefused):

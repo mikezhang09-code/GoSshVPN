@@ -1,6 +1,7 @@
 # Live Windows test for sshvpn proxy mode, run by the windows-live CI
 # job. The CI user on the VPS is SFTP-only in a chroot (/upload) and
-# may forward only to 1.1.1.1:443/80/53 and 8.8.8.8:53.
+# may forward only to 1.1.1.1:443/80/53, 8.8.8.8:53 and 127.0.0.1:22
+# (its own sshd, the target of the jump-host test).
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PWD 'sshvpn.exe'
 $state = Join-Path $env:LOCALAPPDATA 'sshvpn'
@@ -194,6 +195,46 @@ try {
         } else {
             Run disconnect
         }
+    }
+
+    Step 'jump host: the CI host reached through itself (target 127.0.0.1:22)'
+    # The target is the CI host's own sshd, so its host key is pinned
+    # again under 127.0.0.1; the CI user may forward to 127.0.0.1:22.
+    $pins = @(($env:CI_KNOWN_HOSTS -replace "`r`n", "`n").Trim() -split "`n" |
+        Where-Object { $_ -and -not $_.StartsWith('@') } |
+        ForEach-Object { $f = $_ -split '\s+'; "127.0.0.1 $($f[1]) $($f[2])" })
+    Add-Content -Path (Join-Path $sshDir 'known_hosts') -Value $pins
+    Run vps add cijump --host 127.0.0.1 --user sshvpnci --key $key --pool 2 --jump-host $env:CI_HOST
+    $listed = (& $exe vps list) -join "`n"
+    Write-Host $listed
+    if ($listed -notmatch '(?m)^cijump\s+sshvpnci@127\.0\.0\.1:22\s+sshvpnci@') { Fail 'vps list does not show the jump host' }
+    $preview = (& $exe ssh cijump --print) -join "`n"
+    Write-Host $preview
+    if ($preview -notmatch 'ProxyCommand=.*-W') { Fail 'ssh preview has no ProxyCommand' }
+    foreach ($engine in 'native', 'openssh') {
+        Step "jump, engine ${engine}: vps test, connect, SOCKS5, put/get"
+        Run vps engine cijump $engine
+        Run vps test cijump
+        Run connect cijump
+        Run status
+        $trace = (curl.exe -s --max-time 20 --socks5-hostname 127.0.0.1:1080 https://1.1.1.1/cdn-cgi/trace) -join "`n"
+        if ($trace -notmatch ('(?m)^ip=' + [regex]::Escape($env:CI_HOST) + '$')) { Fail "jump ${engine}: SOCKS5 exit IP is not the VPS" }
+        $name = "jump-$engine.bin"
+        $src = Join-Path $env:RUNNER_TEMP $name
+        $bytes = New-Object byte[] (4MB)
+        [Random]::new().NextBytes($bytes)
+        [IO.File]::WriteAllBytes($src, $bytes)
+        $dl = Join-Path $env:RUNNER_TEMP "jump-dl-$engine"
+        Fresh-Dir $dl
+        Run put cijump $src /upload --replace
+        Run get cijump "/upload/$name" $dl --replace
+        if ((Get-FileHash $src).Hash -ne (Get-FileHash (Join-Path $dl $name)).Hash) { Fail "jump ${engine}: SFTP round trip changed the file" } else { Write-Host 'SHA256 match' }
+        if ($engine -eq 'native') {
+            $rem = Invoke-RestMethod -Uri "$guiURL/api/files/remote?profile=cijump&path=$([Uri]::EscapeDataString((B64 '/upload')))" -TimeoutSec 60
+            $rnames = @($rem.listing.entries | ForEach-Object { FromB64 $_.name_b64 })
+            if (-not ($rnames -contains $name)) { Fail "jump: GUI remote listing: $($rnames -join ', ')" } else { Write-Host 'GUI remote listing through the jump host OK' }
+        }
+        Run disconnect
     }
 
     Step 'stop'
