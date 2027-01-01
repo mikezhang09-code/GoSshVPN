@@ -493,14 +493,18 @@ the same SOCKS5 (`127.0.0.1:1080`), HTTP proxy (`127.0.0.1:8080`) and
 DNS (`127.0.0.1:53`) as proxy mode on Linux, plus the daemon, CLI,
 web GUI, `sshvpn ssh` and `put`/`get`.
 
-```powershell
-# Build on any machine with Go (or download the CI artifact
-# sshvpn-windows-amd64 from a green run):
-#   GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o sshvpn.exe .
+Download `sshvpn-<version>-windows-amd64.zip` (or `-arm64`) from the
+[Releases page](https://github.com/mikezhang09-code/GoSshVPN/releases)
+and unpack it, or build it yourself on any machine with Go:
+`GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o sshvpn.exe .`
 
+```powershell
 .\sshvpn.exe start                      # daemon + GUI in the background
 .\sshvpn.exe vps add tokyo --host 203.0.113.10 --gen-key
 .\sshvpn.exe vps pubkey tokyo           # authorize it on the VPS
+# ... or bring your Linux profiles over instead of adding them again:
+#   (on Linux)   sudo sshvpn vps export vps.sshvpn
+#   (on Windows) .\sshvpn.exe vps import vps.sshvpn
 .\sshvpn.exe connect tokyo
 .\sshvpn.exe status
 curl.exe --socks5-hostname 127.0.0.1:1080 https://1.1.1.1/cdn-cgi/trace
