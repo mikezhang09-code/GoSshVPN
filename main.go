@@ -46,7 +46,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.20.0-windows-proxy"
+const version = "0.21.0-profile-export"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -106,6 +106,9 @@ Interactive & Multi-VPS Commands:
   daemon [--socket ...] [--profiles .] run persistent multi-VPS control daemon
   vps <list|add|rm|test|pubkey>        manage saved VPS endpoints
   vps ssh-only <name> on|off           SSH and files only: never connect this VPS as a VPN
+  vps engine <name> openssh|native     SSH engine for the VPS's tunnels and file transfer
+  vps export <file> [name...]          save VPS profiles, keys and host keys to an encrypted file
+  vps import <file> [name...]          restore them (--list shows the file, --replace overwrites)
   connect <name> [--mode proxy|tun]    connect (or hot-switch) to a VPS via daemon
   switch <name> [--mode proxy|tun]     alias for connect
   ssh <name> [-- <command...>]         open an interactive shell on a VPS (or run one command)

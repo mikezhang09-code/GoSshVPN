@@ -195,6 +195,14 @@ func Run(client *control.Client, store *profiles.Store) error {
 			case "e":
 				app.actionEditSelected(keyCh)
 				app.refresh()
+			case "p":
+				app.mu.Lock()
+				onVPS := app.tab == tabVPS
+				app.mu.Unlock()
+				if onVPS {
+					app.runProfilesIO(keyCh)
+					app.refresh()
+				}
 			}
 			app.render()
 		}
@@ -533,6 +541,12 @@ func (a *App) actionReloadSplit() {
 // keyReader (or land as stray keypresses that fire after the wizard
 // exits, e.g. a queued Enter connecting to a VPS).
 func readLine(keyCh <-chan string) (string, bool) {
+	return readLineMasked(keyCh, false)
+}
+
+// readLineMasked is readLine that, with mask set, echoes * for each
+// character (passphrases).
+func readLineMasked(keyCh <-chan string, mask bool) (string, bool) {
 	var sb strings.Builder
 	for {
 		key, ok := <-keyCh
@@ -561,7 +575,11 @@ func readLine(keyCh <-chan string) (string, bool) {
 			// consumes keyCh.
 			if len(key) == 1 && key[0] >= 0x20 && key[0] <= 0x7e {
 				sb.WriteString(key)
-				fmt.Print(key)
+				if mask {
+					fmt.Print("*")
+				} else {
+					fmt.Print(key)
+				}
 			}
 		}
 	}
@@ -664,6 +682,7 @@ var mainFooter = []footerKey{
 	{"1-4", "Views", "Views", 2}, {"↑/↓", "Select", "", 0}, {"Enter", "Connect", "Conn", 9},
 	{"s", "SSH", "SSH", 8}, {"a", "Add", "Add", 7}, {"e", "Edit", "Edit", 7}, {"d", "Del", "Del", 7},
 	{"f", "Files", "Files", 6}, {"t", "Test", "Test", 3}, {"m", "Mode", "Mode", 4},
+	{"p", "Export/Import", "Exp/Imp", 3},
 	{"v", "SSH-only", "SSH-only", 5}, {"x", "Disconnect", "Disc", 8}, {"q", "Quit", "Quit", 10},
 }
 

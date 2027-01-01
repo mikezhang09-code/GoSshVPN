@@ -63,6 +63,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/vps/test", s.guardMutate(s.handleVPSTest))
 	mux.HandleFunc("/api/vps/gen-key", s.guardMutate(s.handleVPSGenKey))
 	mux.HandleFunc("/api/vps/ssh-only", s.guardMutate(s.handleVPSSSHOnly))
+	mux.HandleFunc("/api/vps/export", s.guardMutate(s.handleVPSExport))
+	mux.HandleFunc("/api/vps/import", s.guardMutate(s.handleVPSImport))
 	mux.HandleFunc("/api/connect", s.guardMutate(s.handleConnect))
 	mux.HandleFunc("/api/disconnect", s.guardMutate(s.handleDisconnect))
 	mux.HandleFunc("/api/reload-split", s.guardMutate(s.handleReloadSplit))

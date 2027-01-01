@@ -40,6 +40,7 @@ func cmdGUI(args []string) {
 	}
 
 	client := control.NewClient(*sockPath)
+	gui.Version = version
 	srv := gui.NewServer(*listen, client, store)
 
 	ctx, cancel := context.WithCancel(context.Background())

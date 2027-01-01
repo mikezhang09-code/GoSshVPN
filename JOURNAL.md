@@ -5,6 +5,69 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2027-01-01 — Export and import of VPS profiles (0.21.0-profile-export)
+
+Setting up a profile (endpoint, an authorized key, the pinned host key,
+engine and VPN settings) is work worth keeping. `sshvpn vps export` /
+`vps import`, `p` in the TUI and Export / Import in the GUI now move
+it between machines, Linux and Windows alike, or keep it as a backup.
+
+- **Format** (`internal/bundle`): one JSON file. A small header (format,
+  version, KDF, iterations, salt, nonce) and the encrypted payload:
+  profiles, each profile's private and public key, and the
+  `known_hosts` lines pinning its host key. AES-256-GCM with the header
+  as additional data, so the header cannot be altered either; key from
+  PBKDF2-HMAC-SHA256, 600k iterations. Go 1.22 has no PBKDF2 in the
+  standard library and the module takes no dependencies, so it is
+  hand-written (checked against the RFC 7914 vectors). Decrypt accepts
+  100k-10M iterations only, so a crafted file cannot make import spin
+  or derive with a trivial factor. Nothing is in the clear: not even
+  server addresses.
+- **Keys:** the user chose encrypted keys in the file over profiles
+  only or plain keys. `--no-keys` still exists.
+- **Import** writes keys to `~/.ssh/sshvpn_<name>` of the running user
+  and points the profile there, so paths from another OS don't matter.
+  A different key at that path is never overwritten (`-2`, `-3`, ... are
+  used); an identical one is reused, so importing twice is harmless.
+  Host-key lines are appended only if missing. Existing names are
+  skipped unless `--replace`; one profile's failure does not stop the
+  others. Profiles are written through the daemon when it runs
+  (`UpsertVPS`), so the connected-profile rules still apply.
+- **Engine:** an unset engine means the platform default, which differs
+  between Linux (openssh) and Windows (native). Export writes the
+  effective engine explicitly, so a profile behaves the same after a
+  move; the local store then drops it again if it equals the local
+  default.
+- `sshnative` exports `UserSSHDir`, `KnownHostsFiles` and
+  `KnownHostsEntries` (reusing its known_hosts matcher, including
+  hashed and `[host]:port` entries) for this.
+- **Passphrase input:** no-echo terminal read on Linux (termios) and
+  Windows (console mode), `--passphrase-file`, or `SSHVPN_PASSPHRASE`;
+  with no terminal and neither set, the command fails instead of
+  hanging.
+
+Verified: `go test -race ./...` and `go vet` (also GOOS=windows) clean;
+riscv64 build OK. New tests cover the PBKDF2 vectors, the round trip,
+tampered headers, wrong passphrases, weak iteration counts, key
+conflicts, skip/replace/only, the GUI endpoints (including the CSRF
+guard) and the TUI flow driven through its key channel. On this box, an
+end-to-end CLI run with temporary homes copied the key byte for byte
+and pinned the host key. An export of the six real profiles
+(`--no-keys`, through the running 0.19 daemon) found host-key pins for
+all six and no address in the clear; the file was deleted. The Windows
+live test now exports the CI profile, deletes it and its key, imports
+it, and runs both engines with the imported key.
+
+Also new: GitHub releases. Pushing a tag `vX.Y.Z` runs
+`.github/workflows/release.yml`: it calls the full CI (made callable
+with `workflow_call`, live Windows test forced on), refuses a tag that
+does not match `const version`, builds stripped static binaries
+(`-trimpath -ldflags "-s -w"`) for linux amd64/arm64/riscv64 and windows
+amd64/arm64, packs them (`.tar.gz` with README, example config, systemd
+units and desktop entry; `.zip` for Windows) with `SHA256SUMS`, and
+publishes them with this JOURNAL entry as the notes. Branch pushes no
+longer also run CI for tags. v0.21.0 is the first release.
+
 ## 2027-01-01 — Proxy mode on Windows, and CI (0.20.0-windows-proxy)
 
 `sshvpn.exe` now builds and runs on Windows 10 1803+/11 (amd64, arm64)

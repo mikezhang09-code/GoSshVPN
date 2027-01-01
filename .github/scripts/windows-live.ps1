@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PWD 'sshvpn.exe'
 $state = Join-Path $env:LOCALAPPDATA 'sshvpn'
 $failed = $false
+$exportFile = Join-Path $env:RUNNER_TEMP 'ci-profiles.sshvpn'
 
 function Step($msg) { Write-Host "`n=== $msg" }
 function Fail($msg) { Write-Host "FAIL: $msg"; $script:failed = $true }
@@ -48,6 +49,18 @@ try {
     Step 'TUN mode is refused on Windows'
     & $exe connect ci --mode tun
     if ($LASTEXITCODE -eq 0) { Fail 'connect --mode tun succeeded on Windows' }
+
+    Step 'export, delete and re-import the CI VPS (the engines below use the imported key)'
+    $env:SSHVPN_PASSPHRASE = 'ci-export-passphrase'
+    Run vps export $exportFile ci
+    Run vps rm ci
+    Remove-Item -Force $key
+    Run vps import $exportFile --list
+    Run vps import $exportFile
+    Remove-Item Env:SSHVPN_PASSPHRASE
+    if (-not (Test-Path $key)) { Fail "import did not restore the key at $key" }
+    $listed = (& $exe vps list) -join "`n"
+    if ($listed -notmatch '(?m)^ci\s') { Fail 'ci is missing after import' }
 
     foreach ($engine in 'native', 'openssh') {
         Step "engine ${engine}: connect"
@@ -118,7 +131,7 @@ finally {
         if (Test-Path $p) { Step "$f (last 60 lines)"; Get-Content $p -Tail 60 }
     }
     & $exe stop 2>$null | Out-Null
-    Remove-Item -Force $key -ErrorAction SilentlyContinue
+    Remove-Item -Force $key, "$key.pub", $exportFile -ErrorAction SilentlyContinue
 }
 if ($failed) { exit 1 }
 Write-Host "`nLIVE TEST PASSED"

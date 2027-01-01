@@ -81,6 +81,7 @@ func cmdUI(args []string) {
 		_ = store.ImportLegacyConfig("config.json")
 	}
 	client := control.NewClient(*sockPath)
+	tui.Version = version
 	if err := tui.Run(client, store); err != nil {
 		fmt.Fprintf(os.Stderr, "ui: %v\n", err)
 		os.Exit(1)
@@ -109,6 +110,10 @@ func cmdVPS(args []string) {
 		cmdVPSSSHOnly(rest)
 	case "engine":
 		cmdVPSEngine(rest)
+	case "export":
+		cmdVPSExport(rest)
+	case "import":
+		cmdVPSImport(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown vps subcommand: %s\n", sub)
 		os.Exit(2)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"syscall"
 )
@@ -21,4 +22,25 @@ func stopProcess(pid int) {
 	if p, err := os.FindProcess(pid); err == nil {
 		_ = p.Kill()
 	}
+}
+
+var procSetConsoleMode = syscall.NewLazyDLL("kernel32.dll").NewProc("SetConsoleMode")
+
+// readSecret prints prompt and reads one line from the console with
+// echo turned off.
+func readSecret(prompt string) (string, error) {
+	h := syscall.Handle(os.Stdin.Fd())
+	var mode uint32
+	if err := syscall.GetConsoleMode(h, &mode); err != nil {
+		return "", err
+	}
+	const enableEchoInput = 0x4
+	if r, _, err := procSetConsoleMode.Call(uintptr(h), uintptr(mode&^enableEchoInput)); r == 0 {
+		return "", err
+	}
+	defer procSetConsoleMode.Call(uintptr(h), uintptr(mode))
+	fmt.Fprint(os.Stderr, prompt)
+	line, err := readLineFrom(os.Stdin)
+	fmt.Fprintln(os.Stderr)
+	return line, err
 }

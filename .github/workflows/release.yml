@@ -1,0 +1,76 @@
+name: Release
+
+# Push a tag vX.Y.Z whose number matches `const version` in main.go
+# (e.g. v0.21.0 for "0.21.0-profile-export"). The full CI, including
+# the live Windows test, must pass before anything is published.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      live: true
+    secrets: inherit
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check the tag against main.go
+        id: ver
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          full=$(sed -n 's/^const version = "\(.*\)"$/\1/p' main.go)
+          case "$full" in
+            "$tag"|"$tag"-*) ;;
+            *) echo "tag $GITHUB_REF_NAME does not match const version \"$full\" in main.go"; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+      - name: Build and package
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -eu
+          mkdir dist
+          for t in linux/amd64 linux/arm64 linux/riscv64 windows/amd64 windows/arm64; do
+            os=${t%/*}; arch=${t#*/}
+            name="sshvpn-$TAG-$os-$arch"
+            mkdir -p "build/$name"
+            exe=sshvpn; [ "$os" = windows ] && exe=sshvpn.exe
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "build/$name/$exe" .
+            cp README.md config.example.json "build/$name/"
+            if [ "$os" = linux ]; then
+              cp -r systemd desktop "build/$name/"
+              tar -C build -czf "dist/$name.tar.gz" "$name"
+            else
+              (cd build && zip -qr "../dist/$name.zip" "$name")
+            fi
+          done
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+      - name: Release notes from JOURNAL.md
+        env:
+          FULL: ${{ steps.ver.outputs.full }}
+        run: |
+          awk -v v="($FULL)" '
+            /^## / { if (p) exit; if (index($0, v)) { p = 1; next } }
+            p' JOURNAL.md > notes.md
+          if [ ! -s notes.md ]; then echo "See JOURNAL.md." > notes.md; fi
+          printf '\n---\nDownloads: Linux `.tar.gz` (amd64, arm64, riscv64), Windows `.zip` (amd64, arm64, proxy mode only). Check them against `SHA256SUMS`. The Windows binary is not code-signed, so SmartScreen may warn on first run.\n' >> notes.md
+          head -20 notes.md
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "sshvpn $TAG" --notes-file notes.md --verify-tag

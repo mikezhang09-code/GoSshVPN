@@ -110,7 +110,11 @@
       <section id="view-vps" class="view">
         <div class="section-head">
           <h2>VPS Servers</h2>
-          <button id="open-add-btn" class="btn btn-primary">+ Add VPS</button>
+          <div class="head-actions">
+            <button id="open-import-btn" class="btn" title="Restore VPS profiles from an sshvpn export file">Import</button>
+            <button id="open-export-btn" class="btn" title="Save VPS profiles, keys and host keys to an encrypted file">Export</button>
+            <button id="open-add-btn" class="btn btn-primary">+ Add VPS</button>
+          </div>
         </div>
         <div class="card">
           <table class="table">
@@ -249,6 +253,60 @@
         <div class="modal-actions">
           <button type="button" id="cancel-modal-btn" class="btn btn-ghost">Cancel</button>
           <button type="submit" class="btn btn-primary">Save VPS</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- EXPORT PROFILES MODAL -->
+  <div id="export-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Export VPS Profiles</h3>
+        <button id="close-export-btn" class="icon-btn">✕</button>
+      </div>
+      <form id="export-form">
+        <p class="muted small">Saves the selected profiles with their settings and pinned host keys to one file, encrypted with your passphrase. Import it with the GUI, the TUI or <code>sshvpn vps import</code> on any machine.</p>
+        <div id="export-list" class="pick-list"></div>
+        <label class="check-row"><input type="checkbox" id="export-keys" checked> Include private SSH keys
+          <span class="muted small">The imported profiles then work straight away. Without the passphrase nobody can read them.</span>
+        </label>
+        <div class="form-grid">
+          <label>Passphrase <input type="password" id="export-pass" autocomplete="new-password" minlength="8" required></label>
+          <label>Repeat passphrase <input type="password" id="export-pass2" autocomplete="new-password" minlength="8" required></label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="cancel-export-btn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Download export</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- IMPORT PROFILES MODAL -->
+  <div id="import-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Import VPS Profiles</h3>
+        <button id="close-import-btn" class="icon-btn">✕</button>
+      </div>
+      <form id="import-open-form">
+        <label class="full">Export file <input type="file" id="import-file" accept=".sshvpn,application/json" required></label>
+        <label class="full">Passphrase <input type="password" id="import-pass" autocomplete="off" required></label>
+        <div class="modal-actions">
+          <button type="button" id="cancel-import-btn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Open</button>
+        </div>
+      </form>
+      <form id="import-pick-form" class="hidden">
+        <p id="import-summary" class="muted small"></p>
+        <div id="import-list" class="pick-list"></div>
+        <label class="check-row"><input type="checkbox" id="import-replace"> Replace VPS profiles that already exist here
+          <span class="muted small">Otherwise they are skipped. Keys go to <code>~/.ssh/sshvpn_&lt;name&gt;</code>; an existing different key is never overwritten.</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="back-import-btn" class="btn btn-ghost">Back</button>
+          <button type="submit" class="btn btn-primary">Import selected</button>
         </div>
       </form>
     </div>

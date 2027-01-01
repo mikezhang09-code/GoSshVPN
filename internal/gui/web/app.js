@@ -265,6 +265,123 @@
     }
   });
 
+  // Export VPS profiles
+  const closeExport = () => {
+    $("export-backdrop").classList.add("hidden");
+    $("export-pass").value = "";
+    $("export-pass2").value = "";
+  };
+  $("open-export-btn").addEventListener("click", () => {
+    if (!state.vps.length) {
+      toast("No VPS profiles to export", true);
+      return;
+    }
+    $("export-list").innerHTML = state.vps.map((p) => `
+      <label><input type="checkbox" name="export-name" value="${esc(p.name)}" checked>
+        <strong>${esc(p.name)}</strong><span class="muted">${esc(p.user)}@${esc(p.host)}:${p.port}</span></label>`).join("");
+    $("export-keys").checked = true;
+    $("export-backdrop").classList.remove("hidden");
+    $("export-pass").focus();
+  });
+  $("close-export-btn").addEventListener("click", closeExport);
+  $("cancel-export-btn").addEventListener("click", closeExport);
+  $("export-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const names = [...document.querySelectorAll('input[name="export-name"]:checked')].map((c) => c.value);
+    if (!names.length) {
+      toast("Select at least one VPS", true);
+      return;
+    }
+    if ($("export-pass").value !== $("export-pass2").value) {
+      toast("The passphrases do not match", true);
+      return;
+    }
+    try {
+      const res = await api("/api/vps/export", {
+        method: "POST",
+        body: JSON.stringify({ names, passphrase: $("export-pass").value, include_keys: $("export-keys").checked }),
+      });
+      const url = URL.createObjectURL(new Blob([res.content], { type: "application/json" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      toast(`Exported ${res.profiles.length} VPS profile(s), ${res.keys} key(s). Keep the passphrase safe.`);
+      closeExport();
+    } catch (e) {
+      toast("Export failed: " + e.message, true);
+    }
+  });
+
+  // Import VPS profiles: open the file (preview), then pick and import.
+  let importContent = "";
+  const importStep = (pick) => {
+    $("import-open-form").classList.toggle("hidden", pick);
+    $("import-pick-form").classList.toggle("hidden", !pick);
+  };
+  const closeImport = () => {
+    $("import-backdrop").classList.add("hidden");
+    $("import-pass").value = "";
+    importContent = "";
+  };
+  $("open-import-btn").addEventListener("click", () => {
+    $("import-open-form").reset();
+    $("import-replace").checked = false;
+    importStep(false);
+    $("import-backdrop").classList.remove("hidden");
+  });
+  $("close-import-btn").addEventListener("click", closeImport);
+  $("cancel-import-btn").addEventListener("click", closeImport);
+  $("back-import-btn").addEventListener("click", () => importStep(false));
+  $("import-open-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const file = $("import-file").files[0];
+    if (!file) return;
+    try {
+      importContent = await file.text();
+      const res = await api("/api/vps/import", {
+        method: "POST",
+        body: JSON.stringify({ content: importContent, passphrase: $("import-pass").value, preview: true }),
+      });
+      $("import-summary").textContent = `${res.profiles.length} VPS profile(s), exported ${res.created} by sshvpn ${res.sshvpn_version}.`;
+      $("import-list").innerHTML = res.profiles.map((p) => {
+        const tags = [p.key ? "key" : "no key", p.host_key ? "host key" : "no host key"];
+        if (p.exists) tags.push("exists here");
+        return `<label><input type="checkbox" name="import-name" value="${esc(p.name)}" ${p.exists ? "" : "checked"}>
+          <strong>${esc(p.name)}</strong> <code>${esc(p.endpoint)}</code><span class="muted">${esc(tags.join(" · "))}</span></label>`;
+      }).join("");
+      importStep(true);
+    } catch (e) {
+      toast("Open failed: " + e.message, true);
+    }
+  });
+  $("import-pick-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const names = [...document.querySelectorAll('input[name="import-name"]:checked')].map((c) => c.value);
+    if (!names.length) {
+      toast("Select at least one VPS", true);
+      return;
+    }
+    try {
+      const res = await api("/api/vps/import", {
+        method: "POST",
+        body: JSON.stringify({ content: importContent, passphrase: $("import-pass").value, names, replace: $("import-replace").checked }),
+      });
+      const failedItems = res.result.items.filter((i) => i.action === "failed");
+      let msg = `Imported ${res.imported}, skipped ${res.skipped}, failed ${res.failed}`;
+      if (failedItems.length) msg += ": " + failedItems.map((i) => `${i.name} (${i.detail})`).join("; ");
+      if (res.result.warnings && res.result.warnings.length) msg += ". " + res.result.warnings.join(" ");
+      toast(msg, res.failed > 0);
+      closeImport();
+      await poll();
+    } catch (e) {
+      toast("Import failed: " + e.message, true);
+    }
+  });
+
   // Log filters
   $("log-level-filter").addEventListener("change", renderLogs);
   $("log-search").addEventListener("input", renderLogs);

@@ -159,8 +159,8 @@ pre-filled — Enter keeps it; the name is fixed, and fields the wizard
 does not ask about such as notes and the split list are kept),
 `d` delete (asks `y/N` first), `s` SSH terminal (shell on the
 selected VPS, back to the TUI on exit), `f` Files, `t` test, `m`
-toggle proxy/tun mode, `v` toggle SSH and files only, `x` disconnect,
-`q` quit. The VPN in use cannot be edited or deleted (from any client)
+toggle proxy/tun mode, `v` toggle SSH and files only, `p`
+export/import VPS profiles (see below), `x` disconnect, `q` quit. The VPN in use cannot be edited or deleted (from any client)
 until you disconnect.
 
 The TUI **Files** view (`4` or `f`, bound to the selected VPS) is a
@@ -190,6 +190,53 @@ override the defaults.
 on the control socket but opens no tunnels until you run
 `sshvpn connect <name>` (or press Enter in the TUI).
 
+## Export and import VPS profiles
+
+Setting up a VPS profile takes work: the endpoint, a key authorized on
+the server, the pinned host key, the engine and VPN settings. An
+export saves all of that in one file, so you can move it to another
+machine (Linux or Windows) or keep it as a backup:
+
+```bash
+sudo sshvpn vps export ~/vps.sshvpn               # every profile, with keys
+sudo sshvpn vps export ~/two.sshvpn seoul tokyo   # just these
+sudo sshvpn vps import ~/vps.sshvpn --list        # show what it holds, change nothing
+sudo sshvpn vps import ~/vps.sshvpn               # import (existing names are skipped)
+sudo sshvpn vps import ~/vps.sshvpn seoul --replace
+```
+
+- **What the file holds:** each profile's settings (including a config
+  imported with `--import-config`), its private and public key, and the
+  `known_hosts` lines that pin the server's host key. Test results are
+  left out. `--no-keys` leaves the private keys out; the imported
+  profiles then need a key set with `vps add <name> --key ...`.
+- **Encryption:** the whole content, server addresses included, is
+  encrypted with a passphrase you choose (AES-256-GCM, key derived with
+  PBKDF2-SHA256, 600,000 rounds). The file is written readable by you
+  only. Without the passphrase it cannot be opened, and nothing can
+  recover it.
+- **Passphrase input:** asked twice on the terminal for an export, once
+  for an import. For scripts, use `--passphrase-file <file>` or the
+  `SSHVPN_PASSPHRASE` environment variable.
+- **On import:** keys go to `~/.ssh/sshvpn_<name>` (owner-only) of the
+  user running the command, and the profile points at that path, so a
+  file made on Linux works on Windows and the other way round. A
+  different key already at that path is never overwritten; the import
+  uses `sshvpn_<name>-2` instead. Host-key lines already in
+  `known_hosts` are not added twice. A profile whose name already exists
+  is skipped unless you pass `--replace`.
+- **Engine:** the file records each profile's effective engine, so a
+  Linux profile on the default `openssh` stays `openssh` on Windows
+  (where the default is `native`), and the other way round.
+- **Not included:** split-rule files (`split_file`) are paths on the
+  old machine; the import warns when one does not exist.
+
+Run it with `sudo` on Linux, like the other `vps` commands: the keys
+then go to root's `~/.ssh`, where the daemon reads them. The TUI (`p`
+on the VPS Servers view) and the web GUI (Export / Import on the VPS
+Servers page) do the same, with a file picker and a download in the
+GUI.
+
 ## Web GUI
 
 The same daemon can be driven from a browser. The GUI is an
@@ -203,7 +250,8 @@ It opens the browser automatically (Chrome/Chromium `--app`
 window, otherwise `xdg-open`) and shows: a connection switch with
 proxy/TUN mode toggle, live throughput chart, local endpoints and
 DNS stats, the SSH tunnel pool, the VPS table (add/test/connect/
-delete, with one-click ed25519 key generation), and logs plus a
+delete, with one-click ed25519 key generation, and encrypted
+export/import of the profiles), and logs plus a
 recovery button (cleanup of stale TUN/nft artefacts). It polls the
 daemon once a second.
 
@@ -340,7 +388,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status [-c config.json] [--json]` | Asks the daemon first: whether the VPN is connected, which VPS (`user@host:port`), mode, uptime, healthy tunnels, listen addresses and traffic; when disconnected, the default VPS and any last error. Also reports a legacy `sshvpn up -c config.json` instance if one is running (the default `config.json` is only checked when it exists). |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.20.0-windows-proxy`). |
+| `sshvpn version` | Print the version (`0.21.0-profile-export`). |
 
 Daemon / multi-VPS commands:
 
@@ -355,6 +403,8 @@ Daemon / multi-VPS commands:
 | `sshvpn vps pubkey <name>` | Print the profile's public key (to authorize on the VPS). |
 | `sshvpn vps ssh-only <name> on\|off` | `on`: SSH terminal and files only, never connected as a VPN. `off`: a VPN profile again. Refused for the VPS in use. |
 | `sshvpn vps engine <name> openssh\|native` | SSH engine for this VPS's tunnels and file transfer: `openssh` (the Linux default, `ssh` processes) or `native` (the Windows default; built-in client, faster single downloads on long links; needs a key without a passphrase). Tunnels switch at the next connect, file transfer at the next transfer; refused for the VPS in use. `sshvpn ssh` always uses OpenSSH. |
+| `sshvpn vps export <file> [name...] [--no-keys] [--force] [--passphrase-file f]` | Save VPS profiles (all, or the named ones) with their keys and pinned host keys to a passphrase-encrypted file. See "Export and import VPS profiles". |
+| `sshvpn vps import <file> [name...] [--list] [--replace] [--passphrase-file f]` | Restore them: keys to `~/.ssh/sshvpn_<name>`, host keys to `known_hosts`. `--list` shows the file's content; existing names are skipped unless `--replace`. |
 | `sshvpn connect <name> [--mode proxy\|tun]` (`switch` is an alias) | Connect (or hot-switch) to a VPS via the daemon. |
 | `sshvpn ssh <name> [-- <command...>]` (`shell` is an alias) | Open an interactive shell on a VPS, or run one remote command; `--print` shows the ssh command without connecting. |
 | `sshvpn put <name> <local-path...> <remote-dir>` | Upload files or folders over a separate SFTP connection; `--replace`, `--skip`, and `--keep-both` choose conflicts. |
@@ -486,6 +536,13 @@ Prerequisites: a Linux x86_64 host, `sudo`/root access, and SSH
 access to the remote (tunnel) host. Go 1.22+ is needed only to build
 from source — the binary is static (`CGO_ENABLED=0`), so a copied
 binary runs anywhere with no runtime dependencies.
+
+Ready-made binaries are on the
+[Releases page](https://github.com/mikezhang09-code/GoSshVPN/releases):
+Linux `.tar.gz` (amd64, arm64, riscv64) and Windows `.zip` (amd64,
+arm64), with `SHA256SUMS` to check them. Each archive holds the binary,
+this README, `config.example.json`, and on Linux the systemd units.
+Unpack one and continue at step 2 with its `sshvpn` binary.
 
 ```bash
 # 1. Get the code. Build from source:

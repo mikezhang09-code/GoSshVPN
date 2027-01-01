@@ -2,7 +2,13 @@ name: CI
 
 on:
   push:
+    branches: ['**'] # tags run through release.yml, which calls this workflow
   pull_request:
+  workflow_call:
+    inputs:
+      live:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       live:
@@ -67,12 +73,13 @@ jobs:
 
   # Live proxy-mode test on Windows against a real VPS. Needs the
   # SSHVPN_CI_* secrets, so it never runs for pull requests; run it by
-  # hand (workflow_dispatch) or with "[live]" in a pushed commit message.
+  # hand (workflow_dispatch), with "[live]" in a pushed commit message,
+  # or for every release (release.yml calls this with live: true).
   windows-live:
     needs: windows
     if: >-
       github.repository == 'mikezhang09-code/GoSshVPN' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.live) ||
+      (inputs.live ||
        (github.event_name == 'push' && contains(github.event.head_commit.message, '[live]')))
     runs-on: windows-latest
     timeout-minutes: 20
