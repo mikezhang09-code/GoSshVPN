@@ -64,6 +64,10 @@ func TestGUIServesIndexAndOfflineVPSCRUD(t *testing.T) {
 	if st["daemon_online"] != false {
 		t.Fatalf("daemon_online = %v, want false", st["daemon_online"])
 	}
+	// The page hides the TUN controls from these two fields.
+	if st["platform"] != runtime.GOOS || st["tun_supported"] != (runtime.GOOS == "linux") {
+		t.Fatalf("platform = %v, tun_supported = %v on %s", st["platform"], st["tun_supported"], runtime.GOOS)
+	}
 }
 
 func TestHandleConnectValidation(t *testing.T) {
@@ -185,6 +189,13 @@ func TestHandleCleanupOfflineAndOnline(t *testing.T) {
 	onlineSrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("online GET /api/status = %d, want 200", rec.Code)
+	}
+	var online map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &online); err != nil {
+		t.Fatal(err)
+	}
+	if online["platform"] != runtime.GOOS || online["tun_supported"] != (runtime.GOOS == "linux") {
+		t.Fatalf("online platform = %v, tun_supported = %v", online["platform"], online["tun_supported"])
 	}
 }
 

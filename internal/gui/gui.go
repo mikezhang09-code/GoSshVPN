@@ -113,6 +113,19 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// tunSupported says whether this build has TUN mode (full VPN, kill
+// switch, route cleanup). The page hides those controls when it is
+// false, which is on Windows: proxy mode only.
+const tunSupported = runtime.GOOS == "linux"
+
+// daemonStartCmd is how to start the daemon on this platform.
+func daemonStartCmd() string {
+	if runtime.GOOS == "windows" {
+		return "sshvpn start"
+	}
+	return "sudo sshvpn daemon"
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	online := s.client.Ping()
 	if !online {
@@ -121,6 +134,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"socket_path":    s.client.SocketPath(),
 			"state":          "offline",
 			"active_profile": s.store.Active(),
+			"platform":       runtime.GOOS,
+			"tun_supported":  tunSupported,
 		})
 		return
 	}
@@ -131,6 +146,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"daemon_online":    true,
+		"platform":         runtime.GOOS,
+		"tun_supported":    tunSupported,
 		"socket_path":      s.client.SocketPath(),
 		"state":            st.State,
 		"active_profile":   st.ActiveProfile,
@@ -355,7 +372,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.client.Ping() {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "sshvpn daemon is offline; start it with: sudo sshvpn daemon"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "sshvpn daemon is offline; start it with: " + daemonStartCmd()})
 		return
 	}
 	st, err := s.client.Connect(req.Profile, req.Mode)

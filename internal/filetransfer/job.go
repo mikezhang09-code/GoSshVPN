@@ -387,13 +387,14 @@ func (j *Job) ensureFolders(ctx context.Context, plan *transferPlan, dst Side, t
 	for i := range plan.folders {
 		folders = append(folders, &plan.folders[i])
 	}
+	ops := destOps(j.dir)
 	sort.SliceStable(folders, func(a, b int) bool {
-		return strings.Count(folders[a].dest, "/") < strings.Count(folders[b].dest, "/")
+		return ops.Depth(folders[a].dest) < ops.Depth(folders[b].dest)
 	})
 	for start := 0; start < len(folders); {
-		depth := strings.Count(folders[start].dest, "/")
+		depth := ops.Depth(folders[start].dest)
 		end := start
-		for end < len(folders) && strings.Count(folders[end].dest, "/") == depth {
+		for end < len(folders) && ops.Depth(folders[end].dest) == depth {
 			end++
 		}
 		var wg sync.WaitGroup

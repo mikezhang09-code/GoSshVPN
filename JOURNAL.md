@@ -5,6 +5,54 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2027-01-01 — Windows GUI polish, profiles shared between processes (0.22.0-windows-gui)
+
+- **The GUI knows the platform.** `/api/status` now reports `platform`
+  and `tun_supported`. On Windows the page hides the TUN controls (the
+  Proxy/TUN switch, the TUN default in Add VPS, the route-cleanup card)
+  and always connects in proxy mode, so a profile imported from Linux
+  with TUN as its default still connects from the GUI. The "daemon
+  offline" hints say `sshvpn start` on Windows (GUI banner, GUI error,
+  CLI `connect`) instead of `sudo sshvpn daemon`.
+- **`sshvpn start` opens the GUI** in the default browser once it
+  answers (`--no-open` to skip). Double-clicking `sshvpn.exe` (a
+  console owned by this process alone, `GetConsoleProcessList`) runs
+  `start` and keeps the window up for a few seconds. `autostart on` now
+  registers `start --no-open`, so logon doesn't open a browser.
+- **Bug, both platforms: the GUI's profile list was read once at
+  startup.** The GUI process had its own `profiles.Store`, loaded when
+  it started. Profiles added or changed later through the daemon (which
+  is where the GUI's own Add VPS goes while the daemon runs), the CLI
+  or the TUI were missing from its Files view and Test button ("profile
+  not found"), engine or key changes were ignored there, and a GUI save
+  with the daemon offline could write its stale list over the file.
+  `Store` now re-reads the file at the start of every call when its
+  modification time or size changed since the store last read or wrote
+  it; a damaged or missing file keeps what is in memory. New test with
+  two stores on one file.
+- **File transfer on Windows, checked.** The code was already
+  platform-aware (remote paths always `/`, local paths by the OS rules,
+  `pathOps`), but Windows CI only covered one 8 MB file each way: the
+  SFTP integration tests skip there (no `sftp-server`). The live
+  Windows test now also sends a folder tree (a folder name with a space,
+  Chinese and accented names, an empty file) up and back and compares
+  every file, checks that a conflict without a flag is skipped and the
+  remote file kept, for both engines, and drives the GUI Files API:
+  local listing with Windows paths and parent, remote listing, and a
+  folder download through `/api/files/transfer`. Still not covered on
+  Windows: resuming an interrupted transfer (the logic is shared and
+  tested on Linux).
+- **Bug found by that test: downloading a folder with subfolders failed
+  on Windows.** `ensureFolders` creates folders depth by depth so parents
+  exist first, but measured depth by counting `/`. A download's
+  destination is a local path, which uses `\` on Windows, so every folder
+  counted as depth 0 and all were made at once: children failed with
+  "The system cannot find the path specified" and their files were
+  skipped as problems. Uploads (remote paths, always `/`) and everything
+  on Linux were fine. `pathOps.Depth` counts the side's own separators
+  (both `\` and `/` for local Windows paths). New tests: nested local
+  folders listed children first, and `Depth` on each kind of path.
+
 ## 2027-01-01 — Export and import of VPS profiles (0.21.0-profile-export)
 
 Setting up a profile (endpoint, an authorized key, the pinned host key,

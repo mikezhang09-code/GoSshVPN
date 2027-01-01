@@ -86,6 +86,26 @@
     });
   });
 
+  // Windows builds have proxy mode only: hide the TUN controls (mode
+  // toggle, TUN default in Add VPS, route cleanup) once the server says
+  // so. Runs on every status poll but changes the page only once.
+  let platformApplied = false;
+  function daemonStartCmd() {
+    return state.status.platform === "windows" ? "sshvpn start" : "sudo sshvpn daemon";
+  }
+  function applyPlatform(st) {
+    if (platformApplied || !st || st.platform === undefined) return;
+    platformApplied = true;
+    $("daemon-start-cmd").textContent = daemonStartCmd();
+    if (st.tun_supported !== false) return;
+    $("mode-toggle").classList.add("hidden");
+    $("recovery-card").classList.add("hidden");
+    const tunOpt = $("mode-input").querySelector('option[value="tun"]');
+    if (tunOpt) tunOpt.remove();
+    state.selectedMode = "proxy";
+    renderModeButtons();
+  }
+
   function renderModeButtons() {
     $("mode-proxy").classList.toggle("active", state.selectedMode === "proxy");
     $("mode-tun").classList.toggle("active", state.selectedMode === "tun");
@@ -95,7 +115,7 @@
   $("power-btn").addEventListener("click", async () => {
     if (state.busy) return;
     if (!state.status.daemon_online) {
-      toast("Daemon is offline. Start it with: sudo sshvpn daemon", true);
+      toast("Daemon is offline. Start it with: " + daemonStartCmd(), true);
       return;
     }
     if (state.status.state === "connected") {
@@ -399,11 +419,11 @@
       btn.className = "power-btn " + (st.state || "disconnected");
       if (!online) {
         $("conn-state").textContent = "Daemon Offline";
-        $("conn-sub").textContent = "Start sshvpn daemon to connect";
+        $("conn-sub").textContent = "Start it with: " + daemonStartCmd();
       } else if (st.state === "connected") {
         $("conn-state").textContent = `Connected — ${st.active_profile}`;
         $("conn-sub").textContent = `${st.user}@${st.host}:${st.port} · ${st.disconnects || 0} disconnects`;
-        state.selectedMode = st.mode || "proxy";
+        state.selectedMode = st.tun_supported === false ? "proxy" : (st.mode || "proxy");
         renderModeButtons();
       } else if (st.state === "error") {
         $("conn-state").textContent = "Connection Error";
@@ -853,6 +873,7 @@
         api("/api/logs"),
       ]);
       state.status = st;
+      applyPlatform(st);
       state.vps = vpsResp.profiles || [];
       state.activeProfile = vpsResp.active || "";
       state.logs = logsResp.lines || [];

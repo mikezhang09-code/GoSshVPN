@@ -388,7 +388,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status [-c config.json] [--json]` | Asks the daemon first: whether the VPN is connected, which VPS (`user@host:port`), mode, uptime, healthy tunnels, listen addresses and traffic; when disconnected, the default VPS and any last error. Also reports a legacy `sshvpn up -c config.json` instance if one is running (the default `config.json` is only checked when it exists). |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.21.0-profile-export`). |
+| `sshvpn version` | Print the version (`0.22.0-windows-gui`). |
 
 Daemon / multi-VPS commands:
 
@@ -411,9 +411,9 @@ Daemon / multi-VPS commands:
 | `sshvpn get <name> <remote-path...> <local-dir>` | Download files or folders over a separate SFTP connection; conflict flags have the same meaning. |
 | `sshvpn disconnect` | Disconnect the active daemon session. |
 | `sshvpn logs [-n 50]` | Show recent daemon logs. |
-| `sshvpn start [--no-gui] [--listen 127.0.0.1:18080]` | Windows: run the daemon and the web GUI as hidden background processes of the current user (logs in `%LocalAppData%\sshvpn`). On Linux use systemd. |
+| `sshvpn start [--no-gui] [--no-open] [--listen 127.0.0.1:18080]` | Windows: run the daemon and the web GUI as hidden background processes of the current user (logs in `%LocalAppData%\sshvpn`), then open the GUI in the browser. Double-clicking `sshvpn.exe` does the same. On Linux use systemd. |
 | `sshvpn stop` | Windows: disconnect, then stop the processes `sshvpn start` started. |
-| `sshvpn autostart on\|off\|status` | Windows: run `sshvpn start` at logon (a per-user `Run` registry entry). |
+| `sshvpn autostart on\|off\|status` | Windows: run `sshvpn start --no-open` at logon (a per-user `Run` registry entry). |
 
 ## Config reference (`config.json`)
 
@@ -498,8 +498,12 @@ Download `sshvpn-<version>-windows-amd64.zip` (or `-arm64`) from the
 and unpack it, or build it yourself on any machine with Go:
 `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o sshvpn.exe .`
 
+Double-clicking `sshvpn.exe` starts it: the daemon and the web GUI
+run in the background and the GUI opens in the default browser. The
+same from a terminal:
+
 ```powershell
-.\sshvpn.exe start                      # daemon + GUI in the background
+.\sshvpn.exe start                      # daemon + GUI in the background, opens the GUI
 .\sshvpn.exe vps add tokyo --host 203.0.113.10 --gen-key
 .\sshvpn.exe vps pubkey tokyo           # authorize it on the VPS
 # ... or bring your Linux profiles over instead of adding them again:
@@ -527,12 +531,16 @@ How it differs from Linux:
 - **Not on Windows:** TUN mode (`connect --mode tun` is refused before
   the running session is touched), the kill switch, system DNS
   handling, `cleanup` (nothing to clean) and the terminal UI (use the
-  web GUI; `sshvpn gui` opens it in the default browser).
+  web GUI). The GUI hides the TUN controls (mode switch, TUN default
+  in Add VPS, route cleanup) and always connects in proxy mode, so a
+  profile imported from Linux with TUN as its default still connects.
 - **Using it:** point apps or the system proxy (Settings → Network →
   Proxy, `127.0.0.1:8080`) at the local proxies, as with proxy mode on
   Linux. System DNS is not changed.
-- **Autostart** runs `sshvpn start` from the per-user `Run` key; a
-  console window may flash briefly at logon.
+- **Autostart** runs `sshvpn start --no-open` from the per-user `Run`
+  key, so no browser opens at logon; a console window may flash
+  briefly. Run `autostart on` again to update an entry made by 0.21 or
+  earlier, which opened the browser.
 
 ## Deploy to a new machine
 

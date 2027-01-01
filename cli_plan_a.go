@@ -634,7 +634,7 @@ func cmdConnect(args []string) {
 
 	client := control.NewClient(*sockPath)
 	if !client.Ping() {
-		fmt.Fprintf(os.Stderr, "daemon is not running at %s; start it with: sudo sshvpn daemon\n", *sockPath)
+		fmt.Fprintf(os.Stderr, "daemon is not running at %s; start it with: %s\n", *sockPath, daemonStartCmd)
 		os.Exit(1)
 	}
 	st, err := client.Connect(name, *mode)

@@ -212,10 +212,55 @@ func DefaultPath() string {
 }
 
 // Store provides thread-safe CRUD persistence over a profiles.json file.
+// Several processes share the file (the daemon, the GUI, the CLI), so
+// each call first re-reads it when it changed since this store last
+// read or wrote it.
 type Store struct {
-	mu   sync.Mutex
-	path string
-	data fileData
+	mu    sync.Mutex
+	path  string
+	data  fileData
+	stamp fileStamp
+}
+
+// fileStamp identifies one version of the profiles file.
+type fileStamp struct {
+	ok   bool
+	mod  time.Time
+	size int64
+}
+
+func statStamp(path string) fileStamp {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	return fileStamp{ok: true, mod: fi.ModTime(), size: fi.Size()}
+}
+
+func (a fileStamp) same(b fileStamp) bool {
+	return a.ok == b.ok && a.mod.Equal(b.mod) && a.size == b.size
+}
+
+// refreshLocked re-reads the file when another process changed it. A
+// missing file, or one that can't be read or parsed, keeps the data in
+// memory.
+func (s *Store) refreshLocked() {
+	st := statStamp(s.path)
+	if !st.ok || st.same(s.stamp) {
+		return
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return
+	}
+	var d fileData
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &d); err != nil {
+			return
+		}
+	}
+	s.data = d
+	s.stamp = st
 }
 
 // Open loads the profile store at path (creating an empty store in memory
@@ -224,7 +269,7 @@ func Open(path string) (*Store, error) {
 	if path == "" {
 		path = DefaultPath()
 	}
-	s := &Store{path: path}
+	s := &Store{path: path, stamp: statStamp(path)}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -246,6 +291,7 @@ func Open(path string) (*Store, error) {
 func (s *Store) ImportLegacyConfig(cfgPath string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	if len(s.data.Profiles) > 0 {
 		return nil
 	}
@@ -288,6 +334,7 @@ func (s *Store) Path() string { return s.path }
 func (s *Store) List() ([]Profile, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	out := make([]Profile, len(s.data.Profiles))
 	for i, p := range s.data.Profiles {
 		out[i] = p.Defaults()
@@ -300,6 +347,7 @@ func (s *Store) List() ([]Profile, string) {
 func (s *Store) Get(name string) (Profile, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	for _, p := range s.data.Profiles {
 		if p.Name == name {
 			return p.Defaults(), true
@@ -312,6 +360,7 @@ func (s *Store) Get(name string) (Profile, bool) {
 func (s *Store) Active() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	return s.data.Active
 }
 
@@ -319,6 +368,7 @@ func (s *Store) Active() string {
 func (s *Store) SetActive(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	found := false
 	for _, p := range s.data.Profiles {
 		if p.Name == name {
@@ -357,6 +407,7 @@ func (s *Store) Upsert(p Profile) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	updated := false
 	for i := range s.data.Profiles {
 		if s.data.Profiles[i].Name == p.Name {
@@ -378,6 +429,7 @@ func (s *Store) Upsert(p Profile) error {
 func (s *Store) Remove(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	idx := -1
 	for i, p := range s.data.Profiles {
 		if p.Name == name {
@@ -403,6 +455,7 @@ func (s *Store) Remove(name string) error {
 func (s *Store) SetSSHOnly(name string, on bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	for i := range s.data.Profiles {
 		if s.data.Profiles[i].Name == name {
 			s.data.Profiles[i].SSHOnly = on
@@ -420,6 +473,7 @@ func (s *Store) SetEngine(name, engine string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	for i := range s.data.Profiles {
 		if s.data.Profiles[i].Name == name {
 			s.data.Profiles[i].Engine = engine
@@ -446,6 +500,7 @@ func (s *Store) SetEngine(name, engine string) error {
 func (s *Store) UpdateRTT(name string, rttMs int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 	for i := range s.data.Profiles {
 		if s.data.Profiles[i].Name == name {
 			s.data.Profiles[i].LastRTTMs = rttMs
@@ -475,6 +530,7 @@ func (s *Store) saveLocked() error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	s.stamp = statStamp(s.path)
 	return nil
 }
 

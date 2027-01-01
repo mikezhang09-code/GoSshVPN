@@ -1,6 +1,7 @@
 package filetransfer
 
 import (
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -49,6 +50,21 @@ func (o pathOps) sep() string {
 		return "/"
 	}
 	return string(filepath.Separator)
+}
+
+// Depth counts the separators in p, so a folder sorts after its parent.
+// Local paths on Windows may use "\" or "/".
+func (o pathOps) Depth(p string) int {
+	if o.remote {
+		return strings.Count(p, "/")
+	}
+	n := 0
+	for i := 0; i < len(p); i++ {
+		if os.IsPathSeparator(p[i]) {
+			n++
+		}
+	}
+	return n
 }
 
 // HasPrefix reports whether value is prefix or lies inside it.

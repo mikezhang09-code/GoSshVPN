@@ -37,3 +37,6 @@ func readSecret(prompt string) (string, error) {
 	fmt.Fprint(os.Stderr, prompt)
 	return readLineFrom(os.Stdin)
 }
+
+// daemonStartCmd is the command that starts the daemon here, for hints.
+const daemonStartCmd = "sudo sshvpn daemon"

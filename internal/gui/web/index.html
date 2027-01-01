@@ -30,7 +30,7 @@
     <main class="main">
       <div id="toast" class="toast hidden"></div>
       <div id="offline-banner" class="banner hidden">
-        <span><strong>Daemon offline.</strong> Start it in a terminal to connect: <code>sudo sshvpn daemon</code></span>
+        <span><strong>Daemon offline.</strong> Start it in a terminal to connect: <code id="daemon-start-cmd">sudo sshvpn daemon</code></span>
       </div>
 
       <!-- VIEW 1: CONNECTION -->
@@ -54,7 +54,7 @@
             </div>
           </div>
           <div class="hero-right">
-            <div class="segmented" role="group" aria-label="VPN Mode">
+            <div id="mode-toggle" class="segmented" role="group" aria-label="VPN Mode">
               <button id="mode-proxy" class="seg-btn active" data-mode="proxy">Proxy Only</button>
               <button id="mode-tun" class="seg-btn" data-mode="tun">Full VPN (TUN)</button>
             </div>
@@ -202,7 +202,7 @@
         <div class="card">
           <pre id="log-output" class="log-box">No logs yet.</pre>
         </div>
-        <div class="card recovery-card">
+        <div id="recovery-card" class="card recovery-card">
           <div>
             <h3>Network Recovery</h3>
             <p class="muted">If a previous TUN run crashed with the kill switch armed, restore the default route and disarm nftables.</p>

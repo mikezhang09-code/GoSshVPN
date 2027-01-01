@@ -14,6 +14,26 @@ function Run {
     if ($LASTEXITCODE -ne 0) { throw "sshvpn $($args -join ' ') exited $LASTEXITCODE" }
 }
 function Procs($name) { @(Get-Process -Name $name -ErrorAction SilentlyContinue) }
+function B64($s) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }
+function FromB64($s) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
+function Fresh-Dir($p) {
+    Remove-Item -Recurse -Force -LiteralPath $p -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $p | Out-Null
+}
+# Compare-Tree checks that folder $b holds the same files as $a.
+function Compare-Tree($a, $b, $label) {
+    $fa = @(Get-ChildItem -Recurse -File -LiteralPath $a)
+    $fb = @(Get-ChildItem -Recurse -File -LiteralPath $b)
+    if ($fa.Count -ne $fb.Count) { Fail "${label}: $($fb.Count) files, want $($fa.Count)"; return }
+    foreach ($f in $fa) {
+        $rel = $f.FullName.Substring($a.Length)
+        $g = Join-Path $b $rel
+        if (-not (Test-Path -LiteralPath $g)) { Fail "${label}: $rel is missing"; continue }
+        if ((Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $g).Hash) { Fail "${label}: $rel differs" }
+    }
+    Write-Host "${label}: $($fa.Count) files match"
+}
+$guiURL = 'http://127.0.0.1:18080'
 
 foreach ($v in 'CI_HOST', 'CI_KEY', 'CI_KNOWN_HOSTS') {
     if (-not [Environment]::GetEnvironmentVariable($v)) { throw "$v is not set" }
@@ -30,11 +50,15 @@ Run version
 
 try {
     Step 'start (daemon + GUI in the background)'
-    Run start
-    $gui = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:18080/' -TimeoutSec 10
+    Run start --no-open
+    $gui = Invoke-WebRequest -UseBasicParsing -Uri "$guiURL/" -TimeoutSec 10
     if ($gui.StatusCode -ne 200) { Fail "GUI answered $($gui.StatusCode)" }
+    $st = Invoke-RestMethod -Uri "$guiURL/api/status" -TimeoutSec 10
+    if ($st.platform -ne 'windows' -or $st.tun_supported -ne $false) { Fail "GUI status: platform=$($st.platform) tun_supported=$($st.tun_supported)" }
     Run autostart on
-    Run autostart status
+    $as = (& $exe autostart status) -join "`n"
+    Write-Host $as
+    if ($as -notmatch 'start --no-open') { Fail 'autostart does not run start --no-open' }
     Run autostart off
 
     Step 'add the CI VPS'
@@ -95,6 +119,66 @@ try {
         $a = (Get-FileHash $src).Hash
         $b = (Get-FileHash (Join-Path $dl $name)).Hash
         if ($a -ne $b) { Fail "SFTP round trip changed the file ($engine)" } else { Write-Host "SHA256 match $a" }
+
+        Step "engine ${engine}: SFTP folder tree (spaces, non-ASCII names, empty file)"
+        $uni = "$([char]0x6DF1)$([char]0x5C42) $([char]0x00FC)n$([char]0x00EF)code"
+        $notesName = "notes $([char]0x00E9).txt"
+        $treeName = "tree-$engine"
+        $tree = Join-Path $env:RUNNER_TEMP $treeName
+        Fresh-Dir $tree
+        $deep = Join-Path (Join-Path $tree 'sub dir') $uni
+        New-Item -ItemType Directory -Force $deep | Out-Null
+        $bytes = New-Object byte[] (1MB)
+        [Random]::new().NextBytes($bytes)
+        [IO.File]::WriteAllBytes((Join-Path $tree 'top.bin'), $bytes)
+        $notes = Join-Path (Join-Path $tree 'sub dir') $notesName
+        [IO.File]::WriteAllText($notes, "first`n")
+        [IO.File]::WriteAllBytes((Join-Path $deep 'empty.txt'), [byte[]]@())
+        Run put ci $tree /upload --replace
+        $back = Join-Path $env:RUNNER_TEMP "back-$engine"
+        Fresh-Dir $back
+        Run get ci "/upload/$treeName" $back --replace
+        Compare-Tree $tree (Join-Path $back $treeName) "tree ($engine)"
+
+        Step "engine ${engine}: a conflict without a flag is skipped"
+        [IO.File]::WriteAllText($notes, "second`n")
+        $out = (& $exe put ci $tree /upload 2>&1) -join "`n"
+        Write-Host $out
+        if ($LASTEXITCODE -ne 0) { Fail "put without a conflict flag exited $LASTEXITCODE" }
+        if ($out -notmatch 'Copied 0, skipped [1-9]') { Fail 'put without a flag did not skip the existing files' }
+        $back2 = Join-Path $env:RUNNER_TEMP "back2-$engine"
+        Fresh-Dir $back2
+        Run get ci "/upload/$treeName/sub dir" $back2 --replace
+        $got = [IO.File]::ReadAllText((Join-Path (Join-Path $back2 'sub dir') $notesName))
+        if ($got -ne "first`n") { Fail "a skipped file was overwritten ($engine)" } else { Write-Host 'existing file kept' }
+
+        if ($engine -eq 'native') {
+            Step 'GUI Files API: Windows local paths, remote listing, download'
+            $loc = Invoke-RestMethod -Uri "$guiURL/api/files/local?path=$([Uri]::EscapeDataString((B64 $tree)))" -TimeoutSec 20
+            $names = @($loc.entries | ForEach-Object { FromB64 $_.name_b64 })
+            if (-not ($names -contains 'top.bin' -and $names -contains 'sub dir')) { Fail "local listing: $($names -join ', ')" }
+            $subPath = FromB64 (@($loc.entries | Where-Object { (FromB64 $_.name_b64) -eq 'sub dir' })[0].path_b64)
+            if ($subPath -ne (Join-Path $tree 'sub dir')) { Fail "local entry path is $subPath" }
+            if ((FromB64 $loc.parent_path_b64) -ne (Split-Path $tree)) { Fail "local parent is $(FromB64 $loc.parent_path_b64)" }
+            $rem = Invoke-RestMethod -Uri "$guiURL/api/files/remote?profile=ci&path=$([Uri]::EscapeDataString((B64 "/upload/$treeName/sub dir")))" -TimeoutSec 60
+            $rnames = @($rem.listing.entries | ForEach-Object { FromB64 $_.name_b64 })
+            if (-not ($rnames -contains $uni -and $rnames -contains $notesName)) { Fail "remote listing: $($rnames -join ', ')" }
+            $guiDl = Join-Path $env:RUNNER_TEMP 'gui-dl'
+            Fresh-Dir $guiDl
+            $body = @{ profile = 'ci'; direction = 'download'; sources_b64 = @(B64 "/upload/$treeName"); dest_dir_b64 = (B64 $guiDl) } | ConvertTo-Json
+            Invoke-RestMethod -Method Post -Uri "$guiURL/api/files/transfer" -Headers @{ Origin = $guiURL } -ContentType 'application/json' -Body $body -TimeoutSec 20 | Out-Null
+            $deadline = (Get-Date).AddSeconds(120)
+            do {
+                Start-Sleep -Milliseconds 500
+                $ts = Invoke-RestMethod -Uri "$guiURL/api/files/transfer" -TimeoutSec 20
+            } while ($ts.running -and (Get-Date) -lt $deadline)
+            if ($ts.running) { Fail 'GUI download still running after 120s' }
+            elseif ($ts.error) { Fail "GUI download: $($ts.error)" }
+            else {
+                Write-Host "GUI download: copied $($ts.summary.copied), skipped $($ts.summary.skipped)"
+                Compare-Tree (Join-Path $back $treeName) (Join-Path $guiDl $treeName) 'GUI download'
+            }
+        }
 
         if ($engine -eq 'openssh') {
             Step 'openssh: ssh.exe children die with a killed daemon (job object)'

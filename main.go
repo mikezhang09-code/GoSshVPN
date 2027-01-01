@@ -46,10 +46,14 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.21.0-profile-export"
+const version = "0.22.0-windows-gui"
 
 func main() {
 	if len(os.Args) < 2 {
+		if launchedFromExplorer() {
+			doubleClickStart()
+			return
+		}
 		usage()
 		os.Exit(2)
 	}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,8 +18,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"sshvpn/internal/control"
+	"sshvpn/internal/gui"
 	"sshvpn/internal/proc"
 )
 
@@ -89,6 +92,7 @@ func livePID(path string) int {
 func cmdStart(args []string) {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
 	noGUI := fs.Bool("no-gui", false, "start only the daemon, not the web GUI")
+	noOpen := fs.Bool("no-open", false, "do not open the GUI in the browser")
 	listen := fs.String("listen", "127.0.0.1:18080", "GUI listen address")
 	_ = fs.Parse(args)
 
@@ -126,16 +130,58 @@ func cmdStart(args []string) {
 		return
 	}
 	if pid := livePID(filepath.Join(dir, "gui.pid")); pid != 0 {
-		fmt.Printf("GUI: already running (pid %d)\n", pid)
-		return
+		fmt.Printf("GUI: already running (pid %d) at http://%s\n", pid, *listen)
+	} else {
+		pid, err := spawnHidden(exe, []string{"gui", "--no-open", "--listen", *listen}, filepath.Join(dir, "gui.log"))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "start GUI: %v\n", err)
+			os.Exit(1)
+		}
+		writeBGPID(filepath.Join(dir, "gui.pid"), pid)
+		fmt.Printf("GUI: started (pid %d) at http://%s\n", pid, *listen)
 	}
-	pid, err := spawnHidden(exe, []string{"gui", "--no-open", "--listen", *listen}, filepath.Join(dir, "gui.log"))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "start GUI: %v\n", err)
-		os.Exit(1)
+	if !*noOpen {
+		openWhenUp("http://" + *listen + "/")
 	}
-	writeBGPID(filepath.Join(dir, "gui.pid"), pid)
-	fmt.Printf("GUI: started (pid %d) at http://%s\n", pid, *listen)
+}
+
+// openWhenUp opens url in the default browser once the GUI answers,
+// waiting up to 10 seconds for a GUI that was just started.
+func openWhenUp(url string) {
+	hc := &http.Client{Timeout: time.Second}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		resp, err := hc.Get(url)
+		if err == nil {
+			resp.Body.Close()
+			gui.OpenBrowser(url)
+			return
+		}
+		if time.Now().After(deadline) {
+			fmt.Fprintf(os.Stderr, "GUI did not answer at %s; open it yourself later\n", url)
+			return
+		}
+	}
+}
+
+// launchedFromExplorer reports whether this process owns its console
+// alone, which is the case when sshvpn.exe was double-clicked (a
+// terminal would also be attached to the console).
+func launchedFromExplorer() bool {
+	var pids [2]uint32
+	n, _, _ := procGetConsoleProcessList.Call(uintptr(unsafe.Pointer(&pids[0])), 2)
+	return n == 1
+}
+
+var procGetConsoleProcessList = syscall.NewLazyDLL("kernel32.dll").NewProc("GetConsoleProcessList")
+
+// doubleClickStart is what a double-click on sshvpn.exe does: start the
+// daemon and GUI in the background and open the GUI, then keep the
+// console open for a moment so the result can be read.
+func doubleClickStart() {
+	fmt.Println("sshvpn " + version + ": starting the daemon and the web GUI in the background.")
+	cmdStart(nil)
+	fmt.Println("\nYou can close this window. Stop sshvpn later with: sshvpn stop")
+	time.Sleep(8 * time.Second)
 }
 
 func cmdStop(args []string) {
@@ -199,7 +245,7 @@ func cmdAutostart(args []string) {
 			fmt.Fprintf(os.Stderr, "find sshvpn.exe: %v\n", err)
 			os.Exit(1)
 		}
-		cmdline := `"` + exe + `" start`
+		cmdline := `"` + exe + `" start --no-open`
 		if out, err := exec.Command("reg", "add", runKey, "/v", runValue, "/t", "REG_SZ", "/d", cmdline, "/f").CombinedOutput(); err != nil {
 			fmt.Fprintf(os.Stderr, "autostart on: %v: %s\n", err, strings.TrimSpace(string(out)))
 			os.Exit(1)

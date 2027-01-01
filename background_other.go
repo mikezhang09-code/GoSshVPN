@@ -17,3 +17,7 @@ func linuxUseSystemd(cmd string) {
 	fmt.Fprintf(os.Stderr, "sshvpn %s is for Windows; on Linux run the daemon and GUI with systemd (sshvpnd and sshvpn-gui, see README)\n", cmd)
 	os.Exit(2)
 }
+
+// launchedFromExplorer is the Windows double-click check; never on Linux.
+func launchedFromExplorer() bool { return false }
+func doubleClickStart()          {}
