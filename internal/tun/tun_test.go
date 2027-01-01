@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -593,6 +594,9 @@ func writeOwnerState(t *testing.T, pid int) string {
 }
 
 func TestStateOwnerAliveAt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TUN state files are Linux-only")
+	}
 	// Missing file: no owner.
 	if alive, pid := stateOwnerAliveAt(filepath.Join(t.TempDir(), "missing")); alive || pid != 0 {
 		t.Fatalf("stateOwnerAliveAt(missing) = (%v, %d), want (false, 0)", alive, pid)

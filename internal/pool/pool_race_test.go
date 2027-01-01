@@ -23,6 +23,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -111,7 +112,12 @@ func runDialSideRace(t *testing.T, resetDelay time.Duration, iterations int) (su
 const dialSideResetDelay = 5 * time.Microsecond
 
 func TestInflightGenAtomicDialSide(t *testing.T) {
-	const iterations = 5000
+	iterations := 5000
+	if runtime.GOOS == "windows" {
+		// Each iteration dials loopback; Windows runs out of
+		// ephemeral ports (TIME_WAIT) well before 5000.
+		iterations = 1500
+	}
 	succeeded, relaunched, missedReset, leaked := runDialSideRace(t, dialSideResetDelay, iterations)
 	t.Logf("dial-side race: %d iterations, %d dials succeeded, %d relaunched-during-dial, %d resets missed, %d leaked counts",
 		iterations, succeeded, relaunched, missedReset, leaked)

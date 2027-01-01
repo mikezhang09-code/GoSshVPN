@@ -31,6 +31,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -121,7 +123,11 @@ func cmdSSH(args []string) {
 	// ssh so job control, signals, resize and the exit code are ssh's
 	// own. Anything else (piped stdin, or a remote command) runs ssh
 	// as a child with stdio attached and propagates its exit code.
-	if len(remote) == 0 {
+	// Windows cannot replace a process image, so there ssh always
+	// runs as a child; Ctrl+C then belongs to ssh, not to sshvpn.
+	if runtime.GOOS == "windows" {
+		signal.Ignore(os.Interrupt)
+	} else if len(remote) == 0 {
 		if st, err := os.Stdin.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) != 0 {
 			if err := syscall.Exec(sshPath, sshArgs, os.Environ()); err != nil {
 				fmt.Fprintf(os.Stderr, "exec ssh: %v\n", err)

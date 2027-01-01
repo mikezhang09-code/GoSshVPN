@@ -1,3 +1,5 @@
+//go:build !windows
+
 package tui
 
 // Files tab: dual-pane local/remote browsing with upload/download,

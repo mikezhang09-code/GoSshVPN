@@ -50,7 +50,7 @@ func TestSSHArgsHostKeyCheckingModes(t *testing.T) {
 			// config file, key and host-key policy explicit,
 			// known_hosts left at its default.
 			joined := strings.Join(args, " ")
-			for _, want := range []string{"-F /dev/null", "-N", "-D 127.0.0.1:22000",
+			for _, want := range []string{"-F " + os.DevNull, "-N", "-D 127.0.0.1:22000",
 				"-o BatchMode=yes", "-o IdentitiesOnly=yes", "-o ExitOnForwardFailure=yes",
 				"-i /nonexistent/key", "-p 22", "root@203.0.113.10"} {
 				if !strings.Contains(joined, want) {

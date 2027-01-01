@@ -5,6 +5,86 @@ design decisions, audits, bugs found live, and what was verified
 where. [README.md](README.md) is the user manual; this file is
 the history behind it.
 
+## 2027-01-01 — Proxy mode on Windows, and CI (0.20.0-windows-proxy)
+
+`sshvpn.exe` now builds and runs on Windows 10 1803+/11 (amd64, arm64)
+in proxy mode: SOCKS5, HTTP proxy, DNS, the daemon, CLI, web GUI,
+`sshvpn ssh` and `put`/`get`, as a normal user with no service, driver
+or admin rights. TUN mode, the kill switch, sysdns and the TUI stay
+Linux-only. Same repo, same packages: 17 of 23 packages already built
+for Windows; the rest were split by filename (`_linux.go` /
+`_windows.go`) so the Linux code paths are unchanged.
+
+- **Process handling:** `proc` reads liveness with OpenProcess and the
+  image path with QueryFullProcessImageNameW (Windows cannot cheaply
+  read another process's arguments, so an `ssh.exe` never matches the
+  pool signature; `sshvpn.exe` does). `pool` puts every `ssh.exe` child
+  into one kill-on-close job object whose handle is never closed, the
+  Windows counterpart of Pdeathsig (children die with sshvpn, crash
+  included), starts it without a console window, and stops it with a
+  kill (no SIGTERM for console programs).
+- **TUN on Windows:** `tun.CheckSupported()` fails; `Manager.Connect`
+  refuses a TUN connect before tearing down the running session, the
+  legacy `up` refuses before starting the pool, and `cleanup` has
+  nothing to do. Proxy mode's network-change watcher has a Windows
+  fingerprint built from the standard library (route choice via a UDP
+  "connect", plus up interfaces and their addresses) instead of `ip`.
+- **Defaults and paths:** the default engine (`config.DefaultEngine`)
+  is `native` on Windows, so no `ssh.exe` is needed; the platform
+  default is what an unset engine means and is stored as unset.
+  Control socket, logs and pid files in `%LocalAppData%\sshvpn`
+  (AF_UNIX works on Windows 10 1803+), profiles in
+  `%AppData%\sshvpn`, keys and known_hosts under `%USERPROFILE%\.ssh`,
+  system known_hosts in `%ProgramData%\ssh`. `-F` uses `os.DevNull`
+  (`NUL`). `sshvpn ssh` runs ssh.exe as a child (no exec on Windows);
+  SFTP over OpenSSH runs `ssh` from PATH instead of `/usr/bin/ssh`.
+  The control server dials before removing a stale socket instead of
+  stat-ing it (stat can fail on a Windows socket file).
+- **Background mode (new commands):** `sshvpn start [--no-gui]` runs
+  the daemon and GUI as hidden processes that leave the caller's job
+  object when allowed, `sshvpn stop` disconnects and stops them (pid
+  files checked against the image name), `sshvpn autostart on|off|status`
+  manages a per-user `Run` entry. A Task Scheduler entry was the plan;
+  the Run key needs no XML or elevation and does the same job. On Linux
+  these commands point to systemd.
+- **Bugs found on the way (both platforms' code, Windows-visible):**
+  file transfer split and joined destination paths with `filepath`,
+  which on Windows would turn an upload's remote `/upload/x` into
+  `\upload\x`; paths now go through `pathOps` (slash rules for the
+  remote side, OS rules for the local side; identical on Linux). The
+  GUI's remote listing computed its parent folder the same way (fixed).
+  `Store.SetEngine` now clears an engine carried in an imported Base
+  config, so choosing the default (stored as unset) cannot let Base's
+  value come back: a latent Linux bug too, for a profile imported from
+  a config with `ssh.engine` set.
+- **CI (new, `.github/workflows/ci.yml`):** Linux job (gofmt; vet,
+  including `-tags livevps` and GOOS=windows; cross builds for
+  linux/amd64, arm64, riscv64 and windows/amd64, arm64; `go test -race`
+  with openssh-server installed so the sshd and SFTP integration tests
+  run) and Windows job (vet, `go test ./...`, builds the
+  `sshvpn-windows-amd64` artifact). Test changes for Windows: the fake
+  ssh is a copy of the test binary named `ssh.exe` that an init func
+  turns into the fake (before the test flags are parsed), and it idles
+  with a sleep loop (a bare `select{}` trips the deadlock detector
+  when it is the only goroutine); tests of Linux-only features
+  (`/proc` argv, TUN state, the SO_REUSEPORT fake DNS, udpgw) skip on
+  Windows; a job-object test replaces the Pdeathsig test there.
+- **Live test on the Windows runner (`windows-live`):** runs
+  `.github/scripts/windows-live.ps1` against vultr-free on demand
+  (workflow_dispatch or `[live]` in a pushed commit message, never for
+  pull requests), with a CI-only key in repo secrets and a dedicated
+  `sshvpnci` user on vultr-free: SFTP-only in a chroot
+  (`ForceCommand internal-sftp`, `/srv/sshvpn-ci`), no PTY, forwarding
+  only to 1.1.1.1:443/80/53 and 8.8.8.8:53
+  (`/etc/ssh/sshd_config.d/60-sshvpn-ci.conf`; root's settings checked
+  unchanged with `sshd -T`). It starts the background daemon and GUI,
+  toggles autostart, adds the VPS, checks that TUN is refused, then for
+  each engine connects, checks the exit IP through SOCKS5 and the HTTP
+  proxy (CONNECT and plain HTTP) and DNS through 127.0.0.1:53, and
+  does an 8 MiB SFTP put/get with matching SHA-256; on openssh it
+  kills the daemon hard and checks no `ssh.exe` is left (job object);
+  finally `stop` must leave no sshvpn or ssh process.
+
 ## 2026-12-27 — File transfer over the native engine (0.19.0-native-sftp)
 
 A profile on `ssh.engine: native` now also runs SFTP over the built-in

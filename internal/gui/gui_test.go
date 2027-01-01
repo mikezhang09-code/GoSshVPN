@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -148,7 +149,9 @@ func TestHandleVPSGenKeyOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat key file: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows has no Unix modes (files read back as 0666); access
+	// there is governed by the profile folder's ACL.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("key file mode = %o, want 600", info.Mode().Perm())
 	}
 }

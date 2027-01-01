@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -304,6 +305,12 @@ func TestSweepRemovesIdleFlows(t *testing.T) {
 }
 
 func TestFlowCapEvictsOldestIdle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Flows created in one burst can share a timestamp at
+		// Windows clock resolution; udpgw serves TUN mode, which
+		// is Linux-only.
+		t.Skip("udpgw is TUN-only (Linux)")
+	}
 	relay := &fakeRelay{}
 	c := New(relay.Dial, "127.0.0.1:7300", nil, testLogger())
 	defer c.Stop()

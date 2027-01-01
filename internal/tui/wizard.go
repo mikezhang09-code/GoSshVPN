@@ -1,3 +1,5 @@
+//go:build !windows
+
 package tui
 
 // Add ([a]) and edit ([e]) VPS profiles from the TUI. Both run the same

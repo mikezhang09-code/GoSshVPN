@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -639,6 +640,12 @@ type fakeDNSServer struct {
 
 func startFakeDNS(t *testing.T, a, aaaa []net.IP) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// The fake server is built around Linux SO_REUSEPORT (see
+		// above); the resolver logic itself is platform-independent
+		// and covered by the Linux run.
+		t.Skip("fake DNS server needs Linux SO_REUSEPORT")
+	}
 	conn, err := newReuseUDP(&net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatalf("fake DNS listen: %v", err)

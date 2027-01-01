@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -436,6 +437,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // OpenBrowser opens url in a frameless desktop app window (Chromium/Chrome
 // --app mode) when available, falling back to xdg-open.
 func OpenBrowser(targetURL string) {
+	if runtime.GOOS == "windows" {
+		// The default browser, via the shell's URL handler.
+		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+		return
+	}
 	for _, bin := range []string{"google-chrome", "chromium", "chromium-browser", "brave-browser"} {
 		if path, err := exec.LookPath(bin); err == nil {
 			_ = exec.Command(path, "--app="+targetURL).Start()

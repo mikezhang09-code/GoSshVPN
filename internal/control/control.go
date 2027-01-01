@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,13 @@ import (
 func DefaultSocketPath() string {
 	if env := strings.TrimSpace(os.Getenv("SSHVPN_SOCKET")); env != "" {
 		return env
+	}
+	if runtime.GOOS == "windows" {
+		// %LocalAppData%\sshvpn: the folder is private to the user,
+		// like $XDG_RUNTIME_DIR on Linux.
+		if dir, err := os.UserCacheDir(); err == nil && dir != "" {
+			return filepath.Join(dir, "sshvpn", "control.sock")
+		}
 	}
 	if os.Geteuid() == 0 {
 		return "/run/sshvpn/control.sock"
@@ -199,6 +207,14 @@ func (m *Manager) Connect(profileName, modeOverride string) error {
 		return errors.New(reason)
 	}
 	cfg := prof.ToConfig(modeOverride)
+	// A platform without TUN support (Windows) refuses TUN mode here,
+	// before the running session is torn down.
+	if cfg.Tun.Enabled {
+		if err := tun.CheckSupported(); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
 	if m.session != nil {
 		m.stopSessionLocked()
 	}
@@ -325,6 +341,9 @@ func (m *Manager) Cleanup() error {
 	}
 	if m.cleanupFn != nil {
 		m.cleanupFn(iface, profName)
+	} else if tun.CheckSupported() != nil {
+		// No TUN mode on this platform: nothing can be left behind.
+		return nil
 	} else {
 		tun.CleanupAll(iface, profName)
 		killswitch.Disarm()
@@ -572,14 +591,14 @@ func (s *Server) Start() error {
 			return err
 		}
 	}
-	// Remove stale socket if no live server answers it.
-	if _, err := os.Stat(s.sockPath); err == nil {
-		if c, derr := net.DialTimeout("unix", s.sockPath, 300*time.Millisecond); derr == nil {
-			c.Close()
-			return fmt.Errorf("control socket %s is already active", s.sockPath)
-		}
-		_ = os.Remove(s.sockPath)
+	// Remove a stale socket if no live server answers it. Dial
+	// first rather than stat: on Windows os.Stat can fail on an
+	// AF_UNIX socket file, which would leave a stale one in place.
+	if c, derr := net.DialTimeout("unix", s.sockPath, 300*time.Millisecond); derr == nil {
+		c.Close()
+		return fmt.Errorf("control socket %s is already active", s.sockPath)
 	}
+	_ = os.Remove(s.sockPath)
 	ln, err := net.Listen("unix", s.sockPath)
 	if err != nil {
 		return err

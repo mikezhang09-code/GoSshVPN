@@ -350,7 +350,7 @@ func (s *Store) Upsert(p Profile) error {
 	if !config.ValidEngine(p.Engine) {
 		return fmt.Errorf("engine must be %q or %q, got %q", config.EngineOpenSSH, config.EngineNative, p.Engine)
 	}
-	if p.Engine == config.EngineOpenSSH {
+	if p.Engine == config.DefaultEngine() {
 		p.Engine = ""
 	}
 	p = p.Defaults()
@@ -423,7 +423,15 @@ func (s *Store) SetEngine(name, engine string) error {
 	for i := range s.data.Profiles {
 		if s.data.Profiles[i].Name == name {
 			s.data.Profiles[i].Engine = engine
-			if engine == config.EngineOpenSSH {
+			// An explicit choice wins over an engine carried in the
+			// imported Base config; otherwise storing the default as
+			// unset would let Base's value come back in ToConfig.
+			if b := s.data.Profiles[i].Base; b != nil && b.SSH.Engine != "" {
+				nb := *b
+				nb.SSH.Engine = ""
+				s.data.Profiles[i].Base = &nb
+			}
+			if engine == config.DefaultEngine() {
 				// The default: store it as unset, so the profile
 				// reads the same as one saved before engines existed.
 				s.data.Profiles[i].Engine = ""
@@ -534,7 +542,7 @@ func TestConnectivity(ctx context.Context, p Profile) TestResult {
 	sshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(sshCtx, "ssh",
-		"-F", "/dev/null",
+		"-F", os.DevNull,
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "IdentitiesOnly=yes",

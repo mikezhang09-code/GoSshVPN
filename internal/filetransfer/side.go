@@ -245,9 +245,9 @@ func (r *Remote) SetInfo(ctx context.Context, name string, mode os.FileMode, mt 
 	return r.Conn.SetInfo(name, mode, mt)
 }
 
-func rawBase(path string) string {
-	b := filepath.Base(path)
-	if b == "." || b == string(filepath.Separator) {
+func rawBase(ops pathOps, path string) string {
+	b := ops.Base(path)
+	if b == "." || b == ops.sep() {
 		return path
 	}
 	return b

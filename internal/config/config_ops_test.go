@@ -176,7 +176,7 @@ func TestNonLoopbackListens(t *testing.T) {
 
 func TestSSHEngine(t *testing.T) {
 	c := loadTestConfig(t, `{"ssh": {"host": "1.2.3.4", "key_file": "/nonexistent"}}`)
-	if c.SSH.Engine != "" || c.SSH.EngineOrDefault() != EngineOpenSSH {
+	if c.SSH.Engine != "" || c.SSH.EngineOrDefault() != DefaultEngine() {
 		t.Errorf("unset engine = %q / %q", c.SSH.Engine, c.SSH.EngineOrDefault())
 	}
 	c = loadTestConfig(t, `{"ssh": {"host": "1.2.3.4", "key_file": "/nonexistent", "engine": "native"}}`)

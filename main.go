@@ -46,7 +46,7 @@ import (
 	"sshvpn/internal/tunmode"
 )
 
-const version = "0.19.0-native-sftp"
+const version = "0.20.0-windows-proxy"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -58,6 +58,12 @@ func main() {
 		cmdUI(os.Args[2:])
 	case "gui", "web":
 		cmdGUI(os.Args[2:])
+	case "start":
+		cmdStart(os.Args[2:])
+	case "stop":
+		cmdStop(os.Args[2:])
+	case "autostart":
+		cmdAutostart(os.Args[2:])
 	case "daemon":
 		cmdDaemon(os.Args[2:])
 	case "vps":
@@ -109,6 +115,11 @@ Interactive & Multi-VPS Commands:
   disconnect                           disconnect active daemon session
   logs [-n 50]                         show recent daemon logs
 
+Windows Background Commands:
+  start [--no-gui]                     run the daemon and web GUI in the background
+  stop                                 stop them (disconnects first)
+  autostart on|off|status              run "sshvpn start" at logon
+
 Legacy Single-Config Commands:
   up [-c config.json]                  start all services (foreground)
   down [-c config.json]                stop a running instance
@@ -154,6 +165,12 @@ func cmdUp(args []string) {
 		logger.Warn("listening on non-loopback address", "service", w.Service, "addr", w.Addr)
 	}
 
+	if cfg.Tun.Enabled {
+		if err := tun.CheckSupported(); err != nil {
+			logger.Error("TUN mode unavailable", "err", err)
+			os.Exit(1)
+		}
+	}
 	p := pool.New(cfg.SSH, logger)
 	if err := p.Start(); err != nil {
 		logger.Error("pool start failed", "err", err)
@@ -329,7 +346,7 @@ func cmdDown(args []string) {
 		return
 	}
 	fmt.Printf("stopping sshvpn (pid %d)...\n", pid)
-	_ = syscall.Kill(pid, syscall.SIGTERM)
+	stopProcess(pid)
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, alive := readPID(cfg.PIDFile); !alive {
@@ -447,6 +464,12 @@ func cmdCleanup(args []string) {
 	// Never remove the nft table or restore routes under a live owner:
 	// the pidfile may be stale/missing while the process still runs.
 	// The state file records the owner pid for exactly this check.
+	if tun.CheckSupported() != nil {
+		_ = os.Remove(cfg.PIDFile)
+		_ = os.Remove(runstate.Path(cfg.PIDFile))
+		fmt.Println("nothing to clean up: this platform has no TUN mode")
+		return
+	}
 	if alive, ownerPID := tun.StateOwnerAlive(cfg.Profile); alive {
 		fmt.Fprintf(os.Stderr, "refusing cleanup: TUN run owned by live pid %d; stop sshvpn first\n", ownerPID)
 		os.Exit(1)

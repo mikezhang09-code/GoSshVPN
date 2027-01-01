@@ -1,3 +1,5 @@
+//go:build !windows
+
 // Package tui implements a lightweight, zero-dependency interactive terminal
 // interface for managing sshvpn VPS profiles, live connections, and logs.
 package tui

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -12,7 +13,7 @@ func TestBuildSSHArgsInteractive(t *testing.T) {
 	args, preview := buildSSHArgs(p, nil)
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
-		"-F /dev/null", "-p 22", "-i /root/.ssh/id_ed25519",
+		"-F " + os.DevNull, "-p 22", "-i /root/.ssh/id_ed25519",
 		"StrictHostKeyChecking=accept-new", "IdentitiesOnly=yes",
 		"ServerAliveInterval=", "ServerAliveCountMax=",
 		"-t", "root@158.247.219.151",

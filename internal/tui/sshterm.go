@@ -1,3 +1,5 @@
+//go:build !windows
+
 package tui
 
 // SSH terminal from the TUI ([s] on the VPS tab): the TUI hands the

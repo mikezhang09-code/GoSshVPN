@@ -23,10 +23,10 @@ func TestPacketLengthGuard(t *testing.T) {
 
 func TestKeepBothNames(t *testing.T) {
 	used := map[string]map[string]bool{"/tmp": {"photo 2.jpg": true}}
-	if got := keepBothPath("/tmp/photo.jpg", used); got != "/tmp/photo 3.jpg" {
+	if got := keepBothPath(pathOps{remote: true}, "/tmp/photo.jpg", used); got != "/tmp/photo 3.jpg" {
 		t.Fatalf("keepBothPath(photo.jpg) = %q", got)
 	}
-	if got := keepBothPath("/tmp/.profile", used); got != "/tmp/.profile 2" {
+	if got := keepBothPath(pathOps{remote: true}, "/tmp/.profile", used); got != "/tmp/.profile 2" {
 		t.Fatalf("keepBothPath(.profile) = %q", got)
 	}
 }

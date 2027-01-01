@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -131,6 +132,9 @@ func waitForCmdline(t *testing.T, pid int, wantBase string) {
 }
 
 func TestIsSSHVPNProcessLive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("argv checks need /proc; see TestIsSSHVPNProcessWindows")
+	}
 	// Unrelated process: must not match.
 	sleep := exec.Command("sleep", "60")
 	if err := sleep.Start(); err != nil {

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -472,7 +471,7 @@ func ensureFolder(ctx context.Context, folder *transferItem, dst Side) error {
 // partial for resume; any other failure removes it.
 func (j *Job) copyOne(ctx context.Context, conn *Conn, item *transferItem) error {
 	src, dst := j.sides(conn)
-	destDir := filepath.Dir(item.dest)
+	destDir := destOps(j.dir).Dir(item.dest)
 	partial := pathJoin(j.dir, destDir, partialName(j.dir, j.serverName, item.source, item.info))
 	j.trackPartial(partial, j.dir == Upload)
 

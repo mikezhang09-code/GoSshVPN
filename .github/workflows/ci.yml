@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      live:
+        description: Run the live Windows test against the CI VPS
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install OpenSSH server (sshd and sftp-server for the integration tests)
+        run: sudo apt-get update -q && sudo apt-get install -y -q openssh-server
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: vet
+        run: |
+          go vet ./...
+          go vet -tags livevps ./...
+          GOOS=windows go vet ./...
+      - name: Cross builds
+        run: |
+          for t in linux/amd64 linux/arm64 linux/riscv64 windows/amd64 windows/arm64; do
+            echo "build $t"
+            GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -o /dev/null . || exit 1
+          done
+      - name: Test
+        env:
+          SSHVPN_TEST_SFTP_SERVER: /usr/lib/openssh/sftp-server
+        run: go test -race ./...
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Build sshvpn.exe
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o sshvpn.exe .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sshvpn-windows-amd64
+          path: sshvpn.exe
+
+  # Live proxy-mode test on Windows against a real VPS. Needs the
+  # SSHVPN_CI_* secrets, so it never runs for pull requests; run it by
+  # hand (workflow_dispatch) or with "[live]" in a pushed commit message.
+  windows-live:
+    needs: windows
+    if: >-
+      github.repository == 'mikezhang09-code/GoSshVPN' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.live) ||
+       (github.event_name == 'push' && contains(github.event.head_commit.message, '[live]')))
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sshvpn-windows-amd64
+      - name: Live test (proxy mode, both engines, SFTP, background mode)
+        env:
+          CI_HOST: ${{ secrets.SSHVPN_CI_HOST }}
+          CI_KEY: ${{ secrets.SSHVPN_CI_KEY }}
+          CI_KNOWN_HOSTS: ${{ secrets.SSHVPN_CI_KNOWN_HOSTS }}
+        run: ./.github/scripts/windows-live.ps1

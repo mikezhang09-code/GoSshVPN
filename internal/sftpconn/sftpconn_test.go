@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -245,11 +246,16 @@ func TestNativeSFTPRejections(t *testing.T) {
 }
 
 func TestOpenSSHEngineUnchanged(t *testing.T) {
-	// The default engine still launches /usr/bin/ssh; a profile with no
-	// engine must not go native.
+	// On Linux the default engine still launches /usr/bin/ssh: a
+	// profile with no engine must not go native. On Windows the
+	// default is native.
 	p := profiles.Profile{Name: "x", Host: "127.0.0.1", Port: 1, User: "u"}
-	if got := p.Defaults().ToConfig("").SSH.EngineOrDefault(); got != config.EngineOpenSSH {
-		t.Fatalf("default engine = %q", got)
+	want := config.EngineOpenSSH
+	if runtime.GOOS == "windows" {
+		want = config.EngineNative
+	}
+	if got := p.Defaults().ToConfig("").SSH.EngineOrDefault(); got != want {
+		t.Fatalf("default engine = %q, want %q", got, want)
 	}
 }
 

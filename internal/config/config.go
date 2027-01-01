@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 )
 
@@ -59,11 +60,21 @@ const (
 	EngineNative  = "native"
 )
 
-// EngineOrDefault returns the effective SSH engine: "openssh" when
-// unset.
+// DefaultEngine is the engine an unset ssh.engine means: "openssh"
+// on Linux, "native" on Windows, where the built-in client avoids
+// depending on ssh.exe and its console handling.
+func DefaultEngine() string {
+	if runtime.GOOS == "windows" {
+		return EngineNative
+	}
+	return EngineOpenSSH
+}
+
+// EngineOrDefault returns the effective SSH engine: DefaultEngine()
+// when unset.
 func (s SSHConfig) EngineOrDefault() string {
 	if s.Engine == "" {
-		return EngineOpenSSH
+		return DefaultEngine()
 	}
 	return s.Engine
 }

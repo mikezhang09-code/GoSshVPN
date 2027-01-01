@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -99,6 +100,13 @@ func (c *Config) setDefaults() {
 // passwd entry (systemd services run without $HOME unless User= is
 // set). os/user parses /etc/passwd itself in a CGO_ENABLED=0 build.
 func homeDir() string {
+	if runtime.GOOS == "windows" {
+		// OpenSSH for Windows uses %USERPROFILE%\.ssh, whatever
+		// $HOME a shell such as Git Bash may have set.
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return h
+		}
+	}
 	if h := os.Getenv("HOME"); h != "" {
 		return h
 	}
@@ -185,8 +193,19 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	return c, nil
 }
 
+// systemKnownHosts is the machine-wide known_hosts file, where
+// OpenSSH on each platform keeps it.
+func systemKnownHosts() string {
+	if runtime.GOOS == "windows" {
+		if pd := os.Getenv("ProgramData"); pd != "" {
+			return filepath.Join(pd, "ssh", "ssh_known_hosts")
+		}
+	}
+	return "/etc/ssh/ssh_known_hosts"
+}
+
 func (c *Client) knownHostsFiles() []string {
-	files := []string{"/etc/ssh/ssh_known_hosts"}
+	files := []string{systemKnownHosts()}
 	if c.cfg.KnownHostsFile != "" {
 		files = append([]string{c.cfg.KnownHostsFile}, files...)
 	}

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -132,8 +133,13 @@ type fileListingJSON struct {
 	Entries       []fileInfoJSON `json:"entries"`
 }
 
-func listingJSON(path string, entries []filetransfer.Info) fileListingJSON {
+// listingJSON describes one folder. Remote (SFTP) paths always use
+// "/", so their parent is found with slash rules even on Windows.
+func listingJSON(path string, remote bool, entries []filetransfer.Info) fileListingJSON {
 	parent := filepath.Dir(path)
+	if remote {
+		parent = pathpkg.Dir(path)
+	}
 	out := make([]fileInfoJSON, 0, len(entries))
 	for _, entry := range entries {
 		out = append(out, infoJSON(entry))
@@ -178,7 +184,7 @@ func (s *Server) handleFilesLocal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, listingJSON(path, entries))
+	writeJSON(w, http.StatusOK, listingJSON(path, false, entries))
 }
 
 func (s *Server) handleFilesRemote(w http.ResponseWriter, r *http.Request) {
@@ -211,7 +217,7 @@ func (s *Server) handleFilesRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"profile": profileName,
-		"listing": listingJSON(path, entries),
+		"listing": listingJSON(path, true, entries),
 	})
 }
 

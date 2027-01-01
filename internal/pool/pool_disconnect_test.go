@@ -1,7 +1,6 @@
 package pool
 
 import (
-	"syscall"
 	"testing"
 	"time"
 )
@@ -35,7 +34,7 @@ func TestDisconnectsCountsTunnelExit(t *testing.T) {
 	// Kill the established fake ssh: this is a disconnect, not a
 	// launch failure.
 	pid := waitForPIDs(t, pidFile, 1, 5*time.Second)[0]
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+	if err := terminatePID(pid); err != nil {
 		t.Fatalf("kill fake ssh %d: %v", pid, err)
 	}
 	assertProcessGone(t, pid, 5*time.Second)

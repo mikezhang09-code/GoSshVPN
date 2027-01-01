@@ -5,33 +5,9 @@
 package proc
 
 import (
-	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"syscall"
 )
-
-// Alive reports whether pid names a live process (kill(pid, 0)).
-// A zombie still answers kill 0, so callers that need a real owner
-// must also check IsSSHVPNProcess.
-func Alive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	return syscall.Kill(pid, 0) == nil
-}
-
-// Argv returns pid's command line split on NUL bytes. An empty or
-// unreadable cmdline (process gone, or a zombie, which has no
-// memory left to read) yields nil.
-func Argv(pid int) []string {
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
-	if err != nil {
-		return nil
-	}
-	return parseCmdline(data)
-}
 
 // parseCmdline splits raw /proc/<pid>/cmdline bytes on NUL, dropping
 // the trailing empty field the kernel appends after the last
@@ -68,7 +44,7 @@ func matchSSHVPNArgv(argv []string) bool {
 	if len(argv) == 0 {
 		return false
 	}
-	switch filepath.Base(argv[0]) {
+	switch programName(argv[0]) {
 	case "sshvpn":
 		return true
 	case "ssh":
@@ -95,4 +71,14 @@ func hasSSHChildSignature(args []string) bool {
 		}
 	}
 	return hasN && hasD && hasF
+}
+
+// programName is argv[0]'s basename without a trailing ".exe" (any
+// case), so the same checks match sshvpn.exe and ssh.exe on Windows.
+func programName(argv0 string) string {
+	base := filepath.Base(argv0)
+	if len(base) > 4 && strings.EqualFold(base[len(base)-4:], ".exe") {
+		base = base[:len(base)-4]
+	}
+	return base
 }

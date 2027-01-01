@@ -7,6 +7,7 @@ package sftpconn
 import (
 	"context"
 	"os"
+	"runtime"
 	"time"
 
 	"sshvpn/internal/config"
@@ -24,8 +25,18 @@ func Connect(ctx context.Context, p profiles.Profile) (*filetransfer.Conn, error
 		return filetransfer.ConnectNative(ctx, NativeConfig(p, cfg), p.KeyFile)
 	}
 	args := sshargs.SFTP(p)
-	launch := filetransfer.Launch{Executable: "/usr/bin/ssh", Args: args[1:], Env: os.Environ()}
+	launch := filetransfer.Launch{Executable: sshExecutable(), Args: args[1:], Env: os.Environ()}
 	return launch.Connect(ctx)
+}
+
+// sshExecutable is the OpenSSH client used for SFTP: /usr/bin/ssh on
+// Linux; on Windows ssh.exe from PATH (the built-in client lives in
+// C:\Windows\System32\OpenSSH, which is on PATH by default).
+func sshExecutable() string {
+	if runtime.GOOS == "windows" {
+		return "ssh"
+	}
+	return "/usr/bin/ssh"
 }
 
 // NativeConfig is the native client's equivalent of sshargs.SFTP: the

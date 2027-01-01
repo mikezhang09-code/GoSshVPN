@@ -23,6 +23,11 @@ SSH endpoint, current management SSH peers and split-tunnel direct
 CIDRs, and an nft kill switch drops anything that would otherwise leak
 out the normal interface.
 
+**Windows (proxy mode):** the same binary builds for Windows 10/11
+(`sshvpn.exe`) with SOCKS5, the HTTP proxy, DNS, the daemon, CLI, web
+GUI and file transfer. TUN mode and the terminal UI are Linux-only;
+see [Windows](#windows-proxy-mode).
+
 There is also a **daemon + terminal UI** mode: one persistent daemon
 manages several saved VPS endpoints (each with its own keypair) and
 you switch between them live — from the TUI or with
@@ -335,7 +340,7 @@ Legacy single-config commands (take `-c <config>`; default
 | `sshvpn down -c config.json` | SIGTERM the running instance (from the pidfile) and wait up to 20s for it to stop. Graceful: kills the `ssh -D` children, closes listeners, removes the pidfile; in TUN mode also disarms the nft table and restores routes. |
 | `sshvpn status [-c config.json] [--json]` | Asks the daemon first: whether the VPN is connected, which VPS (`user@host:port`), mode, uptime, healthy tunnels, listen addresses and traffic; when disconnected, the default VPS and any last error. Also reports a legacy `sshvpn up -c config.json` instance if one is running (the default `config.json` is only checked when it exists). |
 | `sshvpn cleanup -c config.json` | Remove stale TUN/nft artefacts after a crash (restores the default route from `/run/sshvpn-tun-gateway`). Refuses to run while an instance is alive — stop it first. |
-| `sshvpn version` | Print the version (`0.19.0-native-sftp`). |
+| `sshvpn version` | Print the version (`0.20.0-windows-proxy`). |
 
 Daemon / multi-VPS commands:
 
@@ -349,13 +354,16 @@ Daemon / multi-VPS commands:
 | `sshvpn vps test <name>` | Probe reachability (TCP + SSH auth); records the latency shown by `vps list`. |
 | `sshvpn vps pubkey <name>` | Print the profile's public key (to authorize on the VPS). |
 | `sshvpn vps ssh-only <name> on\|off` | `on`: SSH terminal and files only, never connected as a VPN. `off`: a VPN profile again. Refused for the VPS in use. |
-| `sshvpn vps engine <name> openssh\|native` | SSH engine for this VPS's tunnels and file transfer: `openssh` (default, `ssh` processes) or `native` (built-in client, faster single downloads on long links; needs a key without a passphrase). Tunnels switch at the next connect, file transfer at the next transfer; refused for the VPS in use. `sshvpn ssh` always uses OpenSSH. |
+| `sshvpn vps engine <name> openssh\|native` | SSH engine for this VPS's tunnels and file transfer: `openssh` (the Linux default, `ssh` processes) or `native` (the Windows default; built-in client, faster single downloads on long links; needs a key without a passphrase). Tunnels switch at the next connect, file transfer at the next transfer; refused for the VPS in use. `sshvpn ssh` always uses OpenSSH. |
 | `sshvpn connect <name> [--mode proxy\|tun]` (`switch` is an alias) | Connect (or hot-switch) to a VPS via the daemon. |
 | `sshvpn ssh <name> [-- <command...>]` (`shell` is an alias) | Open an interactive shell on a VPS, or run one remote command; `--print` shows the ssh command without connecting. |
 | `sshvpn put <name> <local-path...> <remote-dir>` | Upload files or folders over a separate SFTP connection; `--replace`, `--skip`, and `--keep-both` choose conflicts. |
 | `sshvpn get <name> <remote-path...> <local-dir>` | Download files or folders over a separate SFTP connection; conflict flags have the same meaning. |
 | `sshvpn disconnect` | Disconnect the active daemon session. |
 | `sshvpn logs [-n 50]` | Show recent daemon logs. |
+| `sshvpn start [--no-gui] [--listen 127.0.0.1:18080]` | Windows: run the daemon and the web GUI as hidden background processes of the current user (logs in `%LocalAppData%\sshvpn`). On Linux use systemd. |
+| `sshvpn stop` | Windows: disconnect, then stop the processes `sshvpn start` started. |
+| `sshvpn autostart on\|off\|status` | Windows: run `sshvpn start` at logon (a per-user `Run` registry entry). |
 
 ## Config reference (`config.json`)
 
@@ -426,6 +434,51 @@ Both units are `Restart=on-failure` (5s delay). DNS listens on
 do that. Install **disabled** unless the service should start on
 boot; the daemon unit starts idle (no tunnels) unless
 `--connect <name>` is added to its `ExecStart`.
+
+## Windows (proxy mode)
+
+`sshvpn.exe` runs on Windows 10 1803+ / Windows 11 (amd64 or arm64)
+as a normal user: no admin rights, no service, no driver. It gives
+the same SOCKS5 (`127.0.0.1:1080`), HTTP proxy (`127.0.0.1:8080`) and
+DNS (`127.0.0.1:53`) as proxy mode on Linux, plus the daemon, CLI,
+web GUI, `sshvpn ssh` and `put`/`get`.
+
+```powershell
+# Build on any machine with Go (or download the CI artifact
+# sshvpn-windows-amd64 from a green run):
+#   GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o sshvpn.exe .
+
+.\sshvpn.exe start                      # daemon + GUI in the background
+.\sshvpn.exe vps add tokyo --host 203.0.113.10 --gen-key
+.\sshvpn.exe vps pubkey tokyo           # authorize it on the VPS
+.\sshvpn.exe connect tokyo
+.\sshvpn.exe status
+curl.exe --socks5-hostname 127.0.0.1:1080 https://1.1.1.1/cdn-cgi/trace
+.\sshvpn.exe autostart on               # optional: start at logon
+.\sshvpn.exe stop
+```
+
+How it differs from Linux:
+
+- **Engine.** The default SSH engine is `native` (built-in client), so
+  no `ssh.exe` is needed for the tunnels or file transfer.
+  `vps engine <name> openssh` uses Windows' own OpenSSH client
+  (`C:\Windows\System32\OpenSSH\ssh.exe`); its `ssh.exe` children sit
+  in a kill-on-close job object, so they die with sshvpn even after a
+  crash. `sshvpn ssh` and `--gen-key` always use the OpenSSH client.
+- **Files.** Profiles live in `%AppData%\sshvpn\profiles.json`; the
+  control socket, logs and pid files in `%LocalAppData%\sshvpn`; keys
+  and `known_hosts` in `%USERPROFILE%\.ssh`, as for OpenSSH. Both
+  folders are private to the user.
+- **Not on Windows:** TUN mode (`connect --mode tun` is refused before
+  the running session is touched), the kill switch, system DNS
+  handling, `cleanup` (nothing to clean) and the terminal UI (use the
+  web GUI; `sshvpn gui` opens it in the default browser).
+- **Using it:** point apps or the system proxy (Settings → Network →
+  Proxy, `127.0.0.1:8080`) at the local proxies, as with proxy mode on
+  Linux. System DNS is not changed.
+- **Autostart** runs `sshvpn start` from the per-user `Run` key; a
+  console window may flash briefly at logon.
 
 ## Deploy to a new machine
 

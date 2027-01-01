@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,9 @@ func writePIDFile(t *testing.T, pid int) string {
 // running", or a stale pidfile could block `up` forever after the
 // pid is reused.
 func TestReadPID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses bash exec -a and /proc cmdlines; Windows is covered by TestIsSSHVPNProcessWindows")
+	}
 	// Missing file.
 	if pid, alive := readPID(filepath.Join(t.TempDir(), "missing")); alive || pid != 0 {
 		t.Fatalf("readPID(missing) = (%d, %v), want (0, false)", pid, alive)

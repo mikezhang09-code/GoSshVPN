@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -70,6 +69,7 @@ type transferPlan struct {
 	existing  map[string]map[string]Info // dir -> name -> destination entry
 	reserving map[string]*reserveCall
 	listSem   chan struct{}
+	dest      pathOps // rules for destination paths (remote on upload)
 }
 
 type reserveCall struct {
@@ -86,6 +86,7 @@ func scanPlan(ctx context.Context, dir Direction, sources []string, dest string,
 		existing:  make(map[string]map[string]Info),
 		reserving: make(map[string]*reserveCall),
 		listSem:   make(chan struct{}, 8),
+		dest:      destOps(dir),
 	}
 	for _, source := range sources {
 		if err := ctx.Err(); err != nil {
@@ -101,7 +102,7 @@ func scanPlan(ctx context.Context, dir Direction, sources []string, dest string,
 		}
 		name := info.Name
 		if name == "" || name == "." || name == "/" {
-			name = rawBase(source)
+			name = rawBase(sourceOps(dir), source)
 		}
 		if err := p.scanNode(ctx, dir, source, pathJoin(dir, dest, name), name, info, true, src, dst); err != nil {
 			return p, err
@@ -136,13 +137,13 @@ func (p *transferPlan) scanNode(ctx context.Context, dir Direction, source, dest
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	parent := filepath.Dir(destPath)
+	parent := p.dest.Dir(destPath)
 	if err := p.reserveDestination(ctx, parent, dst); err != nil {
 		return err
 	}
 	p.mu.Lock()
 	destPath = p.claimLocked(destPath)
-	name = filepath.Base(destPath)
+	name = p.dest.Base(destPath)
 	var existing *Info
 	if e, ok := p.existing[parent][name]; ok {
 		ee := e
@@ -301,13 +302,13 @@ func (p *transferPlan) reserveDestination(ctx context.Context, dir string, dst S
 // source with the same name gets a keep-both name instead of overwriting
 // the first. Caller holds p.mu.
 func (p *transferPlan) claimLocked(name string) string {
-	dir, base := filepath.Dir(name), filepath.Base(name)
+	dir, base := p.dest.Dir(name), p.dest.Base(name)
 	if p.claimed[dir] == nil {
 		p.claimed[dir] = make(map[string]bool)
 	}
 	if p.claimed[dir][base] {
-		name = keepBothPath(name, p.used)
-		dir, base = filepath.Dir(name), filepath.Base(name)
+		name = keepBothPath(p.dest, name, p.used)
+		dir, base = p.dest.Dir(name), p.dest.Base(name)
 		if p.claimed[dir] == nil {
 			p.claimed[dir] = make(map[string]bool)
 		}
@@ -341,24 +342,24 @@ func (p *transferPlan) resolve(choices map[int]ConflictChoice) {
 	apply(p.folders)
 	for i := range p.items {
 		if p.items[i].choice == KeepBoth && p.items[i].conflictID != 0 {
-			p.items[i].dest = keepBothPath(p.items[i].dest, p.used)
-			p.items[i].name = filepath.Base(p.items[i].dest)
+			p.items[i].dest = keepBothPath(p.dest, p.items[i].dest, p.used)
+			p.items[i].name = p.dest.Base(p.items[i].dest)
 			p.items[i].existing = nil
 		}
 	}
 	for i := range p.folders {
 		if p.folders[i].choice == KeepBoth && p.folders[i].conflictID != 0 {
 			old := p.folders[i].dest
-			p.folders[i].dest = keepBothPath(old, p.used)
-			p.folders[i].name = filepath.Base(p.folders[i].dest)
+			p.folders[i].dest = keepBothPath(p.dest, old, p.used)
+			p.folders[i].name = p.dest.Base(p.folders[i].dest)
 			p.folders[i].existing = nil
 			for j := range p.items {
-				if hasPathPrefix(p.items[j].dest, old) {
+				if p.dest.HasPrefix(p.items[j].dest, old) {
 					p.items[j].dest = p.folders[i].dest + strings.TrimPrefix(p.items[j].dest, old)
 				}
 			}
 			for j := range p.folders {
-				if j != i && hasPathPrefix(p.folders[j].dest, old) {
+				if j != i && p.dest.HasPrefix(p.folders[j].dest, old) {
 					p.folders[j].dest = p.folders[i].dest + strings.TrimPrefix(p.folders[j].dest, old)
 				}
 			}
@@ -366,20 +367,16 @@ func (p *transferPlan) resolve(choices map[int]ConflictChoice) {
 	}
 }
 
-func hasPathPrefix(value, prefix string) bool {
-	return value == prefix || strings.HasPrefix(value, prefix+"/")
-}
-
 // keepBothPath finds "photo 2.jpg" / ".profile 2" style names not in use
 // in the destination folder, marking the chosen name used.
-func keepBothPath(name string, used map[string]map[string]bool) string {
-	dir, base := filepath.Dir(name), filepath.Base(name)
+func keepBothPath(ops pathOps, name string, used map[string]map[string]bool) string {
+	dir, base := ops.Dir(name), ops.Base(name)
 	if dir == "." {
 		dir = ""
 	}
 	stem, ext := base, ""
 	if !strings.HasPrefix(base, ".") {
-		if x := filepath.Ext(base); x != "" {
+		if x := ops.Ext(base); x != "" {
 			stem, ext = strings.TrimSuffix(base, x), x
 		}
 	}
@@ -393,7 +390,7 @@ func keepBothPath(name string, used map[string]map[string]bool) string {
 			if dir == "" {
 				return candidate
 			}
-			return filepath.Join(dir, candidate)
+			return ops.Join(dir, candidate)
 		}
 	}
 }

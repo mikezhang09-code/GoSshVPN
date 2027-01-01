@@ -5,6 +5,7 @@ package sshargs
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
@@ -14,7 +15,7 @@ import (
 func SFTP(p profiles.Profile) []string {
 	p = p.Defaults()
 	cfg := p.ToConfig("")
-	args := []string{"ssh", "-F", "/dev/null", "-T", "-a", "-x",
+	args := []string{"ssh", "-F", os.DevNull, "-T", "-a", "-x",
 		"-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
 		"-o", "RemoteCommand=none", "-o", "ControlPath=none",
 		"-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=15",
@@ -42,7 +43,7 @@ func Interactive(p profiles.Profile, remote []string) (args []string, preview st
 		count = 3
 	}
 	dest := fmt.Sprintf("%s@%s", p.User, p.Host)
-	args = []string{"ssh", "-F", "/dev/null", "-p", strconv.Itoa(p.Port), "-o", "StrictHostKeyChecking=" + cfg.SSH.StrictHostKeyCheckingMode(), "-o", "IdentitiesOnly=yes", "-o", fmt.Sprintf("ServerAliveInterval=%d", interval), "-o", fmt.Sprintf("ServerAliveCountMax=%d", count), "-o", "ConnectTimeout=15", "-o", "TCPKeepAlive=yes"}
+	args = []string{"ssh", "-F", os.DevNull, "-p", strconv.Itoa(p.Port), "-o", "StrictHostKeyChecking=" + cfg.SSH.StrictHostKeyCheckingMode(), "-o", "IdentitiesOnly=yes", "-o", fmt.Sprintf("ServerAliveInterval=%d", interval), "-o", fmt.Sprintf("ServerAliveCountMax=%d", count), "-o", "ConnectTimeout=15", "-o", "TCPKeepAlive=yes"}
 	if p.KeyFile != "" {
 		args = append(args, "-i", p.KeyFile)
 	}
